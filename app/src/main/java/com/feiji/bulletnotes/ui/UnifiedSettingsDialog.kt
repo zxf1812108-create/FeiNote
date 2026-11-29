@@ -122,6 +122,7 @@ fun UnifiedSettingsDialog(
     lanServerState: LanWebServer.LanServerState,
     webDavConfig: WebDavBackupManager.WebDavConfig,
     backupFiles: List<BackupManager.BackupFile>,
+    backupFolderName: String?,
     memoryCurveConfig: MemoryCurveConfig,
     onToggleTheme: () -> Unit,
     onStartLanServer: () -> Unit,
@@ -135,6 +136,7 @@ fun UnifiedSettingsDialog(
         wifiAutoSyncEnabled: Boolean
     ) -> Unit,
     onRefreshBackups: () -> Unit,
+    onChangeBackupFolder: () -> Unit,
     onSelectBackupToRestore: (BackupManager.BackupFile) -> Unit,
     onSaveMemoryCurveConfig: (MemoryCurveConfig) -> Unit,
     onDismiss: () -> Unit
@@ -312,7 +314,9 @@ fun UnifiedSettingsDialog(
 
                         SettingsTab.RESTORE -> BackupRestoreTabContent(
                             backupFiles = backupFiles,
+                            backupFolderName = backupFolderName,
                             onRefresh = onRefreshBackups,
+                            onChangeBackupFolder = onChangeBackupFolder,
                             onSelectBackup = onSelectBackupToRestore
                         )
 
@@ -868,7 +872,9 @@ private fun SyncSettingsTabContent(
 @Composable
 private fun BackupRestoreTabContent(
     backupFiles: List<BackupManager.BackupFile>,
+    backupFolderName: String?,
     onRefresh: () -> Unit,
+    onChangeBackupFolder: () -> Unit,
     onSelectBackup: (BackupManager.BackupFile) -> Unit
 ) {
     val contentColor = MaterialTheme.colorScheme.onSurface
@@ -876,6 +882,51 @@ private fun BackupRestoreTabContent(
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
 
     Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, hairlineBorder, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "本地备份目录",
+                    fontSize = 11.sp,
+                    color = mutedText
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = backupFolderName ?: "未设置或已失效",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = if (backupFolderName != null) contentColor else MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                    .clickable(onClick = onChangeBackupFolder)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (backupFolderName != null) "更换文件夹" else "选择文件夹",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = contentColor.copy(alpha = 0.85f)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -913,7 +964,11 @@ private fun BackupRestoreTabContent(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "没有找到飞记备份文件，或正在读取",
+                    text = if (backupFolderName == null) {
+                        "请先选择本地备份文件夹"
+                    } else {
+                        "没有找到飞记备份文件，或正在读取"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = mutedText
                 )

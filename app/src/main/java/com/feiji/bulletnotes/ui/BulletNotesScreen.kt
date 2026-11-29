@@ -201,10 +201,24 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
         mutableStateOf<com.feiji.bulletnotes.data.BackupManager.BackupFile?>(null)
     }
     val backupFiles by viewModel.backupFiles.collectAsState()
+    val backupFolderName by viewModel.backupFolderDisplayName.collectAsState()
     val webDavConfig by viewModel.webDavConfig.collectAsState()
     val showWebDavAlert by viewModel.showWebDavAlert.collectAsState()
     val lanServerState by viewModel.lanServerState.collectAsState()
     val pendingEncryptedRestore by viewModel.pendingEncryptedRestore.collectAsState()
+    val changeBackupFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.data?.let { uri ->
+                viewModel.onBackupFolderSelected(
+                    uri = uri,
+                    flags = result.data?.flags ?: 0,
+                    isManualSwitch = true
+                )
+            }
+        }
+    }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
@@ -1405,6 +1419,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
             lanServerState = lanServerState,
             webDavConfig = webDavConfig,
             backupFiles = backupFiles,
+            backupFolderName = backupFolderName,
             memoryCurveConfig = memoryCurveConfig,
             onToggleTheme = onToggleTheme,
             onStartLanServer = {
@@ -1436,6 +1451,21 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
             },
             onRefreshBackups = {
                 viewModel.loadBackupFiles()
+            },
+            onChangeBackupFolder = {
+                runCatching {
+                    changeBackupFolderLauncher.launch(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            )
+                        }
+                    )
+                }.onFailure {
+                    viewModel.showMessage("无法打开系统文件夹选择器")
+                }
             },
             onSelectBackupToRestore = { file ->
                 backupToRestore = file

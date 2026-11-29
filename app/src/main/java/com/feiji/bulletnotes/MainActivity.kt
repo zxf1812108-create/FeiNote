@@ -114,11 +114,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BackupSetupPrompt(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
     val needsSetup by viewModel.needsBackupSetup.collectAsState()
+    val folderInvalidated by viewModel.backupFolderInvalidated.collectAsState()
     val todayBackupPrompt: com.feiji.bulletnotes.data.BackupManager.BackupFile? by viewModel.todayBackupPrompt.collectAsState()
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             result.data?.data?.let { uri ->
-                viewModel.onBackupFolderSelected(uri, result.data?.flags ?: 0)
+                viewModel.onBackupFolderSelected(uri, result.data?.flags ?: 0, isManualSwitch = false)
             }
         }
     }
@@ -126,15 +127,23 @@ private fun BackupSetupPrompt(viewModel: NoteViewModel, onToggleTheme: () -> Uni
     if (needsSetup) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissBackupSetup() },
-            title = { Text("设置自动备份文件夹") },
-            text = { Text("请选择一个文件夹并授权飞记读写。笔记变化后自动备份；同一天覆盖同名文件，仅保留今天、昨天和前天共三天的飞记备份，更早的将自动清理。") },
+            title = { Text(if (folderInvalidated) "备份文件夹已失效" else "设置自动备份文件夹") },
+            text = {
+                Text(
+                    if (folderInvalidated) {
+                        "原授权的备份文件夹已被重命名、移动或删除，无法继续自动备份。请重新选择一个文件夹（例如 FeiNote）并授权读写；已有笔记和图片将自动同步到新目录。"
+                    } else {
+                        "请选择一个文件夹并授权飞记读写。笔记变化后自动备份；同一天覆盖同名文件，仅保留今天、昨天和前天共三天的飞记备份，更早的将自动清理。"
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     viewModel.dismissBackupSetup()
                     folderPicker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                     })
-                }) { Text("选择文件夹") }
+                }) { Text(if (folderInvalidated) "重新选择文件夹" else "选择文件夹") }
             },
             dismissButton = { TextButton(onClick = { viewModel.dismissBackupSetup() }) { Text("稍后设置") } }
         )

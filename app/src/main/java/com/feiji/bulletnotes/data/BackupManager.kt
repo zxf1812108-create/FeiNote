@@ -112,9 +112,64 @@ object BackupManager {
         } catch (_: Exception) { false }
     }
 
+    /** 读取当前已授权备份文件夹的可读路径/名称；若未设置或目录已被外部重命名/删除则返回 null。 */
+    fun getBackupFolderDisplayName(context: Context): String? {
+        if (!hasBackupFolder(context)) return null
+        return try {
+            val root = tree(context)
+            val treeId = DocumentsContract.getTreeDocumentId(root)
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(root, treeId)
+            var found = false
+            var queriedName: String? = null
+            context.contentResolver.query(
+                docUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                    if (mime == null || mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        found = true
+                        val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        if (nameCol >= 0) {
+                            queriedName = cursor.getString(nameCol)?.takeIf { it.isNotBlank() }
+                        }
+                    }
+                }
+            }
+            if (!found) return null
+
+            val primaryRelativePath = if (treeId.startsWith("primary:")) {
+                treeId.removePrefix("primary:").trim('/')
+            } else {
+                ""
+            }
+            when {
+                primaryRelativePath.isNotEmpty() -> primaryRelativePath
+                !queriedName.isNullOrBlank() -> queriedName
+                else -> treeId.substringAfter(':', treeId).ifBlank { "已授权文件夹" }
+            }
+        } catch (e: Exception) {
+            Log.w("FeiJiBackup", "Backup folder accessibility/name check failed", e)
+            null
+        }
+    }
+
+    /** 校验已授权备份目录在磁盘上仍存在且可访问（防止外部重命名或删除目录后静默失效）。 */
+    fun isBackupFolderAccessible(context: Context): Boolean =
+        getBackupFolderDisplayName(context) != null
+
     fun setBackupFolder(context: Context, uri: Uri, flags: Int) {
         val grants = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         require(grants == (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) { "需要文件夹读写权限" }
+        val previousRaw = prefs(context).getString(KEY_TREE, null)
         context.contentResolver.takePersistableUriPermission(uri, grants)
         prefs(context).edit()
             .putString(KEY_TREE, uri.toString())
@@ -122,6 +177,14 @@ object BackupManager {
             .remove(KEY_IMAGE_MIRROR_TREE)
             .remove(KEY_IMAGE_MIRROR_MAP)
             .commit()
+        if (!previousRaw.isNullOrBlank() && previousRaw != uri.toString()) {
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    Uri.parse(previousRaw),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+        }
     }
 
     private fun tree(context: Context): Uri = Uri.parse(

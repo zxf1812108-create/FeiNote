@@ -164,13 +164,18 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private val _starReviewUndoEvent = MutableStateFlow<StarReviewUndoEvent?>(null)
     val starReviewUndoEvent: StateFlow<StarReviewUndoEvent?> = _starReviewUndoEvent.asStateFlow()
 
-    // 文件夹首次授权与备份列表
+    // 文件夹首次授权、目录名展示与备份列表
     private val _needsBackupSetup = MutableStateFlow(false)
     val needsBackupSetup: StateFlow<Boolean> = _needsBackupSetup.asStateFlow()
+    private val _backupFolderInvalidated = MutableStateFlow(false)
+    val backupFolderInvalidated: StateFlow<Boolean> = _backupFolderInvalidated.asStateFlow()
+    private val _backupFolderDisplayName = MutableStateFlow<String?>(null)
+    val backupFolderDisplayName: StateFlow<String?> = _backupFolderDisplayName.asStateFlow()
     private val _backupFiles = MutableStateFlow<List<BackupManager.BackupFile>>(emptyList())
     val backupFiles: StateFlow<List<BackupManager.BackupFile>> = _backupFiles.asStateFlow()
     private val _todayBackupPrompt = MutableStateFlow<BackupManager.BackupFile?>(null)
     val todayBackupPrompt: StateFlow<BackupManager.BackupFile?> = _todayBackupPrompt.asStateFlow()
+    @Volatile private var backupSetupDismissedInSession: Boolean = false
     // 图片选择与导入状态由 ViewModel 托管，确保跨 Activity 重建与列表项重组不丢图
     data class ImageImportEvent(
         val eventId: Long,
@@ -244,7 +249,23 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             refreshTodayOnForegroundIfNeeded()
             purgeExpiredTrash()
             viewModelScope.launch(Dispatchers.IO) {
-                cleanOldBackupsSafely(getApplication())
+                val app = getApplication<Application>()
+                if (BackupManager.hasBackupFolder(app)) {
+                    val folderName = BackupManager.getBackupFolderDisplayName(app)
+                    _backupFolderDisplayName.value = folderName
+                    if (folderName != null) {
+                        _backupFolderInvalidated.value = false
+                        cleanOldBackupsSafely(app)
+                        startBackupLoop()
+                    } else {
+                        _backupFolderInvalidated.value = true
+                        if (!backupSetupDismissedInSession) {
+                            _needsBackupSetup.value = true
+                        }
+                    }
+                } else {
+                    _backupFolderDisplayName.value = null
+                }
             }
             startForegroundWebDavSyncLoop()
             scheduleStarRolloverAfterInitialSync()
@@ -523,33 +544,57 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissBackupSetup() { _needsBackupSetup.value = false }
-
-    fun onBackupFolderSelected(uri: Uri, flags: Int) {
+    fun dismissBackupSetup() {
+        backupSetupDismissedInSession = true
         _needsBackupSetup.value = false
+    }
+
+    fun onBackupFolderSelected(uri: Uri, flags: Int, isManualSwitch: Boolean = false) {
+        _needsBackupSetup.value = false
+        backupSetupDismissedInSession = false
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             try {
                 BackupManager.setBackupFolder(app, uri, flags)
-                backupMutex.withLock {
-                    BackupManager.cleanOldBackupsOncePerDay(app)
-                    // 必须先检查当天备份，再决定是否写入；否则初始化备份会覆盖待恢复文件。
-                    val todayBackup = BackupManager.findTodayBackup(app)
-                    if (todayBackup != null) {
-                        _todayBackupPrompt.value = todayBackup
-                        _userMessage.value = "发现当天备份，请选择是否恢复"
-                        return@withLock
+                val folderName = BackupManager.getBackupFolderDisplayName(app)
+                _backupFolderDisplayName.value = folderName
+                _backupFolderInvalidated.value = false
+                contentWriteMutex.withLock {
+                    backupMutex.withLock {
+                        runCatching { BackupManager.cleanOldBackupsOncePerDay(app) }
+                        val allNotes = noteDao.getAllNotesForBackup()
+                        val hasLocalNotes = allNotes.any { !it.isDeleted }
+                        // 仅在本地尚无笔记（如首次安装/重装）且所选目录已有当天备份时，才询问是否覆盖恢复，
+                        // 避免已有数据时更换备份文件夹误触发覆盖弹窗。
+                        if (!hasLocalNotes) {
+                            val todayBackup = BackupManager.findTodayBackup(app)
+                            if (todayBackup != null) {
+                                _todayBackupPrompt.value = todayBackup
+                                _backupFiles.value = runCatching { BackupManager.listBackups(app) }.getOrDefault(emptyList())
+                                _userMessage.value = "发现当天备份，请选择是否恢复"
+                                return@withLock
+                            }
+                        }
+                        val success = BackupManager.exportBackup(app, noteDao)
+                        if (success) lastSnapshot = BackupManager.snapshotJson(app, allNotes)
+                        runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
+                        _backupFiles.value = runCatching { BackupManager.listBackups(app) }.getOrDefault(emptyList())
+                        val label = folderName ?: "所选文件夹"
+                        _userMessage.value = when {
+                            success && isManualSwitch -> "备份文件夹已更换为「$label」，最新备份与图片已同步"
+                            success && hasLocalNotes -> "备份文件夹已更新为「$label」，最新备份与图片已同步"
+                            success -> "备份文件夹已设置，今日备份已保存"
+                            else -> "文件夹已设置，但备份写入失败"
+                        }
                     }
-                    val success = BackupManager.exportBackup(app, noteDao)
-                    val allNotes = noteDao.getAllNotesForBackup()
-                    if (success) lastSnapshot = BackupManager.snapshotJson(app, allNotes)
-                    runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
-                    _userMessage.value = if (success) "备份文件夹已设置，今日备份已保存" else "文件夹已设置，但备份写入失败"
                 }
                 if (_todayBackupPrompt.value == null) startBackupLoop()
             } catch (e: Exception) {
                 _userMessage.value = "备份文件夹授权失败：${e.localizedMessage ?: "未知错误"}"
-                _needsBackupSetup.value = true
+                if (!BackupManager.isBackupFolderAccessible(app)) {
+                    _backupFolderDisplayName.value = null
+                    _needsBackupSetup.value = true
+                }
             }
         }
     }
@@ -606,6 +651,20 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     fun loadBackupFiles() {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
+            val folderName = BackupManager.getBackupFolderDisplayName(app)
+            _backupFolderDisplayName.value = folderName
+            if (folderName == null) {
+                _backupFiles.value = emptyList()
+                val hadConfigured = BackupManager.hasBackupFolder(app)
+                _backupFolderInvalidated.value = hadConfigured
+                _userMessage.value = if (hadConfigured) {
+                    "原备份文件夹已失效或被重命名，请点击更换文件夹"
+                } else {
+                    "尚未设置备份文件夹，请先选择文件夹"
+                }
+                return@launch
+            }
+            _backupFolderInvalidated.value = false
             cleanOldBackupsSafely(app)
             try {
                 _backupFiles.value = BackupManager.listBackups(app)
@@ -717,7 +776,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     // 清理失败不影响本次备份结果，留待下次重试
                 }
             } else {
-                _userMessage.value = "自动备份失败，请检查备份文件夹权限"
+                if (!BackupManager.isBackupFolderAccessible(app)) {
+                    _backupFolderDisplayName.value = null
+                    _backupFolderInvalidated.value = true
+                    if (!backupSetupDismissedInSession) {
+                        _needsBackupSetup.value = true
+                    }
+                    _userMessage.value = "备份文件夹已失效或被重命名，请重新选择"
+                } else {
+                    _userMessage.value = "自动备份失败，请检查备份文件夹权限"
+                }
             }
         }
         runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
@@ -782,8 +850,22 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             delay(4_000L)
             runOrphanImageCleanup()
         }
-        if (BackupManager.hasBackupFolder(application)) startBackupLoop()
-        else _needsBackupSetup.value = true
+        if (BackupManager.hasBackupFolder(application)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val folderName = BackupManager.getBackupFolderDisplayName(application)
+                _backupFolderDisplayName.value = folderName
+                if (folderName != null) {
+                    _backupFolderInvalidated.value = false
+                    startBackupLoop()
+                } else {
+                    _backupFolderInvalidated.value = true
+                    _needsBackupSetup.value = true
+                    _userMessage.value = "原备份文件夹已失效或被重命名，请重新选择"
+                }
+            }
+        } else {
+            _needsBackupSetup.value = true
+        }
         startWebDavLoop()
     }
 
