@@ -412,6 +412,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 if (_todayBackupPrompt.value == null) {
                     backupIfChanged(app)
                 }
+            } else if (imagesChanged && _todayBackupPrompt.value == null) {
+                syncImagesToBackupFolderAsync(app)
             }
             if (fromWifi && (notesChanged || settingsChanged || imagesChanged)) {
                 _userMessage.value = "已与局域网设备完成同步"
@@ -539,7 +541,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         return@withLock
                     }
                     val success = BackupManager.exportBackup(app, noteDao)
-                    if (success) lastSnapshot = BackupManager.snapshotJson(app, noteDao.getAllNotesForBackup())
+                    val allNotes = noteDao.getAllNotesForBackup()
+                    if (success) lastSnapshot = BackupManager.snapshotJson(app, allNotes)
+                    runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
                     _userMessage.value = if (success) "备份文件夹已设置，今日备份已保存" else "文件夹已设置，但备份写入失败"
                 }
                 if (_todayBackupPrompt.value == null) startBackupLoop()
@@ -698,10 +702,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * 在正文写入锁和备份锁都已持有时调用。
      * 只有完整数据快照发生变化才写备份；写入失败时不更新比较基线，留待下次重试。
+     * 同时同步更新飞记外部文件夹「图片/」子目录中的压缩图镜像与重命名。
      */
     private suspend fun backupIfChangedLocked(app: Application) {
         if (!BackupManager.hasBackupFolder(app)) return
-        val current = BackupManager.snapshotJson(app, noteDao.getAllNotesForBackup())
+        val allNotes = noteDao.getAllNotesForBackup()
+        val current = BackupManager.snapshotJson(app, allNotes)
         if (current != lastSnapshot) {
             if (BackupManager.exportBackup(app, noteDao)) {
                 lastSnapshot = current
@@ -714,6 +720,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 _userMessage.value = "自动备份失败，请检查备份文件夹权限"
             }
         }
+        runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
     }
 
     /** 立即检查并备份；同时等待正在进行的正文写入，避免导出旧内容。 */
@@ -721,6 +728,19 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         contentWriteMutex.withLock {
             backupMutex.withLock {
                 backupIfChangedLocked(app)
+            }
+        }
+    }
+
+    /** 异步将当前压缩图片镜像同步到授权飞记文件夹「图片/」（不阻塞正文输入）。 */
+    private fun syncImagesToBackupFolderAsync(app: Application) {
+        if (!BackupManager.hasBackupFolder(app)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = contentWriteMutex.withLock {
+                noteDao.getAllNotesForBackup()
+            }
+            backupMutex.withLock {
+                runCatching { BackupManager.syncImagesToBackupFolder(app, snapshot) }
             }
         }
     }
@@ -735,10 +755,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     _userMessage.value = "清理旧备份失败：${e.localizedMessage ?: "未知错误"}"
                 }
             }
-            // 启动时记录当前数据作为比较基线；退出编辑时立即备份，另每 5 分钟兜底检查。
+            // 启动时记录当前数据作为比较基线并一次性补齐历史存量图片到「图片/」；退出编辑时立即备份，另每 5 分钟兜底检查。
             contentWriteMutex.withLock {
                 backupMutex.withLock {
-                    lastSnapshot = BackupManager.snapshotJson(app, noteDao.getAllNotesForBackup())
+                    val allNotes = noteDao.getAllNotesForBackup()
+                    lastSnapshot = BackupManager.snapshotJson(app, allNotes)
+                    runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
                 }
             }
             while (isActive) {
@@ -1433,6 +1455,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (shouldNotifySync) {
                     notifyLocalDataChangedForSync()
+                } else if (appendedCount > 0 && _todayBackupPrompt.value == null) {
+                    // 仍在编辑态时也立即异步镜像压缩图到外部「图片/」目录，不阻塞继续打字
+                    syncImagesToBackupFolderAsync(app)
                 }
                 if (failedCount > 0) {
                     _userMessage.value = if (appendedCount == 0) {

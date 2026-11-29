@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
 import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
 import java.time.LocalDate
@@ -32,6 +33,12 @@ object BackupManager {
     private const val PREFS = "feiji_bullet_notes_prefs"
     private const val KEY_TREE = "saf_backup_tree_uri_v124"
     private const val KEY_CLEANED = "backup_cleanup_date_v125"
+    private const val KEY_IMAGE_MIRROR_TREE = "saf_image_mirror_tree_v1"
+    private const val KEY_IMAGE_MIRROR_MAP = "saf_image_mirror_map_v1"
+
+    private const val IMAGES_SUBDIR_NAME = "图片"
+    private const val NOMEDIA_FILE_NAME = ".nomedia"
+    private const val TEMP_RENAME_PREFIX = ".__feiji_tmp_"
 
     private const val BACKUP_SCHEMA_VERSION = 2
     private const val ENC_VERSION = 1
@@ -44,10 +51,19 @@ object BackupManager {
     private const val ENC_GCM_TAG_BITS = 128
 
     private val gson = Gson()
+    private val stringMapType = object : TypeToken<Map<String, String>>() {}.type
     private val nameDate = DateTimeFormatter.ofPattern("yyMMdd")
     private val filePattern = Regex("""^飞记备份 (\d{6})(?:\.json)?$""")
     // 清理旧备份时同时兼容系统/网盘因重名产生的序号副本（如“飞记备份 261120 (1).json”）。
     private val cleanupFilePattern = Regex("""^飞记备份 (\d{6})(?:\s*\(\d+\))?(?:\.json)?$""")
+
+    private data class SafEntry(
+        val docId: String,
+        val name: String,
+        val mimeType: String,
+        val size: Long,
+        val uri: Uri
+    )
 
     data class BackupFile(val name: String, val uri: Uri)
 
@@ -100,7 +116,12 @@ object BackupManager {
         val grants = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         require(grants == (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) { "需要文件夹读写权限" }
         context.contentResolver.takePersistableUriPermission(uri, grants)
-        prefs(context).edit().putString(KEY_TREE, uri.toString()).remove(KEY_CLEANED).commit()
+        prefs(context).edit()
+            .putString(KEY_TREE, uri.toString())
+            .remove(KEY_CLEANED)
+            .remove(KEY_IMAGE_MIRROR_TREE)
+            .remove(KEY_IMAGE_MIRROR_MAP)
+            .commit()
     }
 
     private fun tree(context: Context): Uri = Uri.parse(
@@ -264,6 +285,409 @@ object BackupManager {
             Log.e("FeiJiBackup", "Backup failed", e)
             false
         }
+    }
+
+    /**
+     * 将笔记引用的朋友圈压缩图镜像同步到授权飞记文件夹的「图片/」子目录：
+     * - 自动创建「图片/」及 `.nomedia` 空文件，避免笔记压缩图混入手机系统相册，但文件管理器完整可见；
+     * - 文件名直接使用可读命名（如 `261128-1.jpg`、`261128-公园1.jpg`），并安全支持两阶段重命名（含排序互换）；
+     * - 自动补齐存量图片、同步 Wi-Fi 传来的图片，并在彻底删除或清空回收站后清理不再被引用的受管图片；
+     * - 绝不触碰用户在「图片/」中自行存放的其他无关文件。
+     */
+    suspend fun syncImagesToBackupFolder(
+        context: Context,
+        allNotes: Collection<NoteEntity>
+    ): Int = withContext(Dispatchers.IO) {
+        if (!hasBackupFolder(context)) return@withContext 0
+        try {
+            val root = tree(context)
+            val desiredByInternalFile = buildDesiredImageMirrorMap(context, allNotes)
+            val previousMap = loadImageMirrorMap(context, root)
+
+            if (desiredByInternalFile.isEmpty() && previousMap.isEmpty()) {
+                return@withContext 0
+            }
+
+            val imagesDir = findImagesDir(context, root, createIfMissing = desiredByInternalFile.isNotEmpty())
+                ?: return@withContext 0
+            val entries = queryDirEntries(context, root, imagesDir.docId)
+            ensureNoMediaFile(context, imagesDir, entries)
+
+            val resolver = context.contentResolver
+            val filesByName = LinkedHashMap<String, SafEntry>(entries.size)
+            for (entry in entries) {
+                if (entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                if (entry.name == NOMEDIA_FILE_NAME) continue
+                filesByName[entry.name] = entry
+            }
+
+            var changes = 0
+
+            // 阶段 1：处理可读名变更（例如退出编辑触发 @公园 重命名或拖动调整图片顺序）
+            val pendingRenames = LinkedHashMap<String, String>() // internalFile -> currentSafName
+            for ((internalFile, desiredName) in desiredByInternalFile) {
+                val prevName = previousMap[internalFile] ?: continue
+                if (prevName != desiredName && filesByName.containsKey(prevName)) {
+                    pendingRenames[internalFile] = prevName
+                }
+            }
+
+            // 1a：若目标名已被占用（例如 公园1 与 公园2 互换顺序），先将旧文件移到临时名解除冲突
+            for ((internalFile, currentName) in pendingRenames.toMap()) {
+                val desiredName = desiredByInternalFile[internalFile] ?: continue
+                if (filesByName.containsKey(desiredName)) {
+                    val doc = filesByName[currentName] ?: continue
+                    val tempName = "$TEMP_RENAME_PREFIX$internalFile"
+                    val renamedUri = runCatching {
+                        DocumentsContract.renameDocument(resolver, doc.uri, tempName)
+                    }.getOrNull()
+                    if (renamedUri != null) {
+                        val actualName = queryDisplayName(context, renamedUri) ?: tempName
+                        val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
+                        filesByName.remove(currentName)
+                        filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                        pendingRenames[internalFile] = actualName
+                    }
+                }
+            }
+
+            // 1b：执行最终重命名
+            for ((internalFile, currentName) in pendingRenames) {
+                val desiredName = desiredByInternalFile[internalFile] ?: continue
+                if (filesByName.containsKey(desiredName)) continue
+                val doc = filesByName[currentName] ?: continue
+                val renamedUri = runCatching {
+                    DocumentsContract.renameDocument(resolver, doc.uri, desiredName)
+                }.getOrNull()
+                if (renamedUri != null) {
+                    val actualName = queryDisplayName(context, renamedUri) ?: desiredName
+                    val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
+                    filesByName.remove(currentName)
+                    filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                    changes++
+                }
+            }
+
+            // 阶段 2：写入缺失或体积不一致的压缩图片（覆盖新增插入、同 Wi-Fi 同步及历史存量补齐）
+            val currentMapped = LinkedHashMap<String, String>(desiredByInternalFile.size)
+            for ((internalFile, desiredName) in desiredByInternalFile) {
+                val localFile = NoteImageStore.resolveSafeImageFile(context, internalFile) ?: continue
+                if (!localFile.isFile || localFile.length() <= 0L) continue
+
+                val existing = filesByName[desiredName]
+                val ownedByOtherInternal = previousMap.any { (k, v) -> v == desiredName && k != internalFile }
+                val alreadyUpToDate = existing != null &&
+                    existing.size == localFile.length() &&
+                    !ownedByOtherInternal
+
+                if (alreadyUpToDate) {
+                    currentMapped[internalFile] = desiredName
+                    continue
+                }
+
+                val targetUri = existing?.uri ?: runCatching {
+                    DocumentsContract.createDocument(
+                        resolver,
+                        imagesDir.uri,
+                        NoteImageStore.mimeTypeForFilename(desiredName),
+                        desiredName
+                    )
+                }.getOrNull()
+
+                if (targetUri != null) {
+                    val written = runCatching {
+                        val out = resolver.openOutputStream(targetUri, "rwt")
+                            ?: resolver.openOutputStream(targetUri, "w")
+                            ?: error("无法打开图片输出流")
+                        out.use { output ->
+                            FileInputStream(localFile).use { input ->
+                                input.copyTo(output)
+                            }
+                            output.flush()
+                        }
+                        true
+                    }.getOrDefault(false)
+
+                    if (written) {
+                        val actualName = queryDisplayName(context, targetUri) ?: desiredName
+                        val docId = runCatching { DocumentsContract.getDocumentId(targetUri) }.getOrDefault("")
+                        filesByName[actualName] = SafEntry(
+                            docId = docId,
+                            name = actualName,
+                            mimeType = NoteImageStore.mimeTypeForFilename(actualName),
+                            size = localFile.length(),
+                            uri = targetUri
+                        )
+                        currentMapped[internalFile] = actualName
+                        changes++
+                    }
+                }
+            }
+
+            // 阶段 3：清理已被彻底删除/改名遗留的受管图片与临时文件，绝不删除用户自放的无关文件
+            val desiredNames = currentMapped.values.toSet()
+            val managedOldNames = previousMap.values.toSet()
+            for ((name, doc) in filesByName.toList()) {
+                val shouldRemove = (name in managedOldNames && name !in desiredNames) ||
+                    name.startsWith(TEMP_RENAME_PREFIX)
+                if (shouldRemove && deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                    changes++
+                }
+            }
+
+            saveImageMirrorMap(context, root, currentMapped)
+            changes
+        } catch (e: Exception) {
+            Log.w("FeiJiBackup", "Sync images to backup folder failed", e)
+            0
+        }
+    }
+
+    /**
+     * 恢复备份时，若应用私有目录缺少笔记引用的图片（例如卸载重装或换机拷入飞记文件夹），
+     * 自动从授权飞记文件夹的「图片/」子目录按可读文件名找回并写回私有存储。
+     */
+    suspend fun restoreMissingImagesFromBackupFolder(
+        context: Context,
+        notes: Collection<NoteEntity>
+    ): Int = withContext(Dispatchers.IO) {
+        if (!hasBackupFolder(context)) return@withContext 0
+        try {
+            val root = tree(context)
+            val imagesDir = findImagesDir(context, root, createIfMissing = false) ?: return@withContext 0
+            val entries = queryDirEntries(context, root, imagesDir.docId)
+            if (entries.isEmpty()) return@withContext 0
+
+            val filesByName = HashMap<String, SafEntry>(entries.size)
+            for (entry in entries) {
+                if (entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                if (entry.name == NOMEDIA_FILE_NAME) continue
+                filesByName[entry.name] = entry
+            }
+            if (filesByName.isEmpty()) return@withContext 0
+
+            val targets = LinkedHashMap<String, String>() // internalFile -> displayName
+            for (note in notes) {
+                for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
+                    if (att.file !in targets) {
+                        targets[att.file] = att.name
+                    }
+                }
+            }
+            for (legacyFile in NoteImageStore.extractAllReferencedFilenamesFromNotes(notes)) {
+                if (legacyFile !in targets) {
+                    targets[legacyFile] = legacyFile
+                }
+            }
+
+            val resolver = context.contentResolver
+            val restoredMap = loadImageMirrorMap(context, root).toMutableMap()
+            var restoredCount = 0
+
+            for ((internalFile, displayName) in targets) {
+                val existingLocal = NoteImageStore.resolveSafeImageFile(context, internalFile)
+                if (existingLocal != null && existingLocal.isFile && existingLocal.length() > 0L) {
+                    continue
+                }
+                val doc = filesByName[displayName] ?: filesByName[internalFile] ?: continue
+                if (doc.size > NoteImageStore.MAX_SYNC_IMAGE_BYTES.toLong()) continue
+                val bytes = runCatching {
+                    resolver.openInputStream(doc.uri)?.use { it.readBytes() }
+                }.getOrNull() ?: continue
+                if (NoteImageStore.saveSyncedImageBytes(context, internalFile, bytes)) {
+                    restoredMap[internalFile] = doc.name
+                    restoredCount++
+                }
+            }
+
+            if (restoredCount > 0) {
+                saveImageMirrorMap(context, root, restoredMap)
+            }
+            restoredCount
+        } catch (e: Exception) {
+            Log.w("FeiJiBackup", "Restore images from backup folder failed", e)
+            0
+        }
+    }
+
+    private fun buildDesiredImageMirrorMap(
+        context: Context,
+        allNotes: Collection<NoteEntity>
+    ): LinkedHashMap<String, String> {
+        val orderedNotes = allNotes.sortedWith(
+            compareBy<NoteEntity> { it.dateString }.thenBy { it.orderIndex }.thenBy { it.id }
+        )
+        val desired = LinkedHashMap<String, String>()
+        val usedNames = HashSet<String>()
+
+        for (note in orderedNotes) {
+            for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
+                if (att.file in desired) continue
+                val localFile = NoteImageStore.resolveSafeImageFile(context, att.file) ?: continue
+                if (!localFile.isFile || localFile.length() <= 0L) continue
+                val safeBaseName = ensureImageExtension(
+                    NoteImageStore.sanitizeDisplayName(att.name).ifBlank { att.file },
+                    att.file
+                )
+                val uniqueName = disambiguateDisplayName(safeBaseName, usedNames)
+                desired[att.file] = uniqueName
+                usedNames.add(uniqueName)
+            }
+        }
+
+        for (legacyFile in NoteImageStore.extractAllReferencedFilenamesFromNotes(orderedNotes)) {
+            if (legacyFile in desired) continue
+            val localFile = NoteImageStore.resolveSafeImageFile(context, legacyFile) ?: continue
+            if (!localFile.isFile || localFile.length() <= 0L) continue
+            val uniqueName = disambiguateDisplayName(legacyFile, usedNames)
+            desired[legacyFile] = uniqueName
+            usedNames.add(uniqueName)
+        }
+        return desired
+    }
+
+    private fun ensureImageExtension(displayName: String, internalFile: String): String {
+        val trimmed = displayName.trim()
+        val hasValidExt = trimmed.endsWith(".jpg", ignoreCase = true) ||
+            trimmed.endsWith(".jpeg", ignoreCase = true) ||
+            trimmed.endsWith(".png", ignoreCase = true) ||
+            trimmed.endsWith(".webp", ignoreCase = true)
+        if (hasValidExt) return trimmed
+        val ext = internalFile.substringAfterLast('.', "jpg")
+        return "$trimmed.$ext"
+    }
+
+    private fun disambiguateDisplayName(baseName: String, usedNames: Set<String>): String {
+        if (baseName !in usedNames) return baseName
+        val dotIdx = baseName.lastIndexOf('.')
+        val stem = if (dotIdx > 0) baseName.substring(0, dotIdx) else baseName
+        val ext = if (dotIdx > 0) baseName.substring(dotIdx) else ""
+        var suffix = 2
+        while (true) {
+            val candidate = "${stem}_$suffix$ext"
+            if (candidate !in usedNames) return candidate
+            suffix++
+        }
+    }
+
+    private fun queryDirEntries(context: Context, root: Uri, dirDocId: String): List<SafEntry> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(root, dirDocId)
+        val result = mutableListOf<SafEntry>()
+        context.contentResolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            while (cursor.moveToNext()) {
+                val id = if (idCol >= 0) cursor.getString(idCol) else null
+                val name = if (nameCol >= 0) cursor.getString(nameCol) else null
+                if (id.isNullOrBlank() || name.isNullOrBlank()) continue
+                val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(root, id)
+                result.add(SafEntry(docId = id, name = name, mimeType = mime, size = size, uri = docUri))
+            }
+        }
+        return result
+    }
+
+    private fun findImagesDir(context: Context, root: Uri, createIfMissing: Boolean): SafEntry? {
+        val rootDocId = DocumentsContract.getTreeDocumentId(root)
+        val rootEntries = queryDirEntries(context, root, rootDocId)
+        val existing = rootEntries.firstOrNull {
+            it.mimeType == DocumentsContract.Document.MIME_TYPE_DIR && it.name == IMAGES_SUBDIR_NAME
+        }
+        if (existing != null) return existing
+        if (!createIfMissing) return null
+
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(root, rootDocId)
+        val createdUri = runCatching {
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                parentUri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                IMAGES_SUBDIR_NAME
+            )
+        }.getOrNull() ?: return null
+        val createdDocId = runCatching { DocumentsContract.getDocumentId(createdUri) }.getOrNull() ?: return null
+        return SafEntry(
+            docId = createdDocId,
+            name = IMAGES_SUBDIR_NAME,
+            mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+            size = 0L,
+            uri = createdUri
+        )
+    }
+
+    private fun ensureNoMediaFile(context: Context, imagesDir: SafEntry, existingEntries: List<SafEntry>) {
+        if (existingEntries.any { it.name == NOMEDIA_FILE_NAME }) return
+        val resolver = context.contentResolver
+        val createdUri = runCatching {
+            DocumentsContract.createDocument(
+                resolver,
+                imagesDir.uri,
+                "application/octet-stream",
+                NOMEDIA_FILE_NAME
+            )
+        }.getOrNull() ?: return
+        val actualName = queryDisplayName(context, createdUri)
+        if (!actualName.isNullOrBlank() && actualName != NOMEDIA_FILE_NAME) {
+            runCatching {
+                DocumentsContract.renameDocument(resolver, createdUri, NOMEDIA_FILE_NAME)
+            }
+        }
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun deleteSafDocument(context: Context, docUri: Uri, parentUri: Uri): Boolean {
+        val resolver = context.contentResolver
+        return runCatching {
+            DocumentsContract.deleteDocument(resolver, docUri)
+        }.getOrDefault(false) || runCatching {
+            DocumentsContract.removeDocument(resolver, docUri, parentUri)
+        }.getOrDefault(false)
+    }
+
+    private fun loadImageMirrorMap(context: Context, root: Uri): Map<String, String> {
+        val sp = prefs(context)
+        if (sp.getString(KEY_IMAGE_MIRROR_TREE, null) != root.toString()) {
+            return emptyMap()
+        }
+        val raw = sp.getString(KEY_IMAGE_MIRROR_MAP, null) ?: return emptyMap()
+        return runCatching {
+            gson.fromJson<Map<String, String>>(raw, stringMapType).orEmpty()
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveImageMirrorMap(context: Context, root: Uri, map: Map<String, String>) {
+        prefs(context).edit()
+            .putString(KEY_IMAGE_MIRROR_TREE, root.toString())
+            .putString(KEY_IMAGE_MIRROR_MAP, gson.toJson(map))
+            .apply()
     }
 
     /** 判断字节内容是否已经是飞记加密备份格式，避免重复加密。 */
@@ -534,6 +958,7 @@ object BackupManager {
                 )
             }
             noteDao.restoreAllFromBackup(sanitizedNotes)
+            val restoredImagesCount = restoreMissingImagesFromBackupFolder(context, sanitizedNotes)
 
             val hasSettings = restoredSettings != null
             if (restoredSettings != null) {
@@ -570,11 +995,16 @@ object BackupManager {
                 )
             }
 
+            val prefix = if (isEncrypted) "已解密并恢复" else "已从备份恢复"
             val msg = when {
-                isEncrypted && hasSettings -> "已解密并恢复 ${notes.size} 条笔记及设置"
-                isEncrypted -> "已解密并恢复 ${notes.size} 条笔记"
-                hasSettings -> "已从备份恢复 ${notes.size} 条笔记及设置"
-                else -> "已从备份恢复 ${notes.size} 条笔记"
+                hasSettings && restoredImagesCount > 0 ->
+                    "$prefix ${notes.size} 条笔记、设置及 $restoredImagesCount 张图片"
+                hasSettings ->
+                    "$prefix ${notes.size} 条笔记及设置"
+                restoredImagesCount > 0 ->
+                    "$prefix ${notes.size} 条笔记及 $restoredImagesCount 张图片"
+                else ->
+                    "$prefix ${notes.size} 条笔记"
             }
             RestoreResult.Success(notes.size, msg)
         } catch (e: Exception) {
