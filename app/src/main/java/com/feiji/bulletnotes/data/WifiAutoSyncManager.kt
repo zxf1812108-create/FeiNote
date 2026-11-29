@@ -10,14 +10,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -28,11 +35,14 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
@@ -42,7 +52,7 @@ import javax.crypto.spec.SecretKeySpec
  *   1. UDP 广播仅携带密码派生的 groupHash 与数据状态摘要 stateHash，不暴露密码与任何明文内容；
  *   2. stateHash 一致时直接跳过连接，零流量打扰；
  *   3. stateHash 不一致时由 deviceId 较大的一端单向发起加密 TCP 连接（PBKDF2 + AES-256-GCM + 随机 Nonce 防重放）；
- *   4. 单次往返完成「笔记 + 回收站 + 删除墓碑 + WebDAV/同步设置」的确定性双向合并，确保两端收敛到完全一致状态。
+ *   4. 单次连接依次完成「笔记/回收站/墓碑/设置」双向合并、「缺失图片与视频封面」增量补发、以及「缺失视频」256KB 流式分块加密传输（全文件 SHA-256 校验与原子落盘）。
  */
 object WifiAutoSyncManager {
     private const val TAG = "FeiJiWifiSync"
@@ -51,15 +61,37 @@ object WifiAutoSyncManager {
     private const val PROTOCOL_VERSION = 1
     private const val BEACON_INTERVAL_MS = 2_500L
     private const val PEER_SYNC_COOLDOWN_MS = 3_000L
+    private const val PEER_VIDEO_FAILURE_COOLDOWN_MS = 60_000L
     private const val UNICAST_REPLY_COOLDOWN_MS = 2_000L
     private const val TCP_CONNECT_TIMEOUT_MS = 4_000
     private const val TCP_READ_TIMEOUT_MS = 15_000
     private const val TCP_IMAGE_TIMEOUT_MS = 25_000
+    private const val TCP_VIDEO_CHUNK_TIMEOUT_MS = 30_000
     private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
     private const val MAX_IMAGES_PER_SESSION = 40
+    private const val MAX_VIDEOS_PER_SESSION = 5
+    private const val VIDEO_CHUNK_BYTES = 256 * 1024
     private const val IMAGE_FRAME_TYPE_DATA: Byte = 1
     private const val IMAGE_FRAME_TYPE_DONE: Byte = 2
+    private const val VIDEO_FRAME_START: Byte = 11
+    private const val VIDEO_FRAME_CHUNK: Byte = 12
+    private const val VIDEO_FRAME_END: Byte = 13
+    private const val VIDEO_FRAME_BATCH_DONE: Byte = 14
+    private const val VIDEO_DIR_INITIATOR_TO_RESPONDER: Byte = 1
+    private const val VIDEO_DIR_RESPONDER_TO_INITIATOR: Byte = 2
+    private const val VIDEO_GCM_IV_BYTES = 12
+    private const val VIDEO_GCM_TAG_BITS = 128
     private const val GROUP_HMAC_DOMAIN = "feiji-wifi-sync-group-v1"
+    private const val VIDEO_KDF_DOMAIN = "feiji-wifi-video-session-v1|"
+
+    data class VideoSyncProgress(
+        val filename: String,
+        val isUploading: Boolean,
+        val progress: Int
+    )
+
+    private val _videoSyncProgress = MutableStateFlow<VideoSyncProgress?>(null)
+    val videoSyncProgress: StateFlow<VideoSyncProgress?> = _videoSyncProgress.asStateFlow()
 
     private val gson = Gson()
     private val secureRandom = SecureRandom()
@@ -67,6 +99,7 @@ object WifiAutoSyncManager {
     private val syncMutex = Mutex()
 
     private val running = AtomicBoolean(false)
+    private val activeSyncInProgress = AtomicBoolean(false)
     @Volatile private var activeScope: CoroutineScope? = null
     @Volatile private var udpSocket: DatagramSocket? = null
     @Volatile private var tcpServerSocket: ServerSocket? = null
@@ -76,7 +109,7 @@ object WifiAutoSyncManager {
     @Volatile private var activeNoteDao: NoteDao? = null
     @Volatile private var activeWithDbLock: (suspend (suspend () -> Unit) -> Unit)? = null
     @Volatile private var activeIsEditingProvider: (() -> Boolean)? = null
-    @Volatile private var activeOnSyncApplied: ((notesChanged: Boolean, settingsChanged: Boolean, imagesChanged: Boolean) -> Unit)? = null
+    @Volatile private var activeOnSyncApplied: ((notesChanged: Boolean, settingsChanged: Boolean, imagesChanged: Boolean, videosChanged: Boolean) -> Unit)? = null
 
     @Volatile private var activeDeviceId: String = ""
     @Volatile private var activeEncryptionPassword: String = ""
@@ -86,6 +119,7 @@ object WifiAutoSyncManager {
     private val stateDirty = AtomicBoolean(true)
 
     private val peerCooldowns = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val peerFailureBackoffUntil = ConcurrentHashMap<String, Pair<Long, String>>()
     private val unicastReplyTimes = ConcurrentHashMap<String, Long>()
 
     private data class DiscoveryBeacon(
@@ -105,7 +139,9 @@ object WifiAutoSyncManager {
         val tombstones: List<DeletedNoteTombstone>? = null,
         val settings: SyncMergeEngine.SyncableSettings? = null,
         val imageSyncCapable: Boolean = false,
-        val availableImages: List<String>? = null
+        val availableImages: List<String>? = null,
+        val videoSyncCapable: Boolean = false,
+        val availableVideos: List<String>? = null
     )
 
     fun start(
@@ -113,7 +149,7 @@ object WifiAutoSyncManager {
         noteDao: NoteDao,
         withDbLock: suspend (suspend () -> Unit) -> Unit,
         isEditingProvider: () -> Boolean,
-        onSyncApplied: (notesChanged: Boolean, settingsChanged: Boolean, imagesChanged: Boolean) -> Unit
+        onSyncApplied: (notesChanged: Boolean, settingsChanged: Boolean, imagesChanged: Boolean, videosChanged: Boolean) -> Unit
     ) {
         val app = context.applicationContext
         val config = WebDavBackupManager.getConfig(app)
@@ -200,6 +236,7 @@ object WifiAutoSyncManager {
     fun notifyLocalDataChanged() {
         stateDirty.set(true)
         peerCooldowns.clear()
+        peerFailureBackoffUntil.clear()
         val scope = activeScope ?: return
         val sock = udpSocket ?: return
         if (!running.get() || sock.isClosed) return
@@ -211,6 +248,8 @@ object WifiAutoSyncManager {
 
     private fun stopLocked() {
         running.set(false)
+        activeSyncInProgress.set(false)
+        _videoSyncProgress.value = null
         runCatching { activeScope?.cancel() }
         activeScope = null
         runCatching { udpSocket?.close() }
@@ -220,6 +259,7 @@ object WifiAutoSyncManager {
         activeTcpPort = 0
         releaseMulticastLock()
         peerCooldowns.clear()
+        peerFailureBackoffUntil.clear()
         unicastReplyTimes.clear()
     }
 
@@ -297,21 +337,25 @@ object WifiAutoSyncManager {
             return
         }
 
-        // 若本机正在编辑正文，先不主动打断，等退出编辑后通过 notifyLocalDataChanged 立即触发
-        if (activeIsEditingProvider?.invoke() == true) {
+        // 若本机正在编辑正文，或正有同步/视频传输在进行中，先不重复发起连接
+        if (activeIsEditingProvider?.invoke() == true || activeSyncInProgress.get()) {
             return
         }
 
         val senderHost = senderAddr.hostAddress ?: return
         if (activeDeviceId > beacon.dev) {
             val now = System.currentTimeMillis()
+            val backoff = peerFailureBackoffUntil[beacon.dev]
+            if (backoff != null && backoff.second == beacon.hash && now < backoff.first) {
+                return
+            }
             val prev = peerCooldowns[beacon.dev]
             if (prev != null && prev.second == beacon.hash && now - prev.first < PEER_SYNC_COOLDOWN_MS) {
                 return
             }
             peerCooldowns[beacon.dev] = now to beacon.hash
             activeScope?.launch {
-                initiateTcpSync(senderHost, beacon.port, beacon.dev)
+                initiateTcpSync(senderHost, beacon.port, beacon.dev, beacon.hash)
             }
         } else {
             // 从属端收到主控端差异广播时，立即单播回发自身摘要，帮助主控端在 1 秒内发现并连接
@@ -453,64 +497,116 @@ object WifiAutoSyncManager {
 
                 var outcome = SyncMergeEngine.MergeResult()
                 var imagesReceived = 0
+                var videosReceived = 0
 
                 syncMutex.withLock {
                     if (!running.get()) return
-                    if (activeIsEditingProvider?.invoke() == true) {
-                        val deferResp = WifiSyncPacket(
-                            v = PROTOCOL_VERSION,
-                            deviceId = activeDeviceId,
-                            nonce = reqPacket.nonce,
-                            deferred = true
-                        )
-                        val deferBytes = BackupManager.encryptBackupBytes(
-                            gson.toJson(deferResp).toByteArray(Charsets.UTF_8),
+                    activeSyncInProgress.set(true)
+                    try {
+                        if (activeIsEditingProvider?.invoke() == true) {
+                            val deferResp = WifiSyncPacket(
+                                v = PROTOCOL_VERSION,
+                                deviceId = activeDeviceId,
+                                nonce = reqPacket.nonce,
+                                deferred = true
+                            )
+                            val deferBytes = BackupManager.encryptBackupBytes(
+                                gson.toJson(deferResp).toByteArray(Charsets.UTF_8),
+                                password
+                            )
+                            writeFrame(output, deferBytes)
+                            return@withLock
+                        }
+                        outcome = mergeIncomingPacket(reqPacket)
+                        val postMergePacket = buildLocalPacket(reqPacket.nonce)
+                        val responseBytes = BackupManager.encryptBackupBytes(
+                            gson.toJson(postMergePacket).toByteArray(Charsets.UTF_8),
                             password
                         )
-                        writeFrame(output, deferBytes)
-                        return@withLock
-                    }
-                    outcome = mergeIncomingPacket(reqPacket)
-                    val postMergePacket = buildLocalPacket(reqPacket.nonce)
-                    val responseBytes = BackupManager.encryptBackupBytes(
-                        gson.toJson(postMergePacket).toByteArray(Charsets.UTF_8),
-                        password
-                    )
-                    writeFrame(output, responseBytes)
+                        writeFrame(output, responseBytes)
 
-                    val ctx = appContext
-                    if (ctx != null && reqPacket.imageSyncCapable) {
-                        sock.soTimeout = TCP_IMAGE_TIMEOUT_MS
-                        // 阶段 2A：接收发起端补发来的本机缺失图片
-                        imagesReceived = readEncryptedImageBatch(
-                            input = input,
-                            password = password,
-                            expectedNonce = reqPacket.nonce,
-                            context = ctx
-                        )
-                        // 阶段 2B：向发起端发送本机已有而对方缺失的被引用图片
-                        val peerAvailable = reqPacket.availableImages.orEmpty().toSet()
-                        val localAvailable = postMergePacket.availableImages.orEmpty()
-                        val toSend = localAvailable.filter { it !in peerAvailable }
-                        sendEncryptedImageBatch(
-                            output = output,
-                            password = password,
-                            nonce = reqPacket.nonce,
-                            context = ctx,
-                            filenamesToSend = toSend
-                        )
-                    }
+                        val ctx = appContext
+                        if (ctx != null && reqPacket.imageSyncCapable) {
+                            sock.soTimeout = TCP_IMAGE_TIMEOUT_MS
+                            // 阶段 2A：接收发起端补发来的本机缺失图片与视频封面
+                            imagesReceived = readEncryptedImageBatch(
+                                input = input,
+                                password = password,
+                                expectedNonce = reqPacket.nonce,
+                                context = ctx
+                            )
+                            // 阶段 2B：向发起端发送本机已有而对方缺失的被引用图片与封面
+                            val peerAvailable = reqPacket.availableImages.orEmpty().toSet()
+                            val localAvailable = postMergePacket.availableImages.orEmpty()
+                            val toSend = localAvailable.filter { it !in peerAvailable }
+                            sendEncryptedImageBatch(
+                                output = output,
+                                password = password,
+                                nonce = reqPacket.nonce,
+                                context = ctx,
+                                filenamesToSend = toSend
+                            )
+                        }
 
-                    stateDirty.set(true)
-                    refreshStateHashLocked()
+                        stateDirty.set(true)
+                        refreshStateHashLocked()
+
+                        // 阶段 1+2 完成后立刻通知界面刷新正文与视频封面，不等待大视频流传输结束
+                        if (outcome.notesChanged || outcome.settingsChanged || imagesReceived > 0) {
+                            activeOnSyncApplied?.invoke(
+                                outcome.notesChanged,
+                                outcome.settingsChanged,
+                                imagesReceived > 0,
+                                false
+                            )
+                        }
+
+                        // 阶段 3：两端均支持视频同步且可用视频集合存在差异时，执行端到端加密分块流式传输
+                        val peerVideoSet = reqPacket.availableVideos.orEmpty().toSet()
+                        val localVideoList = postMergePacket.availableVideos.orEmpty()
+                        val needVideoPhase = ctx != null &&
+                            reqPacket.videoSyncCapable &&
+                            peerVideoSet != localVideoList.toSet()
+
+                        if (needVideoPhase && ctx != null) {
+                            sock.soTimeout = TCP_VIDEO_CHUNK_TIMEOUT_MS
+                            val sessionKey = deriveVideoSessionKey(password, reqPacket.nonce)
+                            val allowedVideoToCover = buildReferencedVideoCoverMapSnapshot()
+                            // 阶段 3A：接收发起端发送来的本机缺失视频
+                            val receiveRes = readEncryptedVideoBatch(
+                                input = input,
+                                sessionKey = sessionKey,
+                                nonce = reqPacket.nonce,
+                                direction = VIDEO_DIR_INITIATOR_TO_RESPONDER,
+                                context = ctx,
+                                allowedVideoToCover = allowedVideoToCover
+                            )
+                            videosReceived = receiveRes.savedCount
+                            if (receiveRes.completedCleanly && running.get()) {
+                                // 阶段 3B：向发起端发送本机已有而对方缺失的视频
+                                val videosToSend = localVideoList.filter { it !in peerVideoSet }
+                                sendEncryptedVideoBatch(
+                                    output = output,
+                                    sessionKey = sessionKey,
+                                    nonce = reqPacket.nonce,
+                                    direction = VIDEO_DIR_RESPONDER_TO_INITIATOR,
+                                    context = ctx,
+                                    filenamesToSend = videosToSend
+                                )
+                            }
+                            if (videosReceived > 0) {
+                                stateDirty.set(true)
+                                refreshStateHashLocked()
+                            }
+                        }
+                    } finally {
+                        _videoSyncProgress.value = null
+                        activeSyncInProgress.set(false)
+                    }
                 }
 
-                if (outcome.notesChanged || outcome.settingsChanged || imagesReceived > 0) {
-                    activeOnSyncApplied?.invoke(
-                        outcome.notesChanged,
-                        outcome.settingsChanged,
-                        imagesReceived > 0
-                    )
+                if (videosReceived > 0) {
+                    activeOnSyncApplied?.invoke(false, false, false, true)
                 }
             } catch (e: Exception) {
                 Log.d(TAG, "Handle incoming TCP sync ended: ${e.message}")
@@ -518,16 +614,23 @@ object WifiAutoSyncManager {
         }
     }
 
-    private suspend fun initiateTcpSync(host: String, port: Int, peerDeviceId: String) {
+    private suspend fun initiateTcpSync(
+        host: String,
+        port: Int,
+        peerDeviceId: String,
+        peerBeaconHash: String
+    ) {
         val password = activeEncryptionPassword
         if (!running.get() || password.isEmpty()) return
 
         var outcome = SyncMergeEngine.MergeResult()
         var imagesReceived = 0
-        var syncedOk = false
+        var videosReceived = 0
+        var videoPhaseFailed = false
 
         syncMutex.withLock {
             if (!running.get() || activeIsEditingProvider?.invoke() == true) return
+            activeSyncInProgress.set(true)
             val socket = Socket()
             try {
                 socket.connect(InetSocketAddress(host, port), TCP_CONNECT_TIMEOUT_MS)
@@ -557,7 +660,7 @@ object WifiAutoSyncManager {
                     val ctx = appContext
                     if (ctx != null && respPacket.imageSyncCapable) {
                         sock.soTimeout = TCP_IMAGE_TIMEOUT_MS
-                        // 阶段 2A：向响应端发送本机已有而对方缺失的被引用图片
+                        // 阶段 2A：向响应端发送本机已有而对方缺失的被引用图片与视频封面
                         val peerAvailable = respPacket.availableImages.orEmpty().toSet()
                         val localAvailableAfterMerge = listLocalAvailableImagesSnapshot(ctx)
                         val toSend = localAvailableAfterMerge.filter { it !in peerAvailable }
@@ -568,7 +671,7 @@ object WifiAutoSyncManager {
                             context = ctx,
                             filenamesToSend = toSend
                         )
-                        // 阶段 2B：接收响应端补发来的本机缺失图片
+                        // 阶段 2B：接收响应端补发来的本机缺失图片与封面
                         imagesReceived = readEncryptedImageBatch(
                             input = input,
                             password = password,
@@ -579,19 +682,77 @@ object WifiAutoSyncManager {
 
                     stateDirty.set(true)
                     refreshStateHashLocked()
-                    syncedOk = true
+
+                    // 阶段 1+2 完成后立刻通知界面刷新，不阻塞正文与封面展示
+                    if (outcome.notesChanged || outcome.settingsChanged || imagesReceived > 0) {
+                        activeOnSyncApplied?.invoke(
+                            outcome.notesChanged,
+                            outcome.settingsChanged,
+                            imagesReceived > 0,
+                            false
+                        )
+                    }
+
+                    // 阶段 3：对称判断是否需要视频分块流式同步
+                    val initialLocalVideoSet = localPacket.availableVideos.orEmpty().toSet()
+                    val peerVideoSet = respPacket.availableVideos.orEmpty().toSet()
+                    val needVideoPhase = ctx != null &&
+                        respPacket.videoSyncCapable &&
+                        initialLocalVideoSet != peerVideoSet
+
+                    if (needVideoPhase && ctx != null) {
+                        sock.soTimeout = TCP_VIDEO_CHUNK_TIMEOUT_MS
+                        val sessionKey = deriveVideoSessionKey(password, nonce)
+                        val localVideosAfterMerge = listLocalAvailableVideosSnapshot(ctx)
+                        val videosToSend = localVideosAfterMerge.filter { it !in peerVideoSet }
+                        // 阶段 3A：向响应端流式发送本机已有而对方缺失的视频
+                        val sendOk = sendEncryptedVideoBatch(
+                            output = output,
+                            sessionKey = sessionKey,
+                            nonce = nonce,
+                            direction = VIDEO_DIR_INITIATOR_TO_RESPONDER,
+                            context = ctx,
+                            filenamesToSend = videosToSend
+                        )
+                        if (sendOk && running.get()) {
+                            // 阶段 3B：流式接收响应端补发来的本机缺失视频
+                            val allowedVideoToCover = buildReferencedVideoCoverMapSnapshot()
+                            val receiveRes = readEncryptedVideoBatch(
+                                input = input,
+                                sessionKey = sessionKey,
+                                nonce = nonce,
+                                direction = VIDEO_DIR_RESPONDER_TO_INITIATOR,
+                                context = ctx,
+                                allowedVideoToCover = allowedVideoToCover
+                            )
+                            videosReceived = receiveRes.savedCount
+                            if (!receiveRes.completedCleanly) {
+                                videoPhaseFailed = true
+                            }
+                        } else {
+                            videoPhaseFailed = true
+                        }
+                        if (videosReceived > 0) {
+                            stateDirty.set(true)
+                            refreshStateHashLocked()
+                        }
+                    }
                 }
             } catch (e: Exception) {
+                videoPhaseFailed = true
                 Log.d(TAG, "TCP sync to $peerDeviceId ($host:$port) failed: ${e.message}")
+            } finally {
+                _videoSyncProgress.value = null
+                activeSyncInProgress.set(false)
             }
         }
 
-        if (syncedOk && (outcome.notesChanged || outcome.settingsChanged || imagesReceived > 0)) {
-            activeOnSyncApplied?.invoke(
-                outcome.notesChanged,
-                outcome.settingsChanged,
-                imagesReceived > 0
-            )
+        if (videoPhaseFailed && videosReceived == 0) {
+            peerFailureBackoffUntil[peerDeviceId] =
+                (System.currentTimeMillis() + PEER_VIDEO_FAILURE_COOLDOWN_MS) to peerBeaconHash
+        } else if (videosReceived > 0) {
+            peerFailureBackoffUntil.remove(peerDeviceId)
+            activeOnSyncApplied?.invoke(false, false, false, true)
         }
     }
 
@@ -685,6 +846,373 @@ object WifiAutoSyncManager {
         return baos.toByteArray()
     }
 
+    // ==================== 阶段 3：端到端加密分块流式视频传输 ====================
+
+    private data class VideoBatchReceiveResult(
+        val savedCount: Int,
+        val completedCleanly: Boolean
+    )
+
+    private fun deriveVideoSessionKey(password: String, nonce: String): SecretKeySpec {
+        val salt = MessageDigest.getInstance("SHA-256")
+            .digest("$VIDEO_KDF_DOMAIN$nonce".toByteArray(Charsets.UTF_8))
+            .copyOf(16)
+        val keyBytes = BackupManager.deriveWifiSessionKey(password, salt)
+        return SecretKeySpec(keyBytes, "AES")
+    }
+
+    private fun buildVideoFrameIv(direction: Byte, seq: Long): ByteArray {
+        val buf = ByteBuffer.allocate(VIDEO_GCM_IV_BYTES)
+        buf.put(direction)
+        buf.put(0x56.toByte()) // 'V'
+        buf.put(0x49.toByte()) // 'I'
+        buf.put(0x44.toByte()) // 'D'
+        buf.putLong(seq)
+        return buf.array()
+    }
+
+    private fun buildVideoFrameAad(nonce: String, direction: Byte, seq: Long): ByteArray {
+        return "$nonce|$direction|$seq".toByteArray(Charsets.UTF_8)
+    }
+
+    private fun writeEncryptedVideoFrame(
+        output: DataOutputStream,
+        sessionKey: SecretKeySpec,
+        nonce: String,
+        direction: Byte,
+        seq: Long,
+        plainFrame: ByteArray
+    ) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            sessionKey,
+            GCMParameterSpec(VIDEO_GCM_TAG_BITS, buildVideoFrameIv(direction, seq))
+        )
+        cipher.updateAAD(buildVideoFrameAad(nonce, direction, seq))
+        val encrypted = cipher.doFinal(plainFrame)
+        writeFrame(output, encrypted)
+    }
+
+    private fun readEncryptedVideoFrame(
+        input: DataInputStream,
+        sessionKey: SecretKeySpec,
+        nonce: String,
+        direction: Byte,
+        expectedSeq: Long
+    ): ByteArray? {
+        val encrypted = runCatching { readFrame(input) }.getOrNull() ?: return null
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                sessionKey,
+                GCMParameterSpec(VIDEO_GCM_TAG_BITS, buildVideoFrameIv(direction, expectedSeq))
+            )
+            cipher.updateAAD(buildVideoFrameAad(nonce, direction, expectedSeq))
+            cipher.doFinal(encrypted)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sendEncryptedVideoBatch(
+        output: DataOutputStream,
+        sessionKey: SecretKeySpec,
+        nonce: String,
+        direction: Byte,
+        context: Context,
+        filenamesToSend: List<String>
+    ): Boolean {
+        var seq = 0L
+        var sentCount = 0
+        try {
+            val chunkBuf = ByteArray(VIDEO_CHUNK_BYTES)
+            for (filename in filenamesToSend) {
+                if (!running.get()) return false
+                if (sentCount >= MAX_VIDEOS_PER_SESSION) break
+                if (!NoteImageStore.isValidVideoFilename(filename)) continue
+                val file = NoteVideoStore.resolveSafeVideoFile(context, filename) ?: continue
+                if (!file.isFile) continue
+                val totalBytes = file.length()
+                if (totalBytes !in 1L..NoteVideoStore.MAX_SYNC_VIDEO_BYTES) continue
+                val sha256 = NoteVideoStore.computeFileSha256(file) ?: continue
+                if (file.length() != totalBytes) continue
+
+                _videoSyncProgress.value = VideoSyncProgress(
+                    filename = filename,
+                    isUploading = true,
+                    progress = 0
+                )
+
+                // 发送 VIDEO_FRAME_START
+                val startFrame = ByteArrayOutputStream(64 + filename.length).use { baos ->
+                    DataOutputStream(baos).use { dos ->
+                        dos.writeByte(VIDEO_FRAME_START.toInt())
+                        dos.writeUTF(filename)
+                        dos.writeLong(totalBytes)
+                        dos.write(sha256)
+                    }
+                    baos.toByteArray()
+                }
+                writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq++, startFrame)
+
+                // 流式分块发送 VIDEO_FRAME_CHUNK（每块 256 KB，零整包内存占用）
+                var sentBytes = 0L
+                var lastReportedPct = 0
+                FileInputStream(file).use { fis ->
+                    while (sentBytes < totalBytes) {
+                        if (!running.get()) return false
+                        val maxRead = minOf(chunkBuf.size.toLong(), totalBytes - sentBytes).toInt()
+                        val read = fis.read(chunkBuf, 0, maxRead)
+                        if (read <= 0) break
+                        val chunkFrame = ByteArrayOutputStream(8 + read).use { baos ->
+                            DataOutputStream(baos).use { dos ->
+                                dos.writeByte(VIDEO_FRAME_CHUNK.toInt())
+                                dos.writeInt(read)
+                                dos.write(chunkBuf, 0, read)
+                            }
+                            baos.toByteArray()
+                        }
+                        writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq++, chunkFrame)
+                        sentBytes += read
+                        val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                        if (pct != lastReportedPct) {
+                            lastReportedPct = pct
+                            _videoSyncProgress.value = VideoSyncProgress(
+                                filename = filename,
+                                isUploading = true,
+                                progress = pct
+                            )
+                        }
+                    }
+                }
+                if (sentBytes != totalBytes) return false
+
+                // 发送 VIDEO_FRAME_END
+                val endFrame = byteArrayOf(VIDEO_FRAME_END)
+                writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq++, endFrame)
+                _videoSyncProgress.value = VideoSyncProgress(
+                    filename = filename,
+                    isUploading = true,
+                    progress = 100
+                )
+                sentCount++
+            }
+
+            // 发送 VIDEO_FRAME_BATCH_DONE
+            val doneFrame = byteArrayOf(VIDEO_FRAME_BATCH_DONE)
+            writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq, doneFrame)
+            return true
+        } catch (e: Exception) {
+            Log.d(TAG, "Send encrypted video batch ended: ${e.message}")
+            return false
+        } finally {
+            _videoSyncProgress.value = null
+        }
+    }
+
+    private fun readEncryptedVideoBatch(
+        input: DataInputStream,
+        sessionKey: SecretKeySpec,
+        nonce: String,
+        direction: Byte,
+        context: Context,
+        allowedVideoToCover: Map<String, String?>
+    ): VideoBatchReceiveResult {
+        var seq = 0L
+        var savedCount = 0
+
+        var activeFilename: String? = null
+        var activeExpectedBytes = 0L
+        var activeExpectedSha256: ByteArray? = null
+        var activeTempFile: File? = null
+        var activeFos: FileOutputStream? = null
+        var activeBos: BufferedOutputStream? = null
+        var activeDigest: MessageDigest? = null
+        var activeReceivedBytes = 0L
+        var activeLastPct = -1
+
+        fun abortActiveFile() {
+            runCatching { activeBos?.close() }
+            runCatching { activeFos?.close() }
+            activeBos = null
+            activeFos = null
+            activeTempFile?.let { runCatching { it.delete() } }
+            activeTempFile = null
+            activeFilename = null
+            activeExpectedBytes = 0L
+            activeExpectedSha256 = null
+            activeDigest = null
+            activeReceivedBytes = 0L
+            activeLastPct = -1
+        }
+
+        try {
+            while (running.get()) {
+                val plainFrame = readEncryptedVideoFrame(
+                    input = input,
+                    sessionKey = sessionKey,
+                    nonce = nonce,
+                    direction = direction,
+                    expectedSeq = seq++
+                ) ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+
+                val dis = DataInputStream(ByteArrayInputStream(plainFrame))
+                val frameType = runCatching { dis.readByte() }.getOrNull()
+                    ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+
+                when (frameType) {
+                    VIDEO_FRAME_BATCH_DONE -> {
+                        if (activeFilename != null) {
+                            abortActiveFile()
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                        return VideoBatchReceiveResult(savedCount, completedCleanly = true)
+                    }
+
+                    VIDEO_FRAME_START -> {
+                        if (activeFilename != null || savedCount >= MAX_VIDEOS_PER_SESSION) {
+                            abortActiveFile()
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                        val filename = runCatching { dis.readUTF() }.getOrNull()
+                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val totalBytes = runCatching { dis.readLong() }.getOrNull()
+                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val expectedSha = ByteArray(32)
+                        if (runCatching { dis.readFully(expectedSha) }.isFailure) {
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+
+                        // 安全校验：只允许接收本机已有笔记引用的合法 .mp4 文件，且校验体积与磁盘剩余空间
+                        if (!NoteImageStore.isValidVideoFilename(filename) ||
+                            !allowedVideoToCover.containsKey(filename) ||
+                            totalBytes !in 1L..NoteVideoStore.MAX_SYNC_VIDEO_BYTES ||
+                            !NoteVideoStore.hasEnoughSpaceForSyncVideo(context, totalBytes)
+                        ) {
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+
+                        val tempFile = NoteVideoStore.createSyncTempFile(context, filename)
+                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val fos = FileOutputStream(tempFile)
+                        activeFilename = filename
+                        activeExpectedBytes = totalBytes
+                        activeExpectedSha256 = expectedSha
+                        activeTempFile = tempFile
+                        activeFos = fos
+                        activeBos = BufferedOutputStream(fos, 64 * 1024)
+                        activeDigest = MessageDigest.getInstance("SHA-256")
+                        activeReceivedBytes = 0L
+                        activeLastPct = 0
+                        _videoSyncProgress.value = VideoSyncProgress(
+                            filename = filename,
+                            isUploading = false,
+                            progress = 0
+                        )
+                    }
+
+                    VIDEO_FRAME_CHUNK -> {
+                        val bos = activeBos ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val digest = activeDigest ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val fname = activeFilename ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val chunkLen = runCatching { dis.readInt() }.getOrNull()
+                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        if (chunkLen !in 1..VIDEO_CHUNK_BYTES) {
+                            abortActiveFile()
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                        if (activeReceivedBytes + chunkLen > activeExpectedBytes) {
+                            abortActiveFile()
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                        val chunkBytes = ByteArray(chunkLen)
+                        if (runCatching { dis.readFully(chunkBytes) }.isFailure) {
+                            abortActiveFile()
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                        bos.write(chunkBytes)
+                        digest.update(chunkBytes)
+                        activeReceivedBytes += chunkLen
+                        val pct = ((activeReceivedBytes * 100L) / activeExpectedBytes)
+                            .toInt()
+                            .coerceIn(0, 99)
+                        if (pct != activeLastPct) {
+                            activeLastPct = pct
+                            _videoSyncProgress.value = VideoSyncProgress(
+                                filename = fname,
+                                isUploading = false,
+                                progress = pct
+                            )
+                        }
+                    }
+
+                    VIDEO_FRAME_END -> {
+                        val fname = activeFilename
+                        val tempFile = activeTempFile
+                        val expectedSha = activeExpectedSha256
+                        val digest = activeDigest
+                        if (fname == null || tempFile == null || expectedSha == null || digest == null) {
+                            abortActiveFile()
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                        runCatching {
+                            activeBos?.flush()
+                            activeFos?.fd?.sync()
+                        }
+                        runCatching { activeBos?.close() }
+                        runCatching { activeFos?.close() }
+                        activeBos = null
+                        activeFos = null
+
+                        val receivedBytes = activeReceivedBytes
+                        val expectedBytes = activeExpectedBytes
+                        val actualSha = digest.digest()
+                        activeFilename = null
+                        activeTempFile = null
+                        activeExpectedSha256 = null
+                        activeDigest = null
+                        activeExpectedBytes = 0L
+                        activeReceivedBytes = 0L
+                        activeLastPct = -1
+
+                        if (receivedBytes != expectedBytes || !MessageDigest.isEqual(actualSha, expectedSha)) {
+                            runCatching { tempFile.delete() }
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+
+                        val expectedCover = allowedVideoToCover[fname]
+                        if (NoteVideoStore.finalizeSyncedVideoFile(context, tempFile, fname, expectedCover)) {
+                            _videoSyncProgress.value = VideoSyncProgress(
+                                filename = fname,
+                                isUploading = false,
+                                progress = 100
+                            )
+                            savedCount++
+                        } else {
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        }
+                    }
+
+                    else -> {
+                        abortActiveFile()
+                        return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                    }
+                }
+            }
+            abortActiveFile()
+            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+        } catch (e: Exception) {
+            Log.d(TAG, "Receive encrypted video batch ended: ${e.message}")
+            abortActiveFile()
+            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+        } finally {
+            abortActiveFile()
+            _videoSyncProgress.value = null
+        }
+    }
+
     // ==================== 数据快照、摘要与统一双向合并 ====================
 
     private suspend fun listLocalAvailableImagesSnapshot(ctx: Context): List<String> {
@@ -695,6 +1223,37 @@ object WifiAutoSyncManager {
             notes = dao.getAllNotesForBackup()
         }
         return NoteImageStore.listExistingReferencedImagesFromNotes(ctx, notes)
+    }
+
+    private suspend fun listLocalAvailableVideosSnapshot(ctx: Context): List<String> {
+        val dao = activeNoteDao ?: return emptyList()
+        val withDbLock = activeWithDbLock ?: return emptyList()
+        var notes: List<NoteEntity> = emptyList()
+        withDbLock {
+            notes = dao.getAllNotesForBackup()
+        }
+        return NoteVideoStore.listExistingReferencedVideosFromNotes(ctx, notes)
+    }
+
+    private suspend fun buildReferencedVideoCoverMapSnapshot(): Map<String, String?> {
+        val dao = activeNoteDao ?: return emptyMap()
+        val withDbLock = activeWithDbLock ?: return emptyMap()
+        var notes: List<NoteEntity> = emptyList()
+        withDbLock {
+            notes = dao.getAllNotesForBackup()
+        }
+        val map = linkedMapOf<String, String?>()
+        for (note in notes) {
+            val attachments = NoteImageStore.parseAttachments(note.attachmentsJson)
+            for (att in attachments) {
+                if (att.isVideo && NoteImageStore.isValidVideoFilename(att.file)) {
+                    if (!map.containsKey(att.file) || map[att.file].isNullOrBlank()) {
+                        map[att.file] = att.cover
+                    }
+                }
+            }
+        }
+        return map
     }
 
     private suspend fun buildLocalPacket(nonce: String): WifiSyncPacket {
@@ -714,6 +1273,7 @@ object WifiAutoSyncManager {
         }
 
         val availableImages = NoteImageStore.listExistingReferencedImagesFromNotes(ctx, notes)
+        val availableVideos = NoteVideoStore.listExistingReferencedVideosFromNotes(ctx, notes)
 
         return WifiSyncPacket(
             v = PROTOCOL_VERSION,
@@ -724,7 +1284,9 @@ object WifiAutoSyncManager {
             tombstones = tombstones,
             settings = settings,
             imageSyncCapable = true,
-            availableImages = availableImages
+            availableImages = availableImages,
+            videoSyncCapable = true,
+            availableVideos = availableVideos
         )
     }
 
@@ -775,6 +1337,10 @@ object WifiAutoSyncManager {
         val availableImages = NoteImageStore.listExistingReferencedImagesFromNotes(ctx, allNotes)
         if (availableImages.isNotEmpty()) {
             hash = sha256Hex("$hash|imgs:${availableImages.joinToString(",")}")
+        }
+        val availableVideos = NoteVideoStore.listExistingReferencedVideosFromNotes(ctx, allNotes)
+        if (availableVideos.isNotEmpty()) {
+            hash = sha256Hex("$hash|vids:${availableVideos.joinToString(",")}")
         }
         cachedStateHash = hash
         stateDirty.set(false)

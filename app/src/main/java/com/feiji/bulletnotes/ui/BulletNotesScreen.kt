@@ -1835,11 +1835,6 @@ private fun Modifier.noteBrowseGestures(
     }
 }
 
-private data class NoteEditSnapshot(
-    val text: String,
-    val attachments: List<NoteImageAttachment>
-)
-
 /**
  * 单条子弹笔记组件
  */
@@ -1959,41 +1954,13 @@ fun BulletNoteRow(
             pendingTapCursorOffset = null
         }
     }
-    // 编辑历史仅保存在当前编辑会话中，同时记录正文与图片附件，确保撤销/恢复一步还原。
-    val undoHistory = remember(note.id, isEditing) { mutableStateListOf<NoteEditSnapshot>() }
-    val redoHistory = remember(note.id, isEditing) { mutableStateListOf<NoteEditSnapshot>() }
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
 
-    fun pushUndoSnapshot() {
-        undoHistory.add(NoteEditSnapshot(editValue.text, editAttachments))
-        if (undoHistory.size > 100) undoHistory.removeAt(0)
-        redoHistory.clear()
-    }
-
-    fun undoEdit() {
-        if (undoHistory.isEmpty()) return
-        redoHistory.add(NoteEditSnapshot(editValue.text, editAttachments))
-        val previous = undoHistory.removeAt(undoHistory.lastIndex)
-        editValue = TextFieldValue(previous.text, selection = TextRange(previous.text.length))
-        editAttachments = previous.attachments
-        onContentAndAttachmentsChange(previous.text, previous.attachments)
-    }
-
-    fun redoEdit() {
-        if (redoHistory.isEmpty()) return
-        undoHistory.add(NoteEditSnapshot(editValue.text, editAttachments))
-        val next = redoHistory.removeAt(redoHistory.lastIndex)
-        editValue = TextFieldValue(next.text, selection = TextRange(next.text.length))
-        editAttachments = next.attachments
-        onContentAndAttachmentsChange(next.text, next.attachments)
-    }
-
-    // 当 ViewModel 完成选图压缩落库后，同步到当前编辑态附件列表并记入撤销历史。
+    // 当 ViewModel 完成选图或视频落库后，同步到当前编辑态附件列表。
     LaunchedEffect(isEditing, imageImportEvent?.eventId) {
         val event = imageImportEvent ?: return@LaunchedEffect
         if (isEditing && event.noteId == note.id) {
             if (event.updatedAttachments != editAttachments) {
-                pushUndoSnapshot()
                 editAttachments = event.updatedAttachments
             }
             onImageImportEventConsumed(event.eventId)
@@ -2411,9 +2378,6 @@ fun BulletNoteRow(
                                     incoming = incoming
                                 )
                                 val textChanged = newValue.text != editValue.text
-                                if (textChanged) {
-                                    pushUndoSnapshot()
-                                }
                                 editValue = newValue
 
                                 // 仅正文真正变化时写数据库，保留 selection 和 IME composition。
@@ -2493,14 +2457,12 @@ fun BulletNoteRow(
                                     attachments = editAttachments,
                                     onReorder = { reordered ->
                                         if (reordered != editAttachments) {
-                                            pushUndoSnapshot()
                                             editAttachments = reordered
                                             onAttachmentsChange(reordered)
                                         }
                                     },
                                     onRemove = { removeIdx ->
                                         if (removeIdx in editAttachments.indices) {
-                                            pushUndoSnapshot()
                                             val updated = editAttachments.toMutableList().apply {
                                                 removeAt(removeIdx)
                                             }
@@ -2521,9 +2483,8 @@ fun BulletNoteRow(
                                 )
                             }
 
-                            // 操作图标统一使用同一套矢量绘制与 IconButton 布局，
-                            // 不再依赖不同 Unicode 字符的字体基线，因此图形中心天然对齐。
-                            // 方式 A：仅日期浏览界面下在编辑工具栏中显示闹钟入口，搜索界面不显示；与图片、视频、撤销、恢复、收起统一靠右排布。
+                            // 四个编辑工具栏图标（闹钟、图片、视频、收起）统一采用 24x24 极简线性矢量风格、
+                            // 20.dp 图形尺寸、1.75.dp 线宽与 44.dp 均匀点击热区，全部靠右对齐排布。
                             val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
                                 it > System.currentTimeMillis()
                             }
@@ -2532,33 +2493,37 @@ fun BulletNoteRow(
                             val isCompressingThisNote = videoCompressionProgress != null
                             val imageActionBlocked = isImportingImages || isCompressingThisNote || hasEditVideo
                             val videoActionBlocked = isImportingImages || isAnyVideoImporting || hasEditImages || hasEditVideo
+                            val toolbarIconTint = MaterialTheme.colorScheme.onSurfaceVariant
+                            val toolbarMutedTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 2.dp),
                                 horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (allowAlarm) {
+                                    val alarmTint = if (activeAlarmMillis != null) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        toolbarIconTint
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .weight(1f, fill = false)
-                                            .height(48.dp)
+                                            .height(44.dp)
                                             .widthIn(min = 44.dp)
                                             .clip(RoundedCornerShape(8.dp))
                                             .focusProperties { canFocus = false }
                                             .clickable(onClick = onAlarmClick)
-                                            .padding(horizontal = 8.dp),
+                                            .padding(horizontal = if (activeAlarmMillis != null) 10.dp else 0.dp),
                                         horizontalArrangement = Arrangement.Center,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        val alarmTint = if (activeAlarmMillis != null) {
-                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-                                        }
                                         AlarmClockIcon(
                                             color = alarmTint,
-                                            strokeWidthDp = 1.8f,
-                                            modifier = Modifier.size(19.dp)
+                                            strokeWidthDp = 1.75f,
+                                            modifier = Modifier.size(20.dp)
                                         )
                                         if (activeAlarmMillis != null) {
                                             Spacer(modifier = Modifier.width(5.dp))
@@ -2576,7 +2541,6 @@ fun BulletNoteRow(
                                     }
                                 }
 
-                                // 闹钟右侧依次为插入图片、插入视频（图文互斥）、撤销、恢复，与最右侧收起按钮保留清晰间距。
                                 IconButton(
                                     onClick = {
                                         when {
@@ -2591,13 +2555,9 @@ fun BulletNoteRow(
                                         .focusProperties { canFocus = false }
                                 ) {
                                     InsertImageIcon(
-                                        color = if (imageActionBlocked) {
-                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        strokeWidthDp = 1.8f,
-                                        modifier = Modifier.size(19.dp)
+                                        color = if (imageActionBlocked) toolbarMutedTint else toolbarIconTint,
+                                        strokeWidthDp = 1.75f,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
 
@@ -2617,35 +2577,16 @@ fun BulletNoteRow(
                                         .focusProperties { canFocus = false }
                                 ) {
                                     InsertVideoIcon(
-                                        color = if (videoActionBlocked) {
-                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        strokeWidthDp = 1.8f,
-                                        modifier = Modifier.size(19.dp)
+                                        color = if (videoActionBlocked) toolbarMutedTint else toolbarIconTint,
+                                        strokeWidthDp = 1.75f,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
 
                                 EditorActionButton(
-                                    symbol = EditorActionSymbol.Undo,
-                                    contentDescription = "撤销",
-                                    enabled = undoHistory.isNotEmpty(),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    onClick = { undoEdit() }
-                                )
-                                EditorActionButton(
-                                    symbol = EditorActionSymbol.Redo,
-                                    contentDescription = "恢复",
-                                    enabled = redoHistory.isNotEmpty(),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    onClick = { redoEdit() }
-                                )
-                                Spacer(modifier = Modifier.width(24.dp))
-                                EditorActionButton(
                                     symbol = EditorActionSymbol.Collapse,
                                     contentDescription = "收起编辑",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = toolbarIconTint,
                                     onClick = {
                                         finishHintCardEditing(restoreMainFocus = false)
                                         onCloseEdit()
@@ -2904,24 +2845,6 @@ private fun KeywordHintCard(
         if (!isEditingHint) {
             pendingHintTapCursorOffset = null
         }
-    }
-    val hintUndoHistory = remember(hintNote.id, isEditingHint) { mutableStateListOf<String>() }
-    val hintRedoHistory = remember(hintNote.id, isEditingHint) { mutableStateListOf<String>() }
-
-    fun undoHintEdit() {
-        if (hintUndoHistory.isEmpty()) return
-        hintRedoHistory.add(hintEditValue.text)
-        val previous = hintUndoHistory.removeAt(hintUndoHistory.lastIndex)
-        hintEditValue = TextFieldValue(previous, selection = TextRange(previous.length))
-        onContentChange(previous)
-    }
-
-    fun redoHintEdit() {
-        if (hintRedoHistory.isEmpty()) return
-        hintUndoHistory.add(hintEditValue.text)
-        val next = hintRedoHistory.removeAt(hintRedoHistory.lastIndex)
-        hintEditValue = TextFieldValue(next, selection = TextRange(next.length))
-        onContentChange(next)
     }
 
     LaunchedEffect(isEditingHint, hintNote.id) {
@@ -3237,11 +3160,6 @@ private fun KeywordHintCard(
                                 incoming = incoming
                             )
                             val textChanged = newValue.text != hintEditValue.text
-                            if (textChanged) {
-                                hintUndoHistory.add(hintEditValue.text)
-                                if (hintUndoHistory.size > 100) hintUndoHistory.removeAt(0)
-                                hintRedoHistory.clear()
-                            }
                             hintEditValue = newValue
                             if (textChanged) {
                                 onContentChange(newValue.text)
@@ -3291,25 +3209,12 @@ private fun KeywordHintCard(
                                     }
                                 }
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = 2.dp),
                                     horizontalArrangement = Arrangement.End,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    EditorActionButton(
-                                        symbol = EditorActionSymbol.Undo,
-                                        contentDescription = "撤销",
-                                        enabled = hintUndoHistory.isNotEmpty(),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        onClick = { undoHintEdit() }
-                                    )
-                                    EditorActionButton(
-                                        symbol = EditorActionSymbol.Redo,
-                                        contentDescription = "恢复",
-                                        enabled = hintRedoHistory.isNotEmpty(),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        onClick = { redoHintEdit() }
-                                    )
-                                    Spacer(modifier = Modifier.width(48.dp))
                                     EditorActionButton(
                                         symbol = EditorActionSymbol.Collapse,
                                         contentDescription = "收起编辑",
@@ -3431,9 +3336,7 @@ private fun AddNoteHintRow(
 
 /** 图标按钮使用统一的 24x24 坐标系绘制，彻底避开字体字形基线差异。 */
 private enum class EditorActionSymbol {
-    Collapse,
-    Undo,
-    Redo
+    Collapse
 }
 
 @Composable
@@ -3447,64 +3350,31 @@ private fun EditorActionButton(
     val iconColor = if (enabled) {
         tint
     } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
     }
 
     IconButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.focusProperties { canFocus = false }
+        modifier = Modifier
+            .size(44.dp)
+            .focusProperties { canFocus = false }
     ) {
-        Canvas(modifier = Modifier.size(22.dp)) {
+        Canvas(modifier = Modifier.size(20.dp)) {
             val scale = size.width / 24f
-            val strokeWidth = 2.dp.toPx()
             val stroke = Stroke(
-                width = strokeWidth,
+                width = 1.75.dp.toPx(),
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round
             )
-            // 撤销/恢复图标整体下移 2.5 个坐标单位，修正箭头视觉重心偏高的问题。
-            // 只调整 Canvas 内部绘制坐标，不改变 IconButton 的布局和点击区域。
-            val verticalOffset = if (
-                symbol == EditorActionSymbol.Undo || symbol == EditorActionSymbol.Redo
-            ) 2.5f else 0f
-            fun point(x: Float, y: Float) = Offset(x * scale, (y + verticalOffset) * scale)
-
             val path = Path()
             when (symbol) {
                 EditorActionSymbol.Collapse -> {
-                    path.moveTo(point(5f, 14f).x, point(5f, 14f).y)
-                    path.lineTo(point(12f, 7f).x, point(12f, 7f).y)
-                    path.lineTo(point(19f, 14f).x, point(19f, 14f).y)
-                }
-
-                EditorActionSymbol.Undo -> {
-                    path.moveTo(point(19f, 12f).x, point(19f, 12f).y)
-                    path.cubicTo(
-                        point(19f, 8f).x, point(19f, 8f).y,
-                        point(16f, 5f).x, point(16f, 5f).y,
-                        point(12f, 5f).x, point(12f, 5f).y
-                    )
-                    path.lineTo(point(6f, 5f).x, point(6f, 5f).y)
-                    path.moveTo(point(10f, 1f).x, point(10f, 1f).y)
-                    path.lineTo(point(6f, 5f).x, point(6f, 5f).y)
-                    path.lineTo(point(10f, 9f).x, point(10f, 9f).y)
-                }
-
-                EditorActionSymbol.Redo -> {
-                    path.moveTo(point(5f, 12f).x, point(5f, 12f).y)
-                    path.cubicTo(
-                        point(5f, 8f).x, point(5f, 8f).y,
-                        point(8f, 5f).x, point(8f, 5f).y,
-                        point(12f, 5f).x, point(12f, 5f).y
-                    )
-                    path.lineTo(point(18f, 5f).x, point(18f, 5f).y)
-                    path.moveTo(point(14f, 1f).x, point(14f, 1f).y)
-                    path.lineTo(point(18f, 5f).x, point(18f, 5f).y)
-                    path.lineTo(point(14f, 9f).x, point(14f, 9f).y)
+                    path.moveTo(6.0f * scale, 14.8f * scale)
+                    path.lineTo(12.0f * scale, 8.8f * scale)
+                    path.lineTo(18.0f * scale, 14.8f * scale)
                 }
             }
-
             drawPath(path = path, color = iconColor, style = stroke)
         }
     }
@@ -3514,30 +3384,30 @@ private fun EditorActionButton(
 @Composable
 private fun AlarmClockIcon(
     color: Color,
-    strokeWidthDp: Float = 1.8f,
+    strokeWidthDp: Float = 1.75f,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val scale = size.width / 24f
         val sw = strokeWidthDp.dp.toPx()
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val center = Offset(12f * scale, 13.5f * scale)
-        val radius = 7.5f * scale
+        val center = Offset(12.0f * scale, 13.0f * scale)
+        val radius = 7.2f * scale
 
         // 表盘圆
         drawCircle(color = color, radius = radius, center = center, style = stroke)
         // 顶部左右小闹铃耳
         drawLine(
             color = color,
-            start = Offset(4.2f * scale, 6.2f * scale),
-            end = Offset(7.4f * scale, 3.6f * scale),
+            start = Offset(4.5f * scale, 6.2f * scale),
+            end = Offset(7.5f * scale, 3.8f * scale),
             strokeWidth = sw,
             cap = StrokeCap.Round
         )
         drawLine(
             color = color,
-            start = Offset(19.8f * scale, 6.2f * scale),
-            end = Offset(16.6f * scale, 3.6f * scale),
+            start = Offset(19.5f * scale, 6.2f * scale),
+            end = Offset(16.5f * scale, 3.8f * scale),
             strokeWidth = sw,
             cap = StrokeCap.Round
         )
@@ -3545,33 +3415,33 @@ private fun AlarmClockIcon(
         drawLine(
             color = color,
             start = center,
-            end = Offset(12f * scale, 9.2f * scale),
-            strokeWidth = sw * 0.9f,
+            end = Offset(12.0f * scale, 9.2f * scale),
+            strokeWidth = sw * 0.92f,
             cap = StrokeCap.Round
         )
         drawLine(
             color = color,
             start = center,
-            end = Offset(15.2f * scale, 15.0f * scale),
-            strokeWidth = sw * 0.9f,
+            end = Offset(14.8f * scale, 14.6f * scale),
+            strokeWidth = sw * 0.92f,
             cap = StrokeCap.Round
         )
     }
 }
 
-/** 极简线性插入图片图标，统一采用 24x24 坐标系与闹钟及其他矢量按钮保持风格一致。 */
+/** 极简线性插入图片图标，统一采用 24x24 坐标系与闹钟、视频、收起图标保持风格一致。 */
 @Composable
 private fun InsertImageIcon(
     color: Color,
-    strokeWidthDp: Float = 1.8f,
+    strokeWidthDp: Float = 1.75f,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val scale = size.width / 24f
         val sw = strokeWidthDp.dp.toPx()
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val inset = 3.2f * scale
-        val boxSide = 17.6f * scale
+        val inset = 3.5f * scale
+        val boxSide = 17.0f * scale
 
         drawRoundRect(
             color = color,
@@ -3582,15 +3452,15 @@ private fun InsertImageIcon(
         )
         drawCircle(
             color = color,
-            radius = 1.55f * scale,
+            radius = 1.35f * scale,
             center = Offset(8.6f * scale, 8.8f * scale)
         )
         val mountain = Path().apply {
-            moveTo(4.2f * scale, 18.2f * scale)
-            lineTo(9.8f * scale, 12.6f * scale)
-            lineTo(13.6f * scale, 16.2f * scale)
-            lineTo(16.2f * scale, 13.6f * scale)
-            lineTo(20.0f * scale, 17.6f * scale)
+            moveTo(4.4f * scale, 17.8f * scale)
+            lineTo(9.6f * scale, 12.6f * scale)
+            lineTo(13.3f * scale, 16.0f * scale)
+            lineTo(15.8f * scale, 13.5f * scale)
+            lineTo(19.6f * scale, 17.4f * scale)
         }
         drawPath(path = mountain, color = color, style = stroke)
     }

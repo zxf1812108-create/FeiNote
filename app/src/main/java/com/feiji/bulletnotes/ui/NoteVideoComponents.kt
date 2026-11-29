@@ -72,40 +72,38 @@ import androidx.media3.ui.PlayerView
 import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.NoteVideoStore
+import com.feiji.bulletnotes.data.WifiAutoSyncManager
 
 /**
- * 极简矢量「插入视频」图标：与 InsertImageIcon / AlarmClockIcon 保持同一套线条风格与重心。
+ * 极简线性「插入视频」图标：统一采用 24x24 坐标系与闹钟、图片、收起图标保持完全一致的尺寸、线宽与视觉重心。
  */
 @Composable
 fun InsertVideoIcon(
     color: Color,
-    strokeWidthDp: Float = 1.8f,
+    strokeWidthDp: Float = 1.75f,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
+        val scale = size.width / 24f
         val sw = strokeWidthDp.dp.toPx()
-        val inset = sw / 2f
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val rectW = size.width - sw
-        val rectH = size.height - sw
+        val inset = 3.5f * scale
+        val boxSide = 17.0f * scale
+
         drawRoundRect(
             color = color,
-            topLeft = Offset(inset, inset + rectH * 0.08f),
-            size = Size(rectW, rectH * 0.84f),
-            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+            topLeft = Offset(inset, inset),
+            size = Size(boxSide, boxSide),
+            cornerRadius = CornerRadius(3.2f * scale, 3.2f * scale),
             style = stroke
         )
         val play = Path().apply {
-            val cx = size.width * 0.52f
-            val cy = size.height * 0.50f
-            val halfH = size.height * 0.19f
-            val halfW = size.width * 0.17f
-            moveTo(cx - halfW * 0.72f, cy - halfH)
-            lineTo(cx + halfW, cy)
-            lineTo(cx - halfW * 0.72f, cy + halfH)
+            moveTo(10.0f * scale, 8.6f * scale)
+            lineTo(15.8f * scale, 12.0f * scale)
+            lineTo(10.0f * scale, 15.4f * scale)
             close()
         }
-        drawPath(path = play, color = color)
+        drawPath(path = play, color = color, style = stroke)
     }
 }
 
@@ -126,7 +124,15 @@ fun VideoAttachmentCard(
     val context = LocalContext.current
     val imageRevision by NoteImageStore.imageRevision.collectAsState()
     val videoRevision by NoteVideoStore.videoRevision.collectAsState()
+    val wifiSyncProgress by WifiAutoSyncManager.videoSyncProgress.collectAsState()
     val coverFilename = attachment.cover
+    val hasLocalVideoFile = remember(attachment.file, videoRevision) {
+        NoteVideoStore.resolveSafeVideoFile(context, attachment.file)
+            ?.let { it.isFile && it.length() > 0L } == true
+    }
+    val activeDownloadProgress = wifiSyncProgress
+        ?.takeIf { !it.isUploading && it.filename == attachment.file }
+        ?.progress
 
     var coverBitmap by remember(coverFilename) {
         mutableStateOf(
@@ -242,6 +248,43 @@ fun VideoAttachmentCard(
                     close()
                 }
                 drawPath(path = triangle, color = Color.White)
+            }
+        }
+
+        // 左下角跨设备同步状态角标（仅当视频正在局域网接收或尚未同步到本机时显示）
+        if (activeDownloadProgress != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "同步中 $activeDownloadProgress%",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        } else if (!hasLocalVideoFile) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "待同步",
+                    color = Color.White.copy(alpha = 0.9f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
             }
         }
 
@@ -369,10 +412,15 @@ fun FullscreenVideoPlayerDialog(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val videoFile = remember(attachment.file) {
+    val videoRevision by NoteVideoStore.videoRevision.collectAsState()
+    val wifiSyncProgress by WifiAutoSyncManager.videoSyncProgress.collectAsState()
+    val videoFile = remember(attachment.file, videoRevision) {
         NoteVideoStore.resolveSafeVideoFile(context, attachment.file)
             ?.takeIf { it.isFile && it.length() > 0L }
     }
+    val activeDownloadProgress = wifiSyncProgress
+        ?.takeIf { !it.isUploading && it.filename == attachment.file }
+        ?.progress
 
     var isMuted by remember { mutableStateOf(false) }
 
@@ -452,18 +500,38 @@ fun FullscreenVideoPlayerDialog(
                         .align(Alignment.Center)
                         .padding(horizontal = 32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = "视频文件未在本机",
-                        color = Color.White.copy(alpha = 0.9f),
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Text(
-                        text = "如在另一台设备添加，可从本地备份目录的「视频/」恢复或在原设备查看",
-                        color = Color.White.copy(alpha = 0.6f),
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    if (activeDownloadProgress != null) {
+                        Text(
+                            text = "正在从局域网设备同步视频… $activeDownloadProgress%",
+                            color = Color.White.copy(alpha = 0.92f),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        LinearProgressIndicator(
+                            progress = { activeDownloadProgress.coerceIn(0, 100) / 100f },
+                            modifier = Modifier
+                                .width(200.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                        )
+                        Text(
+                            text = "同步完成后将自动开始播放",
+                            color = Color.White.copy(alpha = 0.6f),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            text = "视频文件未在本机",
+                            color = Color.White.copy(alpha = 0.9f),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "请保持两台设备处于同一 Wi-Fi 下自动同步，或从本地备份目录的「视频/」恢复",
+                            color = Color.White.copy(alpha = 0.6f),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
 

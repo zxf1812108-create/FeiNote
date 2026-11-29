@@ -306,12 +306,13 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 noteDao = noteDao,
                 withDbLock = { block -> contentWriteMutex.withLock { block() } },
                 isEditingProvider = { _editingNoteId.value != null },
-                onSyncApplied = { notesChanged, settingsChanged, imagesChanged ->
+                onSyncApplied = { notesChanged, settingsChanged, imagesChanged, videosChanged ->
                     handleRemoteSyncApplied(
                         notesChanged = notesChanged,
                         settingsChanged = settingsChanged,
                         fromWifi = true,
-                        imagesChanged = imagesChanged
+                        imagesChanged = imagesChanged,
+                        videosChanged = videosChanged
                     )
                 }
             )
@@ -402,7 +403,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         notesChanged: Boolean,
         settingsChanged: Boolean,
         fromWifi: Boolean,
-        imagesChanged: Boolean = false
+        imagesChanged: Boolean = false,
+        videosChanged: Boolean = false
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
@@ -445,11 +447,23 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 if (_todayBackupPrompt.value == null) {
                     backupIfChanged(app)
                 }
-            } else if (imagesChanged && _todayBackupPrompt.value == null) {
-                syncImagesToBackupFolderAsync(app)
+            } else if (_todayBackupPrompt.value == null) {
+                if (imagesChanged) {
+                    syncImagesToBackupFolderAsync(app)
+                }
+                if (videosChanged) {
+                    syncVideosToBackupFolderAsync(app)
+                }
             }
-            if (fromWifi && (notesChanged || settingsChanged || imagesChanged)) {
-                _userMessage.value = "已与局域网设备完成同步"
+            if (fromWifi) {
+                when {
+                    notesChanged || settingsChanged || imagesChanged -> {
+                        _userMessage.value = "已与局域网设备完成同步"
+                    }
+                    videosChanged -> {
+                        _userMessage.value = "视频已与局域网设备同步完成"
+                    }
+                }
             }
         }
     }

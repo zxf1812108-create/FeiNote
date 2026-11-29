@@ -35,8 +35,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import kotlin.coroutines.resume
@@ -59,6 +61,7 @@ object NoteVideoStore {
 
     const val MAX_VIDEO_DURATION_MS = 10L * 60L * 1000L // 10 分钟
     const val MAX_COMPRESSED_VIDEO_BYTES = 150L * 1024L * 1024L // 150 MB
+    const val MAX_SYNC_VIDEO_BYTES = 180L * 1024L * 1024L // 允许封装开销的跨设备同步单视频上限
     private const val MAX_SOURCE_VIDEO_BYTES = 2L * 1024L * 1024L * 1024L // 2 GB 原始暂存保护
     private const val MIN_FREE_SPACE_BUFFER_BYTES = 24L * 1024L * 1024L
 
@@ -411,6 +414,112 @@ object NoteVideoStore {
             true
         } catch (e: Exception) {
             Log.w(TAG, "Restore video failed for $filename", e)
+            runCatching { tempFile.delete() }
+            false
+        }
+    }
+
+    /**
+     * 列出本机磁盘上真实存在且被笔记（含回收站）引用的视频存储文件名（按字典序排列），
+     * 供同 Wi-Fi 自动同步参与 stateHash 计算与增量清单比对。
+     */
+    fun listExistingReferencedVideosFromNotes(
+        context: Context,
+        notes: Iterable<NoteEntity>
+    ): List<String> {
+        val referenced = NoteImageStore.extractAllReferencedVideoFilenamesFromNotes(notes)
+        if (referenced.isEmpty()) return emptyList()
+        val existing = ArrayList<String>(referenced.size)
+        for (name in referenced) {
+            val file = resolveSafeVideoFile(context, name) ?: continue
+            if (file.isFile && file.length() in 1L..MAX_SYNC_VIDEO_BYTES) {
+                existing.add(name)
+            }
+        }
+        existing.sort()
+        return existing
+    }
+
+    /** 检查本机视频目录是否有足够剩余空间接收指定大小的跨设备同步视频。 */
+    fun hasEnoughSpaceForSyncVideo(context: Context, expectedBytes: Long): Boolean {
+        if (expectedBytes <= 0L || expectedBytes > MAX_SYNC_VIDEO_BYTES) return false
+        val dir = getVideoDir(context)
+        return dir.usableSpace >= expectedBytes + MIN_FREE_SPACE_BUFFER_BYTES
+    }
+
+    /** 流式计算本地视频文件的 SHA-256（32 字节），用于跨设备分块传输完整性校验。 */
+    fun computeFileSha256(file: File): ByteArray? {
+        if (!file.isFile || file.length() <= 0L) return null
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = fis.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest()
+        } catch (e: Exception) {
+            Log.w(TAG, "Compute SHA-256 failed for ${file.name}", e)
+            null
+        }
+    }
+
+    /** 为跨设备流式接收创建专属临时文件（异常中断后自动由 GC 回收）。 */
+    fun createSyncTempFile(context: Context, filename: String): File? {
+        if (!NoteImageStore.isValidVideoFilename(filename)) return null
+        val target = resolveSafeVideoFile(context, filename) ?: return null
+        val parent = target.parentFile ?: return null
+        return File(parent, "$filename.${System.nanoTime()}.sync.tmp")
+    }
+
+    /**
+     * 校验已通过 SHA-256 的跨设备接收临时视频并原子落盘：
+     * - 使用 MediaMetadataRetriever/MediaExtractor 校验为有效可播视频；
+     * - 原子重命名到 note_videos/<filename>；
+     * - 若对应封面图在本机缺失则自动从视频首帧补齐；
+     * - 通知界面刷新视频卡片与全屏播放器状态。
+     */
+    fun finalizeSyncedVideoFile(
+        context: Context,
+        tempFile: File,
+        filename: String,
+        expectedCoverFilename: String? = null
+    ): Boolean {
+        if (!NoteImageStore.isValidVideoFilename(filename)) {
+            runCatching { tempFile.delete() }
+            return false
+        }
+        val targetFile = resolveSafeVideoFile(context, filename) ?: run {
+            runCatching { tempFile.delete() }
+            return false
+        }
+        return try {
+            if (!tempFile.isFile || tempFile.length() !in 1L..MAX_SYNC_VIDEO_BYTES) {
+                runCatching { tempFile.delete() }
+                return false
+            }
+            val probe = probeVideo(tempFile)
+            if (probe == null || probe.durationMs <= 0L) {
+                runCatching { tempFile.delete() }
+                return false
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            if (!expectedCoverFilename.isNullOrBlank() && NoteImageStore.isValidFilename(expectedCoverFilename)) {
+                val existingCover = NoteImageStore.resolveSafeImageFile(context, expectedCoverFilename)
+                if (existingCover == null || !existingCover.isFile || existingCover.length() <= 0L) {
+                    extractAndSaveCover(context, targetFile, preferredCoverFilename = expectedCoverFilename)
+                }
+            }
+            notifyVideosUpdated()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Finalize synced video failed for $filename", e)
             runCatching { tempFile.delete() }
             false
         }

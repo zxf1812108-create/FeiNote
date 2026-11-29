@@ -1204,6 +1204,11 @@ object BackupManager {
         }
     }
 
+    /** 供同 Wi-Fi 大视频流式分块同步派生单次连接会话密钥（PBKDF2-HMAC-SHA256，每连接仅派生一次）。 */
+    fun deriveWifiSessionKey(password: String, salt: ByteArray): ByteArray {
+        return deriveAesKey(password, salt, ENC_ITERATIONS)
+    }
+
     private fun deriveAesKey(password: String, salt: ByteArray, iterations: Int): ByteArray {
         return try {
             val factory = SecretKeyFactory.getInstance(ENC_KDF)
@@ -1214,7 +1219,7 @@ object BackupManager {
                 spec.clearPassword()
             }
         } catch (_: NoSuchAlgorithmException) {
-            pbkdf2HmacSha256Fallback(password.toByteArray(Charsets.UTF_8), salt, iterations, ENC_KEY_BITS / 8)
+            pbkdf2HmacSha256Fallback(password.toCharArray().concatToString().toByteArray(Charsets.UTF_8), salt, iterations, ENC_KEY_BITS / 8)
         }
     }
 
