@@ -73,6 +73,7 @@ object SyncMergeEngine {
             val bulletType = raw.bulletType ?: BulletType.SQUARE
             val normalizedSid = normalizeSyncId(raw.copy(dateString = dateString, content = content))
             val safeAlarm = raw.alarmTimeMillis?.takeIf { it > 0L }
+            val safeAttachments = NoteImageStore.sanitizeAttachmentsJson(raw.attachmentsJson)
             result.add(
                 SpacedRepetitionEngine.sanitizeNoteReviewFields(
                     raw.copy(
@@ -81,7 +82,8 @@ object SyncMergeEngine {
                         content = content,
                         dateString = dateString,
                         bulletType = bulletType,
-                        alarmTimeMillis = safeAlarm
+                        alarmTimeMillis = safeAlarm,
+                        attachmentsJson = safeAttachments
                     )
                 )
             )
@@ -490,6 +492,11 @@ object SyncMergeEngine {
                 append(n.lastReviewedAt ?: -1L).append('|')
                 append(n.alarmTimeMillis ?: -1L).append('|')
                 append(n.content.length).append(':').append(n.content)
+                @Suppress("USELESS_ELVIS")
+                val safeAtt = n.attachmentsJson ?: ""
+                if (safeAtt.isNotEmpty()) {
+                    append("|A:").append(safeAtt.length).append(':').append(safeAtt)
+                }
                 append('\n')
             }
             md.update(line.toByteArray(Charsets.UTF_8))
@@ -513,6 +520,9 @@ object SyncMergeEngine {
         }
         val contentCmp = a.content.compareTo(b.content)
         if (contentCmp != 0) return if (contentCmp > 0) a else b
+        @Suppress("USELESS_ELVIS")
+        val attCmp = (a.attachmentsJson ?: "").compareTo(b.attachmentsJson ?: "")
+        if (attCmp != 0) return if (attCmp > 0) a else b
         val dateCmp = a.dateString.compareTo(b.dateString)
         if (dateCmp != 0) return if (dateCmp > 0) a else b
         val typeCmp = a.bulletType.name.compareTo(b.bulletType.name)
@@ -523,6 +533,7 @@ object SyncMergeEngine {
     private fun hasSyncedNoteDiff(local: NoteEntity, merged: NoteEntity): Boolean {
         return local.syncId != merged.syncId ||
             local.content != merged.content ||
+            local.attachmentsJson != merged.attachmentsJson ||
             local.dateString != merged.dateString ||
             local.bulletType != merged.bulletType ||
             local.orderIndex != merged.orderIndex ||

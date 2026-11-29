@@ -21,7 +21,7 @@ interface NoteDao {
     fun getDatesWithActiveNotes(): Flow<List<String>>
 
     @Query(
-        "SELECT * FROM notes WHERE isDeleted = 0 AND (content LIKE '%@%@%' OR content LIKE '%#%#%') " +
+        "SELECT * FROM notes WHERE isDeleted = 0 AND content LIKE '%#%#%' " +
             "ORDER BY dateString DESC, orderIndex ASC, updatedAt DESC"
     )
     fun getKeywordCandidateNotes(): Flow<List<NoteEntity>>
@@ -58,6 +58,12 @@ interface NoteDao {
 
     @Query("UPDATE notes SET content = :content, updatedAt = :updatedAt WHERE id = :id AND isDeleted = 0")
     suspend fun updateNoteContent(id: Long, content: String, updatedAt: Long)
+
+    @Query("UPDATE notes SET attachmentsJson = :attachmentsJson, updatedAt = :updatedAt WHERE id = :id AND isDeleted = 0")
+    suspend fun updateNoteAttachments(id: Long, attachmentsJson: String, updatedAt: Long)
+
+    @Query("UPDATE notes SET content = :content, attachmentsJson = :attachmentsJson, updatedAt = :updatedAt WHERE id = :id AND isDeleted = 0")
+    suspend fun updateNoteContentAndAttachments(id: Long, content: String, attachmentsJson: String, updatedAt: Long)
 
     @Query("UPDATE notes SET alarmTimeMillis = :alarmTimeMillis, updatedAt = :updatedAt WHERE id = :id AND isDeleted = 0")
     suspend fun updateNoteAlarm(id: Long, alarmTimeMillis: Long?, updatedAt: Long = System.currentTimeMillis())

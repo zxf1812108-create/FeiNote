@@ -319,7 +319,11 @@ object BackupManager {
 
                 else -> null
             }
-            parsed?.map { SpacedRepetitionEngine.sanitizeNoteReviewFields(it) }
+            parsed?.map { note ->
+                SpacedRepetitionEngine.sanitizeNoteReviewFields(note).copy(
+                    attachmentsJson = NoteImageStore.sanitizeAttachmentsJson(note.attachmentsJson)
+                )
+            }
         } catch (_: Exception) {
             null
         }
@@ -524,7 +528,11 @@ object BackupManager {
             if (notes.any { it.dateString.isBlank() || it.id < 0 }) {
                 return@withContext RestoreResult.Failure("备份内容校验失败")
             }
-            val sanitizedNotes = notes.map { SpacedRepetitionEngine.sanitizeNoteReviewFields(it) }
+            val sanitizedNotes = notes.map { note ->
+                SpacedRepetitionEngine.sanitizeNoteReviewFields(note).copy(
+                    attachmentsJson = NoteImageStore.sanitizeAttachmentsJson(note.attachmentsJson)
+                )
+            }
             noteDao.restoreAllFromBackup(sanitizedNotes)
 
             val hasSettings = restoredSettings != null

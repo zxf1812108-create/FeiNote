@@ -6,8 +6,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
 import android.util.LruCache
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,30 +17,51 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.SecureRandom
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 飞记本地私有图片存储与压缩解码中心（纯 Android 标准库，零第三方依赖）：
- * - 统一存放在应用私有目录 filesDir/note_images/，彻底规避外置相册权限失效与文件被系统清理问题；
- * - 导入时自动校正 EXIF 旋转、按长边 <= 1600px 缩放并以 WebP 压缩（通常 100–300KB）；
- * - 强制白名单文件名校验，禁止路径穿越（../）与任意 file:// 路径读取；
- * - 内置受限 LruCache + 采样率解码，保证多图滚动流畅且不 OOM；
+ * 笔记图片附件元信息：
+ * - [file]：应用私有目录 note_images/ 下的安全唯一存储文件名（防跨设备同名覆盖与改名重传）；
+ * - [name]：可读展示与导出文件名（如 261128-1.jpg 或按末尾 @公园 命名后的 261128-公园1.jpg）。
+ */
+data class NoteImageAttachment(
+    val file: String = "",
+    val name: String = ""
+)
+
+/**
+ * 飞记本地私有图片存储、朋友圈级压缩、附件命名与解码中心（纯 Android 标准库，零新增第三方依赖）：
+ * - 统一存放在应用私有目录 filesDir/note_images/，规避相册权限失效与被系统清理；
+ * - 压缩策略与微信朋友圈（Luban 算法）保持一致：常规图长边约 1280px、超长截屏按短边 <= 1080px 防文字模糊，JPEG 质量 78；
+ * - 存储名与可读显示名解耦，支持 yyMMdd-1 默认命名及退出编辑时按末尾 @标签 重命名为 yyMMdd-标签1；
+ * - 内置多档分辨率有界 LruCache（缩略图 / 单图 / 全屏），多图流畅不 OOM；
  * - 提供同 Wi-Fi 增量同步读写接口与孤儿图片延迟垃圾回收。
  */
 object NoteImageStore {
 
     const val SCHEME = "img://"
     private const val IMAGE_DIR_NAME = "note_images"
-    private const val MAX_DIMENSION_PX = 1600
-    private const val WEBP_QUALITY = 82
+    private const val MOMENTS_NORMAL_LONG_EDGE = 1280
+    private const val MOMENTS_TALL_LONG_EDGE = 1600
+    private const val MOMENTS_SHORT_EDGE_LIMIT = 1080
+    private const val MOMENTS_HARD_MAX_EDGE = 8192
+    private const val MOMENTS_JPEG_QUALITY = 78
+    private const val MAX_TAG_LENGTH = 16
     const val MAX_SYNC_IMAGE_BYTES = 5 * 1024 * 1024
     const val DEFAULT_GC_GRACE_PERIOD_MS = 5 * 60 * 1000L
 
     private val validFilenameRegex = Regex("""^[a-zA-Z0-9_-]{4,64}\.(?:webp|jpg|jpeg|png)$""")
     private val localImageMarkdownRegex =
         Regex("""!\[([^\]\n]*)]\(img://([a-zA-Z0-9_-]{4,64}\.(?:webp|jpg|jpeg|png))\)""")
+    private val datePrefixFormatter = DateTimeFormatter.ofPattern("yyMMdd", Locale.ROOT)
 
+    private val gson = Gson()
+    private val attachmentListType = object : TypeToken<List<NoteImageAttachment>>() {}.type
     private val secureRandom = SecureRandom()
 
     private val _imageRevision = MutableStateFlow(0L)
@@ -70,34 +92,169 @@ object NoteImageStore {
         return name.takeIf { isValidFilename(it) }
     }
 
-    /** 快速判断笔记内容是否包含至少一个合法本地图片引用。 */
+    /** 快速判断笔记内容是否包含历史遗留的本地 img:// Markdown 引用。 */
     fun containsLocalImage(content: String): Boolean {
         if (!content.contains(SCHEME)) return false
         return localImageMarkdownRegex.containsMatchIn(content)
     }
 
-    /** 提取单条文本中引用的全部合法本地图片文件名。 */
-    fun extractImageFilenames(content: String): Set<String> {
-        if (!content.contains(SCHEME)) return emptySet()
-        val result = linkedSetOf<String>()
-        for (match in localImageMarkdownRegex.findAll(content)) {
-            val name = match.groupValues[2]
-            if (isValidFilename(name)) {
-                result.add(name)
+    /** 解析数据库字段 attachmentsJson 为合法的图片附件列表。 */
+    fun parseAttachments(attachmentsJson: String?): List<NoteImageAttachment> {
+        if (attachmentsJson.isNullOrBlank()) return emptyList()
+        return try {
+            val raw: List<NoteImageAttachment>? = gson.fromJson(attachmentsJson, attachmentListType)
+            if (raw.isNullOrEmpty()) return emptyList()
+            val result = ArrayList<NoteImageAttachment>(raw.size)
+            for (item in raw) {
+                @Suppress("USELESS_ELVIS")
+                val safeFile = (item.file ?: "").trim()
+                if (!isValidFilename(safeFile)) continue
+                @Suppress("USELESS_ELVIS")
+                val rawName = (item.name ?: "").trim()
+                val safeName = sanitizeDisplayName(rawName).ifBlank { safeFile }
+                result.add(NoteImageAttachment(file = safeFile, name = safeName))
             }
+            result
+        } catch (_: Exception) {
+            emptyList()
         }
-        return result
     }
 
-    /** 提取多条笔记正文引用的全部合法本地图片文件名集合。 */
-    fun extractAllReferencedFilenames(contents: Iterable<String>): Set<String> {
+    /** 将图片附件列表编码为紧凑 JSON（空列表返回空字符串）。 */
+    fun encodeAttachments(attachments: List<NoteImageAttachment>): String {
+        if (attachments.isEmpty()) return ""
+        val sanitized = attachments.mapNotNull { item ->
+            val safeFile = item.file.trim()
+            if (!isValidFilename(safeFile)) {
+                null
+            } else {
+                val safeName = sanitizeDisplayName(item.name).ifBlank { safeFile }
+                NoteImageAttachment(file = safeFile, name = safeName)
+            }
+        }
+        return if (sanitized.isEmpty()) "" else gson.toJson(sanitized)
+    }
+
+    /** 清洗可能来自旧版备份或远端同步的 attachmentsJson（兼容 null 与非法项）。 */
+    fun sanitizeAttachmentsJson(raw: String?): String {
+        return encodeAttachments(parseAttachments(raw))
+    }
+
+    /** 将可读文件名去掉扩展名用于界面极简展示（例如 261128-公园1.jpg -> 261128-公园1）。 */
+    fun displayLabelWithoutExt(name: String): String {
+        val trimmed = name.trim()
+        val dotIdx = trimmed.lastIndexOf('.')
+        return if (dotIdx > 0) trimmed.substring(0, dotIdx) else trimmed
+    }
+
+    fun sanitizeDisplayName(raw: String): String {
+        val cleaned = raw
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .replace("\u0000", "")
+            .trim()
+        return cleaned.take(80)
+    }
+
+    /** 将笔记日期字符串 yyyy-MM-dd 转为 yyMMdd（如 2026-11-28 -> 261128）。 */
+    fun formatDatePrefix(dateString: String): String {
+        val parsed = runCatching { LocalDate.parse(dateString.trim()) }.getOrNull() ?: LocalDate.now()
+        return parsed.format(datePrefixFormatter)
+    }
+
+    /**
+     * 检查笔记正文末尾是否为 `@标签`：
+     * - 忽略正文末尾的空白与换行；
+     * - 从末尾找到最后一个 `@`，要求 `@` 到末尾之间至少 1 个字且不超过 16 字，
+     *   且不存在 `.`、`@`、空白、换行或其他任何中英文标点符号（全部为文字或数字）。
+     */
+    fun extractTrailingAtTag(content: String): String? {
+        val trimmed = content.trimEnd()
+        if (trimmed.isEmpty()) return null
+        val atIdx = trimmed.lastIndexOf('@')
+        if (atIdx < 0 || atIdx == trimmed.lastIndex) return null
+        val candidate = trimmed.substring(atIdx + 1)
+        if (candidate.length !in 1..MAX_TAG_LENGTH) return null
+        for (ch in candidate) {
+            if (!Character.isLetterOrDigit(ch)) {
+                return null
+            }
+        }
+        return candidate
+    }
+
+    /**
+     * 按笔记所属日期生成默认不冲突文件名（例如 261128-1.jpg、261128-2.jpg）。
+     * 会扫描当日已有编号并自动顺延，避免同日多张图或跨笔记同名。
+     */
+    fun nextDefaultAttachmentName(
+        dateString: String,
+        existingNames: Collection<String>,
+        extension: String = "jpg"
+    ): String {
+        val datePrefix = formatDatePrefix(dateString)
+        val pattern = Regex("""^${Regex.escape(datePrefix)}-(\d+)(?:\.[a-zA-Z0-9]+)?$""")
+        var maxIndex = 0
+        for (rawName in existingNames) {
+            val match = pattern.matchEntire(rawName.trim()) ?: continue
+            val num = match.groupValues[1].toIntOrNull() ?: continue
+            if (num > maxIndex) maxIndex = num
+        }
+        return "$datePrefix-${maxIndex + 1}.$extension"
+    }
+
+    /**
+     * 退出编辑时按末尾 `@标签` 重命名该条笔记的全部附件：
+     * - 例如日期 2026-11-28、末尾为 `@公园`，重命名为 `261128-公园1.jpg`、`261128-公园2.jpg`；
+     * - 会参考其他笔记已有同名标签的最大序号并顺延（不与自身重复递增）；
+     * - 若正文末尾无合法 `@标签` 或名称均无变化，则返回 null。
+     */
+    fun renameAttachmentsForTrailingTagIfNeeded(
+        dateString: String,
+        content: String,
+        attachments: List<NoteImageAttachment>,
+        otherNotesAttachmentNames: Collection<String>
+    ): List<NoteImageAttachment>? {
+        if (attachments.isEmpty()) return null
+        val tag = extractTrailingAtTag(content) ?: return null
+        val datePrefix = formatDatePrefix(dateString)
+        val basePrefix = "$datePrefix-$tag"
+        val pattern = Regex("""^${Regex.escape(basePrefix)}(\d+)(?:\.[a-zA-Z0-9]+)?$""")
+        var maxOtherIndex = 0
+        for (rawName in otherNotesAttachmentNames) {
+            val match = pattern.matchEntire(rawName.trim()) ?: continue
+            val num = match.groupValues[1].toIntOrNull() ?: continue
+            if (num > maxOtherIndex) maxOtherIndex = num
+        }
+        var changed = false
+        val renamed = attachments.mapIndexed { idx, att ->
+            val ext = att.file.substringAfterLast('.', "jpg").lowercase(Locale.ROOT)
+            val targetName = "$basePrefix${maxOtherIndex + 1 + idx}.$ext"
+            if (att.name != targetName) {
+                changed = true
+                att.copy(name = targetName)
+            } else {
+                att
+            }
+        }
+        return if (changed) renamed else null
+    }
+
+    /** 提取多条笔记（含独立附件与历史 Markdown 引用）涉及的全部本地图片存储文件名。 */
+    fun extractAllReferencedFilenamesFromNotes(notes: Iterable<NoteEntity>): Set<String> {
         val result = linkedSetOf<String>()
-        for (text in contents) {
-            if (!text.contains(SCHEME)) continue
-            for (match in localImageMarkdownRegex.findAll(text)) {
-                val name = match.groupValues[2]
-                if (isValidFilename(name)) {
-                    result.add(name)
+        for (note in notes) {
+            for (att in parseAttachments(note.attachmentsJson)) {
+                result.add(att.file)
+            }
+            if (note.content.contains(SCHEME)) {
+                for (match in localImageMarkdownRegex.findAll(note.content)) {
+                    val name = match.groupValues[2]
+                    if (isValidFilename(name)) {
+                        result.add(name)
+                    }
                 }
             }
         }
@@ -105,7 +262,7 @@ object NoteImageStore {
     }
 
     fun mimeTypeForFilename(filename: String): String {
-        return when (filename.substringAfterLast('.', "").lowercase()) {
+        return when (filename.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
             "webp" -> "image/webp"
             "png" -> "image/png"
             else -> "image/jpeg"
@@ -134,11 +291,12 @@ object NoteImageStore {
     }
 
     /**
-     * 导入并压缩用户从相册/文件选择器选中的图片到私有目录：
-     * - 自动读取 EXIF 方向并纠正旋转/镜像；
-     * - 采样率降采样 + 缩放长边至 1600px 以内；
-     * - 编码为 WebP 并原子落盘；
-     * - 返回安全短文件名（例如 `a1b2c3d4e5f67890.webp`）。
+     * 按微信朋友圈（Luban）压缩策略导入并压缩所选图片到私有目录：
+     * - 自动校正 EXIF 旋转/翻转；
+     * - 常规图（宽高比 <= 2）长边压至 1280px 以内；
+     * - 较长图（宽高比 2..3）长边 <= 1600px 且短边 <= 1080px；
+     * - 超长截屏（宽高比 > 3）短边 <= 1080px，保留文字可读性；
+     * - 以 JPEG 质量 78 编码原子落盘，返回唯一存储文件名（如 `a1b2c3d4e5f67890.jpg`）。
      */
     suspend fun importImage(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -165,7 +323,20 @@ object NoteImageStore {
                 error("不支持的图片格式或文件已损坏")
             }
 
-            val sampleSize = computeInSampleSize(rawW, rawH, MAX_DIMENSION_PX)
+            val swapDims = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                orientation == ExifInterface.ORIENTATION_TRANSVERSE
+            val orientedW = if (swapDims) rawH else rawW
+            val orientedH = if (swapDims) rawW else rawH
+            val (targetW, targetH) = computeMomentsTargetSize(orientedW, orientedH)
+
+            val sampleSize = computeInSampleSizeForTarget(
+                rawW = orientedW,
+                rawH = orientedH,
+                targetW = targetW,
+                targetH = targetH
+            )
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -174,21 +345,20 @@ object NoteImageStore {
                 BitmapFactory.decodeStream(stream, null, decodeOpts)
             } ?: error("图片解码失败")
 
-            val finalBitmap = transformBitmapIfNeeded(decoded, orientation, MAX_DIMENSION_PX)
+            val finalBitmap = transformBitmapToMomentsSize(
+                source = decoded,
+                exifOrientation = orientation,
+                targetW = targetW,
+                targetH = targetH
+            )
             val dir = getImageDir(app)
-            val filename = generateUniqueWebpFilename(dir)
+            val filename = generateUniqueJpegFilename(dir)
             val targetFile = File(dir, filename)
             val tempFile = File(dir, "$filename.tmp")
 
             try {
                 FileOutputStream(tempFile).use { fos ->
-                    val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        Bitmap.CompressFormat.WEBP_LOSSY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        Bitmap.CompressFormat.WEBP
-                    }
-                    val ok = finalBitmap.compress(format, WEBP_QUALITY, fos)
+                    val ok = finalBitmap.compress(Bitmap.CompressFormat.JPEG, MOMENTS_JPEG_QUALITY, fos)
                     if (!ok) error("图片压缩失败")
                     fos.fd.sync()
                 }
@@ -211,7 +381,7 @@ object NoteImageStore {
         }
     }
 
-    /** 同步读取内存缓存中的位图（避免列表滚动或重组时的短暂闪烁）。 */
+    /** 同步读取内存缓存中的位图（避免滚动或拖拽重排时闪烁）。 */
     fun getCachedBitmap(filename: String, maxDimPx: Int): Bitmap? {
         if (!isValidFilename(filename)) return null
         val bucket = bucketizeMaxDim(maxDimPx)
@@ -253,14 +423,14 @@ object NoteImageStore {
     }
 
     /**
-     * 列出本机磁盘上真实存在且被笔记（含回收站）引用的图片文件名（按字典序排列），
+     * 列出本机磁盘上真实存在且被笔记（含回收站）引用的图片存储文件名（按字典序排列），
      * 供同 Wi-Fi 自动同步参与 stateHash 计算与增量清单比对。
      */
-    fun listExistingReferencedImages(
+    fun listExistingReferencedImagesFromNotes(
         context: Context,
-        allNoteContents: Iterable<String>
+        notes: Iterable<NoteEntity>
     ): List<String> {
-        val referenced = extractAllReferencedFilenames(allNoteContents)
+        val referenced = extractAllReferencedFilenamesFromNotes(notes)
         if (referenced.isEmpty()) return emptyList()
         val existing = ArrayList<String>(referenced.size)
         for (name in referenced) {
@@ -326,12 +496,11 @@ object NoteImageStore {
 
     /**
      * 孤儿图片垃圾回收：
-     * 扫描全部有效笔记 + 回收站笔记引用的文件名，仅删除未被任何笔记引用且距修改时间超过宽限期的文件，
-     * 防止误删正在编辑或撤销栈中的新图片。
+     * 扫描全部有效笔记 + 回收站笔记引用的存储文件名，仅删除未被任何笔记引用且超过宽限期的文件。
      */
-    suspend fun cleanupOrphanImages(
+    suspend fun cleanupOrphanImagesForNotes(
         context: Context,
-        allNoteContents: Collection<String>,
+        allNotes: Collection<NoteEntity>,
         gracePeriodMs: Long = DEFAULT_GC_GRACE_PERIOD_MS
     ): Int = withContext(Dispatchers.IO) {
         val dir = File(context.applicationContext.filesDir, IMAGE_DIR_NAME)
@@ -340,7 +509,7 @@ object NoteImageStore {
         val files = dir.listFiles() ?: return@withContext 0
         if (files.isEmpty()) return@withContext 0
 
-        val referenced = extractAllReferencedFilenames(allNoteContents)
+        val referenced = extractAllReferencedFilenamesFromNotes(allNotes)
         val now = System.currentTimeMillis()
         var deletedCount = 0
 
@@ -365,28 +534,103 @@ object NoteImageStore {
     }
 
     private fun evictCacheForFilename(filename: String) {
+        bitmapCache.remove("$filename@360")
         bitmapCache.remove("$filename@1080")
         bitmapCache.remove("$filename@2048")
     }
 
-    private fun bucketizeMaxDim(maxDimPx: Int): Int {
-        return if (maxDimPx <= 1200) 1080 else 2048
+    private fun bucketizeMaxDim(maxDimPx: Int): Int = when {
+        maxDimPx <= 420 -> 360
+        maxDimPx <= 1200 -> 1080
+        else -> 2048
     }
 
-    private fun computeInSampleSize(width: Int, height: Int, maxDimPx: Int): Int {
+    private fun computeMomentsTargetSize(width: Int, height: Int): Pair<Int, Int> {
+        val longSide = max(width, height)
+        val shortSide = min(width, height).coerceAtLeast(1)
+        val ratio = longSide.toFloat() / shortSide.toFloat()
+
+        val scale = when {
+            // 常规照片：长边压到 1280px（朋友圈标准）
+            ratio <= 2.0f -> {
+                if (longSide > MOMENTS_NORMAL_LONG_EDGE) {
+                    MOMENTS_NORMAL_LONG_EDGE.toFloat() / longSide.toFloat()
+                } else {
+                    1f
+                }
+            }
+            // 中等比例长图：同时约束长边 <= 1600px、短边 <= 1080px
+            ratio <= 3.0f -> {
+                val sLong = if (longSide > MOMENTS_TALL_LONG_EDGE) {
+                    MOMENTS_TALL_LONG_EDGE.toFloat() / longSide.toFloat()
+                } else {
+                    1f
+                }
+                val sShort = if (shortSide > MOMENTS_SHORT_EDGE_LIMIT) {
+                    MOMENTS_SHORT_EDGE_LIMIT.toFloat() / shortSide.toFloat()
+                } else {
+                    1f
+                }
+                min(sLong, sShort)
+            }
+            // 超长截屏：仅限制短边 <= 1080px（并兜底极长边 <= 8192px），防止文字模糊
+            else -> {
+                val sShort = if (shortSide > MOMENTS_SHORT_EDGE_LIMIT) {
+                    MOMENTS_SHORT_EDGE_LIMIT.toFloat() / shortSide.toFloat()
+                } else {
+                    1f
+                }
+                val sHard = if (longSide > MOMENTS_HARD_MAX_EDGE) {
+                    MOMENTS_HARD_MAX_EDGE.toFloat() / longSide.toFloat()
+                } else {
+                    1f
+                }
+                min(sShort, sHard)
+            }
+        }
+
+        val targetW = (width * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (height * scale).roundToInt().coerceAtLeast(1)
+        return targetW to targetH
+    }
+
+    private fun computeInSampleSizeForTarget(
+        rawW: Int,
+        rawH: Int,
+        targetW: Int,
+        targetH: Int
+    ): Int {
         var sample = 1
-        var longest = max(width, height)
-        while (longest / 2 >= maxDimPx) {
+        var curW = rawW
+        var curH = rawH
+        while (curW / 2 >= targetW && curH / 2 >= targetH) {
             sample *= 2
-            longest /= 2
+            curW /= 2
+            curH /= 2
         }
         return sample.coerceAtLeast(1)
     }
 
-    private fun transformBitmapIfNeeded(
+    private fun computeInSampleSize(width: Int, height: Int, maxDimPx: Int): Int {
+        val shortSide = min(width, height).coerceAtLeast(1)
+        val longSide = max(width, height)
+        val ratio = longSide.toFloat() / shortSide.toFloat()
+        // 缩略图/长截屏按短边判断采样率，防止长图缩略解码成 1px 宽
+        val basis = if (ratio > 3.0f && maxDimPx <= 420) shortSide else longSide
+        var sample = 1
+        var cur = basis
+        while (cur / 2 >= maxDimPx) {
+            sample *= 2
+            cur /= 2
+        }
+        return sample.coerceAtLeast(1)
+    }
+
+    private fun transformBitmapToMomentsSize(
         source: Bitmap,
         exifOrientation: Int,
-        maxDimPx: Int
+        targetW: Int,
+        targetH: Int
     ): Bitmap {
         val matrix = Matrix()
         var transformed = false
@@ -425,15 +669,18 @@ object NoteImageStore {
             }
         }
 
-        val longest = max(source.width, source.height)
-        if (longest > maxDimPx) {
-            val scale = maxDimPx.toFloat() / longest.toFloat()
-            val targetW = (source.width * scale).roundToInt().coerceAtLeast(1)
-            val targetH = (source.height * scale).roundToInt().coerceAtLeast(1)
-            matrix.postScale(
-                targetW.toFloat() / source.width.toFloat(),
-                targetH.toFloat() / source.height.toFloat()
-            )
+        val swapDims = exifOrientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            exifOrientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            exifOrientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            exifOrientation == ExifInterface.ORIENTATION_TRANSVERSE
+        val curOrientedW = if (swapDims) source.height else source.width
+        val curOrientedH = if (swapDims) source.width else source.height
+
+        if (curOrientedW > targetW || curOrientedH > targetH) {
+            val scaleX = targetW.toFloat() / curOrientedW.toFloat()
+            val scaleY = targetH.toFloat() / curOrientedH.toFloat()
+            val s = min(scaleX, scaleY).coerceAtMost(1f)
+            matrix.postScale(s, s)
             transformed = true
         }
 
@@ -441,7 +688,7 @@ object NoteImageStore {
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
-    private fun generateUniqueWebpFilename(dir: File): String {
+    private fun generateUniqueJpegFilename(dir: File): String {
         repeat(8) {
             val bytes = ByteArray(8)
             secureRandom.nextBytes(bytes)
@@ -452,11 +699,11 @@ object NoteImageStore {
                     append("0123456789abcdef"[v and 0x0F])
                 }
             }
-            val candidate = "$hex.webp"
+            val candidate = "$hex.jpg"
             if (!File(dir, candidate).exists()) {
                 return candidate
             }
         }
-        return "img_${System.currentTimeMillis()}.webp"
+        return "img_${System.currentTimeMillis()}.jpg"
     }
 }

@@ -491,7 +491,7 @@ object LanWebServer {
             return
         }
 
-        // 3.5 读取本地私有图片（严格校验安全文件名，需通过局域网会话鉴权）
+        // 3.5 读取本地私有图片（严格校验安全文件名，需通过局域网会话鉴权；支持 ?name= 指定可读下载名）
         if (method == "GET" && path.startsWith("/api/images/")) {
             val filename = path.removePrefix("/api/images/")
             val imageFile = NoteImageStore.resolveSafeImageFile(appContext, filename)
@@ -504,11 +504,19 @@ object LanWebServer {
                 writeJson(sock, 404, mapOf("error" to "图片读取失败"))
                 return
             }
+            val requestedName = req.query["name"]?.let { NoteImageStore.sanitizeDisplayName(it) }.orEmpty()
+            val extraHeaders = if (requestedName.isNotBlank()) {
+                val encoded = java.net.URLEncoder.encode(requestedName, "UTF-8").replace("+", "%20")
+                listOf("Content-Disposition: inline; filename*=UTF-8''$encoded")
+            } else {
+                emptyList()
+            }
             writeResponse(
                 sock = sock,
                 status = 200,
                 contentType = NoteImageStore.mimeTypeForFilename(filename),
                 body = bytes,
+                extraHeaders = extraHeaders,
                 cacheControl = "private, max-age=3600"
             )
             return
@@ -989,7 +997,8 @@ object LanWebServer {
                     writeJson(sock, 400, mapOf("error" to "笔记内容过长"))
                     return
                 }
-                if (hasContentField && nextContent.isBlank()) {
+                val existingAttachments = NoteImageStore.parseAttachments(note.attachmentsJson)
+                if (hasContentField && nextContent.isBlank() && existingAttachments.isEmpty()) {
                     if (payload?.deleteIfBlank == true) {
                         noteDao.deletePermanentlyWithTombstone(noteId)
                         NoteAlarmScheduler.cancelAlarm(appContext, noteId)
@@ -1024,8 +1033,28 @@ object LanWebServer {
                     dateChanged = true
                 }
 
+                var nextAttachmentsJson = note.attachmentsJson
+                if (hasContentField && existingAttachments.isNotEmpty()) {
+                    val otherNames = noteDao.getAllNotesForBackup()
+                        .asSequence()
+                        .filter { it.id != note.id }
+                        .flatMap { NoteImageStore.parseAttachments(it.attachmentsJson).asSequence() }
+                        .map { it.name }
+                        .toList()
+                    val renamed = NoteImageStore.renameAttachmentsForTrailingTagIfNeeded(
+                        dateString = nextDateStr,
+                        content = nextContent,
+                        attachments = existingAttachments,
+                        otherNotesAttachmentNames = otherNames
+                    )
+                    if (renamed != null) {
+                        nextAttachmentsJson = NoteImageStore.encodeAttachments(renamed)
+                    }
+                }
+
                 val updated = note.copy(
                     content = nextContent,
+                    attachmentsJson = nextAttachmentsJson,
                     dateString = nextDateStr,
                     orderIndex = nextOrderIndex,
                     alarmTimeMillis = nextAlarmMillis,

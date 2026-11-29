@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.data.NoteImageStore
 
 private const val TRASH_RETENTION_DAYS_MS = 3L * 24L * 60L * 60L * 1000L
 
@@ -196,17 +197,26 @@ fun TrashBinDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
+                                    val attCount = remember(note.attachmentsJson) {
+                                        NoteImageStore.parseAttachments(note.attachmentsJson).size
+                                    }
+                                    val emptyText = when {
+                                        attCount == 1 -> "[图片]"
+                                        attCount > 1 -> "[$attCount 张图片]"
+                                        else -> "（空笔记）"
+                                    }
                                     MarkdownPreviewText(
                                         content = note.content,
                                         maxLines = 2,
-                                        emptyPlaceholder = "（空笔记）",
+                                        emptyPlaceholder = emptyText,
                                         textStyle = MaterialTheme.typography.bodyMedium.copy(
                                             color = contentColor
                                         )
                                     )
                                     Spacer(modifier = Modifier.height(5.dp))
+                                    val metaSuffix = if (attCount > 0 && note.content.isNotBlank()) " · ${attCount}图" else ""
                                     Text(
-                                        text = "${note.dateString} · $remainingText",
+                                        text = "${note.dateString} · $remainingText$metaSuffix",
                                         fontSize = 11.sp,
                                         color = mutedText
                                     )

@@ -141,6 +141,7 @@ import com.feiji.bulletnotes.data.BulletType
 import com.feiji.bulletnotes.data.KeywordHintEngine
 import com.feiji.bulletnotes.data.KeywordHintIndex
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
@@ -217,6 +218,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
     var noteToReview by remember { mutableStateOf<NoteEntity?>(null) }
     var noteForAlarm by remember { mutableStateOf<NoteEntity?>(null) }
     var previewImageFilename by remember { mutableStateOf<String?>(null) }
+    var previewGallery by remember { mutableStateOf<Pair<List<NoteImageAttachment>, Int>?>(null) }
     var pendingImagePickCallback by remember { mutableStateOf<((List<Uri>) -> Unit)?>(null) }
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetMultipleContents()
@@ -1134,6 +1136,15 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                 onContentChange = { newText ->
                                     viewModel.updateNoteContent(note.id, newText)
                                 },
+                                onAttachmentsChange = { updatedAttachments ->
+                                    viewModel.updateNoteAttachments(note.id, updatedAttachments)
+                                },
+                                onContentAndAttachmentsChange = { newText, updatedAttachments ->
+                                    viewModel.updateNoteContentAndAttachments(note.id, newText, updatedAttachments)
+                                },
+                                onImportAttachments = { dateStr, currentAtts, uris ->
+                                    viewModel.importAttachmentsForNote(dateStr, currentAtts, uris)
+                                },
                                 onTaskToggle = { newText ->
                                     viewModel.updateNoteContent(note.id, newText)
                                     viewModel.finishInlineNoteEdit(note.id)
@@ -1168,6 +1179,9 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                 },
                                 onImageClick = { filename ->
                                     previewImageFilename = filename
+                                },
+                                onGalleryClick = { attachments, startIndex ->
+                                    previewGallery = attachments to startIndex
                                 },
                                 onRequestPickImages = { onPicked ->
                                     pendingImagePickCallback = onPicked
@@ -1503,6 +1517,14 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
         )
     }
 
+    previewGallery?.let { (attachments, startIndex) ->
+        FullscreenImageGalleryDialog(
+            attachments = attachments,
+            initialIndex = startIndex,
+            onDismiss = { previewGallery = null }
+        )
+    }
+
     previewImageFilename?.let { filename ->
         FullscreenImagePreviewDialog(
             filename = filename,
@@ -1652,6 +1674,11 @@ private fun Modifier.noteBrowseGestures(
     }
 }
 
+private data class NoteEditSnapshot(
+    val text: String,
+    val attachments: List<NoteImageAttachment>
+)
+
 /**
  * 单条子弹笔记组件
  */
@@ -1674,6 +1701,9 @@ fun BulletNoteRow(
     onEnterEdit: () -> Unit,
     onCloseEdit: () -> Unit,
     onContentChange: (String) -> Unit,
+    onAttachmentsChange: (List<NoteImageAttachment>) -> Unit,
+    onContentAndAttachmentsChange: (String, List<NoteImageAttachment>) -> Unit,
+    onImportAttachments: suspend (dateString: String, currentAttachments: List<NoteImageAttachment>, uris: List<Uri>) -> Pair<List<NoteImageAttachment>, Int>,
     onTaskToggle: (String) -> Unit,
     onEnterPressed: () -> Unit,
     onDragStart: (downLocalY: Float, wasExpanded: Boolean) -> Unit,
@@ -1686,6 +1716,7 @@ fun BulletNoteRow(
     allowAlarm: Boolean = true,
     onAlarmClick: () -> Unit,
     onImageClick: (String) -> Unit,
+    onGalleryClick: (List<NoteImageAttachment>, Int) -> Unit,
     onRequestPickImages: (onPicked: (List<Uri>) -> Unit) -> Unit,
     onImageImportError: (String) -> Unit
 ) {
@@ -1695,16 +1726,24 @@ fun BulletNoteRow(
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     var isImportingImages by remember(note.id, isEditing) { mutableStateOf(false) }
 
+    val persistedAttachments = remember(note.attachmentsJson) {
+        NoteImageStore.parseAttachments(note.attachmentsJson)
+    }
+    var editAttachments by remember(note.id, isEditing) {
+        mutableStateOf(persistedAttachments)
+    }
+
     var textLayout by remember {
         mutableStateOf<TextLayoutResult?>(null)
     }
     // 记录实际排版后的第一行高度，项目符号据此动态垂直居中，避免固定 dp 偏移。
     var firstLineHeightPx by remember(note.id) { mutableStateOf(0f) }
-    // 记录单行预览时是否发生视觉截断（超宽折行），与显式换行、含本地图片共同判定为可展开笔记。
+    // 记录单行预览时是否发生视觉截断（超宽折行），与显式换行、含图片附件共同判定为可展开笔记。
     var isFirstLineEllipsized by remember(note.id, note.content) { mutableStateOf(false) }
     val hasMoreParagraphs = note.content.contains('\n')
     val hasLocalImage = remember(note.content) { NoteImageStore.containsLocalImage(note.content) }
-    val isCollapsedMultiLine = !isExpanded && (hasMoreParagraphs || isFirstLineEllipsized || hasLocalImage)
+    val hasAttachments = persistedAttachments.isNotEmpty()
+    val isCollapsedMultiLine = !isExpanded && (hasMoreParagraphs || isFirstLineEllipsized || hasLocalImage || hasAttachments)
     var isLongPressReady by remember(note.id, isEditing) { mutableStateOf(false) }
     var textFieldCoordinates by remember {
         mutableStateOf<LayoutCoordinates?>(null)
@@ -1729,11 +1768,12 @@ fun BulletNoteRow(
     }
 
     // 浏览态 Markdown 坐标命中器与长按落光标偏移量，确保长按原地松手进入编辑时把光标精准插在长按处。
-    val markdownHitTester = remember(note.id, isExpanded, note.content) { MarkdownHitTester() }
+    val markdownHitTester = remember(note.id, isExpanded, note.content, note.attachmentsJson) { MarkdownHitTester() }
     var pendingTapCursorOffset by remember(note.id) { mutableStateOf<Int?>(null) }
     val latestIsExpanded = rememberUpdatedState(isExpanded)
     val latestIsCollapsedMultiLine = rememberUpdatedState(isCollapsedMultiLine)
     val latestNoteContent = rememberUpdatedState(note.content)
+    val latestPersistedAttachments = rememberUpdatedState(persistedAttachments)
     val latestHitTester = rememberUpdatedState(markdownHitTester)
 
     var editValue by remember(note.id, isEditing) {
@@ -1754,66 +1794,51 @@ fun BulletNoteRow(
             pendingTapCursorOffset = null
         }
     }
-    // 编辑历史仅保存在当前编辑会话中，避免撤销操作影响其他笔记。
-    val undoHistory = remember(note.id, isEditing) { mutableStateListOf<String>() }
-    val redoHistory = remember(note.id, isEditing) { mutableStateListOf<String>() }
+    // 编辑历史仅保存在当前编辑会话中，同时记录正文与图片附件，确保撤销/恢复一步还原。
+    val undoHistory = remember(note.id, isEditing) { mutableStateListOf<NoteEditSnapshot>() }
+    val redoHistory = remember(note.id, isEditing) { mutableStateListOf<NoteEditSnapshot>() }
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
+
+    fun pushUndoSnapshot() {
+        undoHistory.add(NoteEditSnapshot(editValue.text, editAttachments))
+        if (undoHistory.size > 100) undoHistory.removeAt(0)
+        redoHistory.clear()
+    }
 
     fun undoEdit() {
         if (undoHistory.isEmpty()) return
-        redoHistory.add(editValue.text)
+        redoHistory.add(NoteEditSnapshot(editValue.text, editAttachments))
         val previous = undoHistory.removeAt(undoHistory.lastIndex)
-        editValue = TextFieldValue(previous, selection = TextRange(previous.length))
-        onContentChange(previous)
+        editValue = TextFieldValue(previous.text, selection = TextRange(previous.text.length))
+        editAttachments = previous.attachments
+        onContentAndAttachmentsChange(previous.text, previous.attachments)
     }
 
     fun redoEdit() {
         if (redoHistory.isEmpty()) return
-        undoHistory.add(editValue.text)
+        undoHistory.add(NoteEditSnapshot(editValue.text, editAttachments))
         val next = redoHistory.removeAt(redoHistory.lastIndex)
-        editValue = TextFieldValue(next, selection = TextRange(next.length))
-        onContentChange(next)
+        editValue = TextFieldValue(next.text, selection = TextRange(next.text.length))
+        editAttachments = next.attachments
+        onContentAndAttachmentsChange(next.text, next.attachments)
     }
 
-    fun insertImagesAtCursor(uris: List<Uri>) {
+    fun appendImportedAttachments(uris: List<Uri>) {
         if (uris.isEmpty() || isImportingImages) return
         isImportingImages = true
         rowCoroutineScope.launch {
             try {
-                val importedNames = ArrayList<String>(uris.size)
-                var failedCount = 0
-                for (uri in uris) {
-                    val result = NoteImageStore.importImage(context, uri)
-                    val filename = result.getOrNull()
-                    if (filename != null) {
-                        importedNames.add(filename)
-                    } else {
-                        failedCount++
-                    }
-                }
-                if (importedNames.isNotEmpty()) {
-                    val current = editValue
-                    val text = current.text
-                    val start = minOf(current.selection.start, current.selection.end).coerceIn(0, text.length)
-                    val end = maxOf(current.selection.start, current.selection.end).coerceIn(start, text.length)
-                    val before = text.substring(0, start)
-                    val after = text.substring(end)
-                    val imageLines = importedNames.joinToString("\n") { "![](${NoteImageStore.SCHEME}$it)" }
-                    val prefix = if (before.isNotEmpty() && !before.endsWith('\n')) "\n" else ""
-                    val suffix = if (after.isNotEmpty() && !after.startsWith('\n')) "\n" else ""
-                    val updatedText = before + prefix + imageLines + suffix + after
-                    val newCursor = (before.length + prefix.length + imageLines.length).coerceIn(0, updatedText.length)
-
-                    undoHistory.add(text)
-                    if (undoHistory.size > 100) undoHistory.removeAt(0)
-                    redoHistory.clear()
-                    editValue = TextFieldValue(updatedText, selection = TextRange(newCursor))
-                    onContentChange(updatedText)
+                val (added, failedCount) = onImportAttachments(note.dateString, editAttachments, uris)
+                if (added.isNotEmpty()) {
+                    pushUndoSnapshot()
+                    val updated = editAttachments + added
+                    editAttachments = updated
+                    onAttachmentsChange(updated)
                     runCatching { focusRequester.requestFocus() }
                 }
                 if (failedCount > 0) {
                     onImageImportError(
-                        if (importedNames.isEmpty()) "图片导入失败，请重试" else "有 $failedCount 张图片导入失败"
+                        if (added.isEmpty()) "图片导入失败，请重试" else "有 $failedCount 张图片导入失败"
                     )
                 }
             } finally {
@@ -1855,7 +1880,7 @@ fun BulletNoteRow(
         }
     }
 
-    // 输入防抖检测：聚焦本次新录入区间，支持 @关键字@ 和 #关键字#。
+    // 输入防抖检测：聚焦本次新录入区间，仅识别 #关键字#。
     LaunchedEffect(isEditing, editValue.text, editValue.composition, keywordHintIndex) {
         if (!isEditing) return@LaunchedEffect
         val currentText = editValue.text
@@ -2046,21 +2071,29 @@ fun BulletNoteRow(
                                     onTap = { tapLocalOffset ->
                                         val expanded = latestIsExpanded.value
                                         if (expanded) {
-                                            val clickedImage = latestHitTester.value.findImageAt(
+                                            val clickedAttIdx = latestHitTester.value.findAttachmentIndexAt(
                                                 dragCoordinates,
                                                 tapLocalOffset
                                             )
-                                            if (clickedImage != null) {
-                                                onImageClick(clickedImage)
+                                            if (clickedAttIdx != null && latestPersistedAttachments.value.isNotEmpty()) {
+                                                onGalleryClick(latestPersistedAttachments.value, clickedAttIdx)
                                             } else {
-                                                val url = latestHitTester.value.findLinkAt(
+                                                val clickedImage = latestHitTester.value.findImageAt(
                                                     dragCoordinates,
                                                     tapLocalOffset
                                                 )
-                                                if (url != null) {
-                                                    openSafeMarkdownUrl(context, url)
+                                                if (clickedImage != null) {
+                                                    onImageClick(clickedImage)
                                                 } else {
-                                                    onToggleExpand(false)
+                                                    val url = latestHitTester.value.findLinkAt(
+                                                        dragCoordinates,
+                                                        tapLocalOffset
+                                                    )
+                                                    if (url != null) {
+                                                        openSafeMarkdownUrl(context, url)
+                                                    } else {
+                                                        onToggleExpand(false)
+                                                    }
                                                 }
                                             }
                                         } else if (latestIsCollapsedMultiLine.value) {
@@ -2128,25 +2161,87 @@ fun BulletNoteRow(
                         lineHeight = bodyLineHeight
                     )
                     if (isExpanded) {
-                        // 展开浏览模式：完整 Markdown 块级渲染；单击收起（链接/任务框优先响应），长按移动拖动排序，长按原地松手于长按处落光标进入编辑。
-                        MarkdownExpandedContent(
-                            noteId = note.id,
-                            content = note.content,
-                            baseTextStyle = paragraphStyle,
-                            onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
-                            hitTester = markdownHitTester,
-                            onToggleTask = onTaskToggle
-                        )
+                        // 展开浏览模式：完整 Markdown 块级渲染 + 朋友圈风格图片附件宫格（不限高度）。
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            if (note.content.isNotBlank() || persistedAttachments.isEmpty()) {
+                                MarkdownExpandedContent(
+                                    noteId = note.id,
+                                    content = note.content,
+                                    baseTextStyle = paragraphStyle,
+                                    onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
+                                    hitTester = markdownHitTester,
+                                    onToggleTask = onTaskToggle
+                                )
+                            }
+                            if (persistedAttachments.isNotEmpty()) {
+                                if (note.content.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                }
+                                BrowseAttachmentGrid(
+                                    noteId = note.id,
+                                    attachments = persistedAttachments,
+                                    fallbackRawOffset = note.content.length,
+                                    hitTester = markdownHitTester,
+                                    isFirstVisualBlock = note.content.isBlank(),
+                                    onFirstLineHeightMeasured = { h -> firstLineHeightPx = h }
+                                )
+                            }
+                        }
                     } else {
-                        // 收起浏览模式：单行行内 Markdown 渲染（多行笔记单击展开，单行笔记单击无反应，长按移动拖动排序，长按原地松手落光标进入编辑）。
-                        MarkdownCollapsedLine(
-                            noteId = note.id,
-                            content = note.content,
-                            textStyle = paragraphStyle,
-                            onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
-                            onEllipsizedChanged = { ellipsized -> isFirstLineEllipsized = ellipsized },
-                            hitTester = markdownHitTester
-                        )
+                        // 收起浏览模式：单行行内 Markdown 渲染；含附件时显示极简图片标记，点击整行展开。
+                        if (note.content.isBlank() && persistedAttachments.isNotEmpty()) {
+                            val label = if (persistedAttachments.size == 1) {
+                                "[图片]"
+                            } else {
+                                "[${persistedAttachments.size} 张图片]"
+                            }
+                            Text(
+                                text = label,
+                                style = paragraphStyle.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth(),
+                                onTextLayout = { layout ->
+                                    if (layout.lineCount > 0) {
+                                        firstLineHeightPx = layout.getLineBottom(0) - layout.getLineTop(0)
+                                    }
+                                    isFirstLineEllipsized = false
+                                }
+                            )
+                        } else if (persistedAttachments.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                MarkdownCollapsedLine(
+                                    noteId = note.id,
+                                    content = note.content,
+                                    textStyle = paragraphStyle,
+                                    onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
+                                    onEllipsizedChanged = { ellipsized -> isFirstLineEllipsized = ellipsized },
+                                    hitTester = markdownHitTester,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (persistedAttachments.size == 1) "[图]" else "[${persistedAttachments.size}图]",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    maxLines = 1
+                                )
+                            }
+                        } else {
+                            MarkdownCollapsedLine(
+                                noteId = note.id,
+                                content = note.content,
+                                textStyle = paragraphStyle,
+                                onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
+                                onEllipsizedChanged = { ellipsized -> isFirstLineEllipsized = ellipsized },
+                                hitTester = markdownHitTester
+                            )
+                        }
                     }
                 } else {
                     val smartSelectionController = remember(note.id, isEditing) {
@@ -2161,9 +2256,7 @@ fun BulletNoteRow(
                             )
                             val textChanged = newValue.text != editValue.text
                             if (textChanged) {
-                                undoHistory.add(editValue.text)
-                                if (undoHistory.size > 100) undoHistory.removeAt(0)
-                                redoHistory.clear()
+                                pushUndoSnapshot()
                             }
                             editValue = newValue
 
@@ -2215,6 +2308,33 @@ fun BulletNoteRow(
                                         )
                                 ) {
                                     innerTextField()
+                                }
+
+                                if (editAttachments.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    EditableAttachmentGrid(
+                                        attachments = editAttachments,
+                                        onReorder = { reordered ->
+                                            if (reordered != editAttachments) {
+                                                pushUndoSnapshot()
+                                                editAttachments = reordered
+                                                onAttachmentsChange(reordered)
+                                            }
+                                        },
+                                        onRemove = { removeIdx ->
+                                            if (removeIdx in editAttachments.indices) {
+                                                pushUndoSnapshot()
+                                                val updated = editAttachments.toMutableList().apply {
+                                                    removeAt(removeIdx)
+                                                }
+                                                editAttachments = updated
+                                                onAttachmentsChange(updated)
+                                            }
+                                        },
+                                        onPreview = { previewIdx ->
+                                            onGalleryClick(editAttachments, previewIdx)
+                                        }
+                                    )
                                 }
 
                                 // 操作图标统一使用同一套矢量绘制与 IconButton 布局，
@@ -2271,7 +2391,7 @@ fun BulletNoteRow(
                                     IconButton(
                                         onClick = {
                                             onRequestPickImages { uris ->
-                                                insertImagesAtCursor(uris)
+                                                appendImportedAttachments(uris)
                                             }
                                         },
                                         enabled = !isImportingImages,
@@ -2431,7 +2551,8 @@ fun BulletNoteRow(
                 onCollapseHintEdit = {
                     finishHintCardEditing(restoreMainFocus = true)
                 },
-                onImageClick = onImageClick
+                onImageClick = onImageClick,
+                onGalleryClick = onGalleryClick
             )
         }
     }
@@ -2509,7 +2630,8 @@ private fun KeywordHintCard(
     onContentChange: (String) -> Unit,
     onTaskToggle: (String) -> Unit,
     onCollapseHintEdit: () -> Unit,
-    onImageClick: (String) -> Unit
+    onImageClick: (String) -> Unit,
+    onGalleryClick: (List<NoteImageAttachment>, Int) -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -2518,13 +2640,17 @@ private fun KeywordHintCard(
     val hintFocusRequester = remember { FocusRequester() }
     val cardInteractionSource = remember { MutableInteractionSource() }
 
+    val hintAttachments = remember(hintNote.attachmentsJson) {
+        NoteImageStore.parseAttachments(hintNote.attachmentsJson)
+    }
+
     var firstLineHeightPx by remember(hintNote.id) { mutableStateOf(0f) }
     var isPreviewOverflow by remember(hintNote.id, hintNote.content) { mutableStateOf(false) }
 
     val lines = remember(hintNote.content) { hintNote.content.split('\n') }
     val hasMoreThan3Paragraphs = lines.size > 3
     val hasLocalImage = remember(hintNote.content) { NoteImageStore.containsLocalImage(hintNote.content) }
-    val isTruncatedPreview = !isExpanded && (hasMoreThan3Paragraphs || isPreviewOverflow || hasLocalImage)
+    val isTruncatedPreview = !isExpanded && (hasMoreThan3Paragraphs || isPreviewOverflow || hasLocalImage || hintAttachments.isNotEmpty())
 
     val firstLineHeightDp = with(density) { firstLineHeightPx.toDp() }
     val bulletVerticalOffset = if (firstLineHeightPx > 0f) {
@@ -2533,13 +2659,14 @@ private fun KeywordHintCard(
         0.dp
     }
 
-    val hintHitTester = remember(hintNote.id, isExpanded, hintNote.content) { MarkdownHitTester() }
+    val hintHitTester = remember(hintNote.id, isExpanded, hintNote.content, hintNote.attachmentsJson) { MarkdownHitTester() }
     var hintContentCoords by remember(hintNote.id) { mutableStateOf<LayoutCoordinates?>(null) }
     var isHintLongPressReady by remember(hintNote.id, isEditingHint) { mutableStateOf(false) }
     var pendingHintTapCursorOffset by remember(hintNote.id) { mutableStateOf<Int?>(null) }
     val latestHintExpanded = rememberUpdatedState(isExpanded)
     val latestHintTruncated = rememberUpdatedState(isTruncatedPreview)
     val latestHintContent = rememberUpdatedState(hintNote.content)
+    val latestHintAttachments = rememberUpdatedState(hintAttachments)
     val latestHintHitTester = rememberUpdatedState(hintHitTester)
 
     var hintEditValue by remember(hintNote.id, isEditingHint) {
@@ -2770,21 +2897,29 @@ private fun KeywordHintCard(
                                     },
                                     onTap = { tapLocalOffset ->
                                         if (latestHintExpanded.value) {
-                                            val clickedImage = latestHintHitTester.value.findImageAt(
+                                            val clickedAttIdx = latestHintHitTester.value.findAttachmentIndexAt(
                                                 hintContentCoords,
                                                 tapLocalOffset
                                             )
-                                            if (clickedImage != null) {
-                                                onImageClick(clickedImage)
+                                            if (clickedAttIdx != null && latestHintAttachments.value.isNotEmpty()) {
+                                                onGalleryClick(latestHintAttachments.value, clickedAttIdx)
                                             } else {
-                                                val url = latestHintHitTester.value.findLinkAt(
+                                                val clickedImage = latestHintHitTester.value.findImageAt(
                                                     hintContentCoords,
                                                     tapLocalOffset
                                                 )
-                                                if (url != null) {
-                                                    openSafeMarkdownUrl(context, url)
+                                                if (clickedImage != null) {
+                                                    onImageClick(clickedImage)
                                                 } else {
-                                                    onToggleExpand(false)
+                                                    val url = latestHintHitTester.value.findLinkAt(
+                                                        hintContentCoords,
+                                                        tapLocalOffset
+                                                    )
+                                                    if (url != null) {
+                                                        openSafeMarkdownUrl(context, url)
+                                                    } else {
+                                                        onToggleExpand(false)
+                                                    }
                                                 }
                                             }
                                         } else if (latestHintTruncated.value) {
@@ -2827,22 +2962,45 @@ private fun KeywordHintCard(
                                 .heightIn(max = 220.dp)
                                 .verticalScroll(rememberScrollState())
                         ) {
-                            MarkdownExpandedContent(
-                                noteId = hintNote.id,
-                                content = hintNote.content,
-                                baseTextStyle = paragraphStyle,
-                                onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
-                                hitTester = hintHitTester,
-                                onToggleTask = onTaskToggle
-                            )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (hintNote.content.isNotBlank() || hintAttachments.isEmpty()) {
+                                    MarkdownExpandedContent(
+                                        noteId = hintNote.id,
+                                        content = hintNote.content,
+                                        baseTextStyle = paragraphStyle,
+                                        onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
+                                        hitTester = hintHitTester,
+                                        onToggleTask = onTaskToggle
+                                    )
+                                }
+                                if (hintAttachments.isNotEmpty()) {
+                                    if (hintNote.content.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                    }
+                                    BrowseAttachmentGrid(
+                                        noteId = hintNote.id,
+                                        attachments = hintAttachments,
+                                        fallbackRawOffset = hintNote.content.length,
+                                        hitTester = hintHitTester,
+                                        isFirstVisualBlock = hintNote.content.isBlank(),
+                                        onFirstLineHeightMeasured = { h -> firstLineHeightPx = h }
+                                    )
+                                }
+                            }
                         }
                     } else {
                         // 默认最多展开 3 行；渲染行内 Markdown 并保留无序列表圆点。
+                        val emptyFallback = when {
+                            hintAttachments.size == 1 -> "[图片]"
+                            hintAttachments.size > 1 -> "[${hintAttachments.size} 张图片]"
+                            else -> " "
+                        }
                         MarkdownPreviewText(
                             content = hintNote.content,
                             maxLines = 3,
                             textStyle = paragraphStyle,
                             modifier = Modifier.padding(end = 10.dp),
+                            emptyPlaceholder = emptyFallback,
                             onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
                             onOverflowChanged = { overflow -> isPreviewOverflow = overflow },
                             hitTester = hintHitTester

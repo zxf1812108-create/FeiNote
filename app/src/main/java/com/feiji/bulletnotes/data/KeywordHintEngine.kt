@@ -25,18 +25,15 @@ data class KeywordMatch(
 
 /**
  * 关键字即时提示索引与匹配引擎：
- * - 同时支持 @关键字@ 与 #关键字#（同一对需首尾符号一致，不跨换行，长度 1..20）
- * - 对 @ 自动过滤常见邮箱地址，避免将两段邮箱中间正文误判为关键字
+ * - 统一仅支持 #关键字#（首尾 # 包裹，不跨换行，长度 1..20）；
  * - 匹配时聚焦本次新输入区间与光标前窗口，兼顾逐字输入与中文输入法整词上屏，
  *   并按“最靠近光标优先、同位置最长关键字优先”收敛结果。
  */
 object KeywordHintEngine {
     const val MAX_KEYWORD_LENGTH = 20
 
-    private val emailDomainPrefixRegex = Regex("^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+")
-
     fun extractKeywords(content: String): List<String> {
-        if (content.isEmpty() || (!content.contains('@') && !content.contains('#'))) {
+        if (content.isEmpty() || !content.contains('#')) {
             return emptyList()
         }
         val results = ArrayList<String>()
@@ -46,13 +43,8 @@ object KeywordHintEngine {
             var i = 0
             val len = line.length
             while (i < len) {
-                val ch = line[i]
-                if (ch == '@' || ch == '#') {
-                    if (ch == '@' && isEmailAt(line, i)) {
-                        i++
-                        continue
-                    }
-                    val closingIndex = findClosingDelimiter(line, i + 1, ch)
+                if (line[i] == '#') {
+                    val closingIndex = line.indexOf('#', i + 1)
                     if (closingIndex > i + 1) {
                         val raw = line.substring(i + 1, closingIndex)
                         val trimmed = raw.trim()
@@ -70,32 +62,6 @@ object KeywordHintEngine {
             }
         }
         return results
-    }
-
-    private fun findClosingDelimiter(line: String, startIndex: Int, delimiter: Char): Int {
-        var idx = startIndex
-        val len = line.length
-        while (idx < len) {
-            if (line[idx] == delimiter) {
-                if (delimiter == '@' && isEmailAt(line, idx)) {
-                    idx++
-                    continue
-                }
-                return idx
-            }
-            idx++
-        }
-        return -1
-    }
-
-    private fun isEmailAt(line: String, atIndex: Int): Boolean {
-        if (atIndex <= 0 || atIndex + 3 >= line.length) return false
-        val prev = line[atIndex - 1]
-        val isLocalChar = prev in 'A'..'Z' || prev in 'a'..'z' || prev in '0'..'9' ||
-            prev == '.' || prev == '_' || prev == '-' || prev == '+'
-        if (!isLocalChar) return false
-        val after = line.substring(atIndex + 1)
-        return emailDomainPrefixRegex.containsMatchIn(after)
     }
 
     fun buildIndex(notes: List<NoteEntity>): KeywordHintIndex {

@@ -690,11 +690,11 @@ object WifiAutoSyncManager {
     private suspend fun listLocalAvailableImagesSnapshot(ctx: Context): List<String> {
         val dao = activeNoteDao ?: return emptyList()
         val withDbLock = activeWithDbLock ?: return emptyList()
-        var contents: List<String> = emptyList()
+        var notes: List<NoteEntity> = emptyList()
         withDbLock {
-            contents = dao.getAllNotesForBackup().map { it.content }
+            notes = dao.getAllNotesForBackup()
         }
-        return NoteImageStore.listExistingReferencedImages(ctx, contents)
+        return NoteImageStore.listExistingReferencedImagesFromNotes(ctx, notes)
     }
 
     private suspend fun buildLocalPacket(nonce: String): WifiSyncPacket {
@@ -713,7 +713,7 @@ object WifiAutoSyncManager {
             settings = SyncMergeEngine.readLocalSyncableSettings(ctx)
         }
 
-        val availableImages = NoteImageStore.listExistingReferencedImages(ctx, notes.map { it.content })
+        val availableImages = NoteImageStore.listExistingReferencedImagesFromNotes(ctx, notes)
 
         return WifiSyncPacket(
             v = PROTOCOL_VERSION,
@@ -763,16 +763,16 @@ object WifiAutoSyncManager {
         val dao = activeNoteDao ?: return ""
         val withDbLock = activeWithDbLock ?: return ""
         var hash = ""
-        var noteContents: List<String> = emptyList()
+        var allNotes: List<NoteEntity> = emptyList()
         withDbLock {
             val cutoff = System.currentTimeMillis() - SyncMergeEngine.TOMBSTONE_RETENTION_MS
             val notes = dao.getAllNotesForBackup()
             val tombstones = dao.getAllTombstones().filter { it.syncId.isNotBlank() && it.deletedAt >= cutoff }
             val settings = SyncMergeEngine.readLocalSyncableSettings(ctx)
             hash = SyncMergeEngine.computeFullStateHash(notes, tombstones, settings)
-            noteContents = notes.map { it.content }
+            allNotes = notes
         }
-        val availableImages = NoteImageStore.listExistingReferencedImages(ctx, noteContents)
+        val availableImages = NoteImageStore.listExistingReferencedImagesFromNotes(ctx, allNotes)
         if (availableImages.isNotEmpty()) {
             hash = sha256Hex("$hash|imgs:${availableImages.joinToString(",")}")
         }

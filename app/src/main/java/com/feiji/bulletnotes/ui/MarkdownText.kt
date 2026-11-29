@@ -187,6 +187,12 @@ class MarkdownHitTester {
             val rawStart: Int,
             val rawEnd: Int
         ) : Segment()
+
+        class AttachmentTile(
+            override val coordinates: LayoutCoordinates,
+            val attachmentIndex: Int,
+            val rawOffset: Int
+        ) : Segment()
     }
 
     private val segments = LinkedHashMap<String, Segment>()
@@ -232,8 +238,38 @@ class MarkdownHitTester {
         }
     }
 
+    fun registerAttachment(
+        key: String,
+        coordinates: LayoutCoordinates?,
+        attachmentIndex: Int,
+        rawOffset: Int
+    ) {
+        if (coordinates != null) {
+            segments[key] = Segment.AttachmentTile(coordinates, attachmentIndex, rawOffset)
+        } else {
+            segments.remove(key)
+        }
+    }
+
     fun unregister(key: String) {
         segments.remove(key)
+    }
+
+    fun findAttachmentIndexAt(containerCoords: LayoutCoordinates?, localInContainer: Offset): Int? {
+        if (containerCoords == null || !containerCoords.isAttached) return null
+        for (segment in segments.values) {
+            if (segment !is Segment.AttachmentTile) continue
+            val segCoords = segment.coordinates
+            if (!segCoords.isAttached) continue
+            val local = runCatching {
+                segCoords.localPositionOf(containerCoords, localInContainer)
+            }.getOrNull() ?: continue
+            val size = segCoords.size
+            if (local.x in 0f..size.width.toFloat() && local.y in 0f..size.height.toFloat()) {
+                return segment.attachmentIndex
+            }
+        }
+        return null
     }
 
     fun findImageAt(containerCoords: LayoutCoordinates?, localInContainer: Offset): String? {
@@ -334,6 +370,8 @@ class MarkdownHitTester {
             }
 
             is Segment.ImageBlock -> target.rawEnd
+
+            is Segment.AttachmentTile -> target.rawOffset
         }.coerceIn(0, safeLen)
     }
 }

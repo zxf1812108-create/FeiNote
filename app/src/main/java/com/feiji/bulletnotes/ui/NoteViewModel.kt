@@ -17,6 +17,7 @@ import com.feiji.bulletnotes.data.MarkdownParser
 import com.feiji.bulletnotes.data.MemoryCurveConfig
 import com.feiji.bulletnotes.data.MemoryCurvePreferences
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
@@ -735,8 +736,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun runOrphanImageCleanup() {
         val app = getApplication<Application>()
-        val allContents = noteDao.getAllNotesForBackup().map { it.content }
-        NoteImageStore.cleanupOrphanImages(app, allContents)
+        val allNotes = noteDao.getAllNotesForBackup()
+        NoteImageStore.cleanupOrphanImagesForNotes(app, allNotes)
     }
 
     /** 跨日从后台回到前台时刷新“今天”日期状态；若原本停留在今天则同步前进到新的一天。 */
@@ -910,11 +911,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 val app = getApplication<Application>()
                 contentWriteMutex.withLock {
                     val previous = noteDao.getNoteById(previousId)
-                    if (previous != null && !previous.isDeleted && previous.content.isBlank()) {
-                        // 写入同步墓碑后再彻底删除，避免下次 WebDAV / 局域网自动同步时将已清空笔记重新拉回。
-                        noteDao.deletePermanentlyWithTombstone(previousId)
-                        NoteAlarmScheduler.cancelAlarm(app, previousId)
-                        _searchResults.value = _searchResults.value.filterNot { it.id == previousId }
+                    if (previous != null && !previous.isDeleted) {
+                        val currentAttachments = NoteImageStore.parseAttachments(previous.attachmentsJson)
+                        if (previous.content.isBlank() && currentAttachments.isEmpty()) {
+                            // 仅在正文与图片附件均为空时才写入同步墓碑并彻底删除，保护纯图笔记。
+                            noteDao.deletePermanentlyWithTombstone(previousId)
+                            NoteAlarmScheduler.cancelAlarm(app, previousId)
+                            _searchResults.value = _searchResults.value.filterNot { it.id == previousId }
+                        } else if (currentAttachments.isNotEmpty()) {
+                            applyTrailingAtTagRenameLocked(previous, currentAttachments)
+                        }
                     }
                     // 保持正文写入锁直到备份导出完成，避免备份到编辑过程中的半成品。
                     backupMutex.withLock {
@@ -928,7 +934,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * 结束关键字提示卡片内某条关联笔记的原地编辑：
-     * 等待正文串行写入完成、清理空内容并触发备份与同步，不影响主编辑笔记的 editingNoteId。
+     * 等待正文串行写入完成、清理空内容、按末尾 @标签刷新图片命名并触发备份与同步。
      */
     fun finishInlineNoteEdit(noteId: Long) {
         val pendingContentWrite = latestContentWriteJob
@@ -937,16 +943,46 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             val app = getApplication<Application>()
             contentWriteMutex.withLock {
                 val edited = noteDao.getNoteById(noteId)
-                if (edited != null && !edited.isDeleted && edited.content.isBlank()) {
-                    noteDao.deletePermanentlyWithTombstone(noteId)
-                    NoteAlarmScheduler.cancelAlarm(app, noteId)
-                    _searchResults.value = _searchResults.value.filterNot { it.id == noteId }
+                if (edited != null && !edited.isDeleted) {
+                    val currentAttachments = NoteImageStore.parseAttachments(edited.attachmentsJson)
+                    if (edited.content.isBlank() && currentAttachments.isEmpty()) {
+                        noteDao.deletePermanentlyWithTombstone(noteId)
+                        NoteAlarmScheduler.cancelAlarm(app, noteId)
+                        _searchResults.value = _searchResults.value.filterNot { it.id == noteId }
+                    } else if (currentAttachments.isNotEmpty()) {
+                        applyTrailingAtTagRenameLocked(edited, currentAttachments)
+                    }
                 }
                 backupMutex.withLock {
                     backupIfChangedLocked(app)
                 }
             }
             notifyLocalDataChangedForSync()
+        }
+    }
+
+    private suspend fun applyTrailingAtTagRenameLocked(
+        note: NoteEntity,
+        currentAttachments: List<NoteImageAttachment>
+    ) {
+        val allNotes = noteDao.getAllNotesForBackup()
+        val otherNames = allNotes
+            .asSequence()
+            .filter { it.id != note.id }
+            .flatMap { NoteImageStore.parseAttachments(it.attachmentsJson).asSequence() }
+            .map { it.name }
+            .toList()
+        val renamed = NoteImageStore.renameAttachmentsForTrailingTagIfNeeded(
+            dateString = note.dateString,
+            content = note.content,
+            attachments = currentAttachments,
+            otherNotesAttachmentNames = otherNames
+        ) ?: return
+        val newJson = NoteImageStore.encodeAttachments(renamed)
+        val now = System.currentTimeMillis()
+        noteDao.updateNoteAttachments(note.id, newJson, now)
+        _searchResults.value = _searchResults.value.map {
+            if (it.id == note.id) it.copy(attachmentsJson = newJson, updatedAt = now) else it
         }
     }
 
@@ -1167,11 +1203,13 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
             previousWrite?.join()
             contentWriteMutex.withLock {
-                noteDao.updateNoteContent(id, newContent, System.currentTimeMillis())
+                val now = System.currentTimeMillis()
+                noteDao.updateNoteContent(id, newContent, now)
                 _searchResults.value = _searchResults.value.map {
-                    if (it.id == id) it.copy(content = newContent, updatedAt = System.currentTimeMillis()) else it
+                    if (it.id == id) it.copy(content = newContent, updatedAt = now) else it
                 }.filter { note ->
-                    if (note.content.isBlank()) {
+                    val hasAtt = NoteImageStore.parseAttachments(note.attachmentsJson).isNotEmpty()
+                    if (note.content.isBlank() && !hasAtt) {
                         false
                     } else {
                         val searchable = MarkdownParser.stripMarkdownForSearch(note.content)
@@ -1182,6 +1220,85 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /** 更新笔记图片附件列表（插入、删除、拖拽排序） */
+    fun updateNoteAttachments(id: Long, attachments: List<NoteImageAttachment>) {
+        val encoded = NoteImageStore.encodeAttachments(attachments)
+        val previousWrite = latestContentWriteJob
+        latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
+            previousWrite?.join()
+            contentWriteMutex.withLock {
+                val now = System.currentTimeMillis()
+                noteDao.updateNoteAttachments(id, encoded, now)
+                _searchResults.value = _searchResults.value.map {
+                    if (it.id == id) it.copy(attachmentsJson = encoded, updatedAt = now) else it
+                }
+            }
+        }
+    }
+
+    /** 原子同时更新正文与图片附件（供撤销/恢复操作使用） */
+    fun updateNoteContentAndAttachments(
+        id: Long,
+        newContent: String,
+        attachments: List<NoteImageAttachment>
+    ) {
+        val encoded = NoteImageStore.encodeAttachments(attachments)
+        val previousWrite = latestContentWriteJob
+        latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
+            previousWrite?.join()
+            contentWriteMutex.withLock {
+                val now = System.currentTimeMillis()
+                noteDao.updateNoteContentAndAttachments(id, newContent, encoded, now)
+                _searchResults.value = _searchResults.value.map {
+                    if (it.id == id) {
+                        it.copy(content = newContent, attachmentsJson = encoded, updatedAt = now)
+                    } else {
+                        it
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 导入选中的图片并按该笔记所属日期分配默认递增编号（例如 261128-1.jpg、261128-2.jpg）。
+     * 返回（成功导入的新附件列表，失败张数）。
+     */
+    suspend fun importAttachmentsForNote(
+        dateString: String,
+        currentAttachments: List<NoteImageAttachment>,
+        uris: List<Uri>
+    ): Pair<List<NoteImageAttachment>, Int> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        val existingNames = linkedSetOf<String>()
+        for (n in noteDao.getAllNotesForBackup()) {
+            for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
+                existingNames.add(att.name)
+            }
+        }
+        for (att in currentAttachments) {
+            existingNames.add(att.name)
+        }
+
+        val added = ArrayList<NoteImageAttachment>(uris.size)
+        var failed = 0
+        for (uri in uris) {
+            val file = NoteImageStore.importImage(app, uri).getOrNull()
+            if (file != null) {
+                val displayName = NoteImageStore.nextDefaultAttachmentName(
+                    dateString = dateString,
+                    existingNames = existingNames,
+                    extension = file.substringAfterLast('.', "jpg")
+                )
+                existingNames.add(displayName)
+                added.add(NoteImageAttachment(file = file, name = displayName))
+            } else {
+                failed++
+            }
+        }
+        added to failed
     }
 
     /**

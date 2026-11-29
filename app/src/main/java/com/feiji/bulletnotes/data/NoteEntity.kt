@@ -39,7 +39,8 @@ data class NoteEntity(
     val reviewIntervalDays: Int = 0,
     val easeFactor: Float = SpacedRepetitionEngine.DEFAULT_EASE_FACTOR,
     val lastReviewedAt: Long? = null,
-    val alarmTimeMillis: Long? = null
+    val alarmTimeMillis: Long? = null,
+    val attachmentsJson: String = ""
 )
 
 /**
