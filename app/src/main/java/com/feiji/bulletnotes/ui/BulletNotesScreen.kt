@@ -2292,7 +2292,7 @@ fun BulletNoteRow(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (persistedAttachments.size == 1) "[图]" else "[${persistedAttachments.size}图]",
+                                    text = "[图]",
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                     maxLines = 1
