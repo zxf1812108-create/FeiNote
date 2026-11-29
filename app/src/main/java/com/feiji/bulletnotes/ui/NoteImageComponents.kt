@@ -102,7 +102,8 @@ fun EditableAttachmentGrid(
     onReorder: (List<NoteImageAttachment>) -> Unit,
     onRemove: (Int) -> Unit,
     onPreview: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDragStart: () -> Unit = {}
 ) {
     if (attachments.isEmpty()) return
 
@@ -114,6 +115,7 @@ fun EditableAttachmentGrid(
     val latestOnReorder by rememberUpdatedState(onReorder)
     val latestOnRemove by rememberUpdatedState(onRemove)
     val latestOnPreview by rememberUpdatedState(onPreview)
+    val latestOnDragStart by rememberUpdatedState(onDragStart)
 
     var draggingFile by remember { mutableStateOf<String?>(null) }
     var draggedList by remember { mutableStateOf<List<NoteImageAttachment>?>(null) }
@@ -296,6 +298,7 @@ fun EditableAttachmentGrid(
                                                     draggingFile = attachment.file
                                                     draggedList = latestAttachments.toList()
                                                     dragOffset = Offset.Zero
+                                                    latestOnDragStart()
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 }
                                             }

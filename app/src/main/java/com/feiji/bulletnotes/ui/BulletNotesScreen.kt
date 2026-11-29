@@ -2283,54 +2283,54 @@ fun BulletNoteRow(
                     val smartSelectionController = remember(note.id, isEditing) {
                         SmartSelectionController()
                     }
-                    BasicTextField(
-                        value = editValue,
-                        onValueChange = { incoming ->
-                            val newValue = smartSelectionController.adjustIncomingValue(
-                                previous = editValue,
-                                incoming = incoming
-                            )
-                            val textChanged = newValue.text != editValue.text
-                            if (textChanged) {
-                                pushUndoSnapshot()
-                            }
-                            editValue = newValue
-
-                            // 仅正文真正变化时写数据库，保留 selection 和 IME composition。
-                            if (textChanged) {
-                                onContentChange(newValue.text)
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { focusState ->
-                                if (focusState.isFocused && editingHintNoteId != null) {
-                                    finishHintCardEditing(restoreMainFocus = false)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        BasicTextField(
+                            value = editValue,
+                            onValueChange = { incoming ->
+                                val newValue = smartSelectionController.adjustIncomingValue(
+                                    previous = editValue,
+                                    incoming = incoming
+                                )
+                                val textChanged = newValue.text != editValue.text
+                                if (textChanged) {
+                                    pushUndoSnapshot()
                                 }
-                            }
-                            .onGloballyPositioned { coordinates ->
-                                textFieldCoordinates = coordinates
+                                editValue = newValue
+
+                                // 仅正文真正变化时写数据库，保留 selection 和 IME composition。
+                                if (textChanged) {
+                                    onContentChange(newValue.text)
+                                }
                             },
-                        // 编辑时段内行高保持系统主题默认值，不整体放大行高。
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            lineHeight = bodyLineHeight
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        onTextLayout = { layout ->
-                            textLayout = layout
-                            smartSelectionController.layout = layout
-                            if (layout.lineCount > 0) {
-                                firstLineHeightPx =
-                                    layout.getLineBottom(0) - layout.getLineTop(0)
-                            }
-                        },
-                        // 回车键直接输入换行符，不再结束当前笔记编辑。
-                        keyboardOptions = KeyboardOptions.Default,
-                        keyboardActions = KeyboardActions.Default,
-                        decorationBox = { innerTextField ->
-                            Column(modifier = Modifier.fillMaxWidth()) {
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { focusState ->
+                                    if (focusState.isFocused && editingHintNoteId != null) {
+                                        finishHintCardEditing(restoreMainFocus = false)
+                                    }
+                                }
+                                .onGloballyPositioned { coordinates ->
+                                    textFieldCoordinates = coordinates
+                                },
+                            // 编辑时段内行高保持系统主题默认值，不整体放大行高。
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                lineHeight = bodyLineHeight
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            onTextLayout = { layout ->
+                                textLayout = layout
+                                smartSelectionController.layout = layout
+                                if (layout.lineCount > 0) {
+                                    firstLineHeightPx =
+                                        layout.getLineBottom(0) - layout.getLineTop(0)
+                                }
+                            },
+                            // 回车键直接输入换行符，不再结束当前笔记编辑。
+                            keyboardOptions = KeyboardOptions.Default,
+                            keyboardActions = KeyboardActions.Default,
+                            decorationBox = { innerTextField ->
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2345,129 +2345,149 @@ fun BulletNoteRow(
                                 ) {
                                     innerTextField()
                                 }
+                            }
+                        )
 
-                                if (editAttachments.isNotEmpty()) {
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    EditableAttachmentGrid(
-                                        attachments = editAttachments,
-                                        onReorder = { reordered ->
-                                            if (reordered != editAttachments) {
-                                                pushUndoSnapshot()
-                                                editAttachments = reordered
-                                                onAttachmentsChange(reordered)
-                                            }
-                                        },
-                                        onRemove = { removeIdx ->
-                                            if (removeIdx in editAttachments.indices) {
-                                                pushUndoSnapshot()
-                                                val updated = editAttachments.toMutableList().apply {
-                                                    removeAt(removeIdx)
-                                                }
-                                                editAttachments = updated
-                                                onAttachmentsChange(updated)
-                                            }
-                                        },
-                                        onPreview = { previewIdx ->
-                                            onGalleryClick(editAttachments, previewIdx)
+                        // 图片九宫格与编辑工具栏放在 BasicTextField 外部，避免长按拖动图片触发
+                        // BasicTextField 的长按选词与复制菜单；同时拦截空隙点击，避免误触外层退出编辑。
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusProperties { canFocus = false }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {}
+                                )
+                        ) {
+                            if (editAttachments.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                EditableAttachmentGrid(
+                                    attachments = editAttachments,
+                                    onReorder = { reordered ->
+                                        if (reordered != editAttachments) {
+                                            pushUndoSnapshot()
+                                            editAttachments = reordered
+                                            onAttachmentsChange(reordered)
                                         }
-                                    )
-                                }
-
-                                // 操作图标统一使用同一套矢量绘制与 IconButton 布局，
-                                // 不再依赖不同 Unicode 字符的字体基线，因此图形中心天然对齐。
-                                // 方式 A：仅日期浏览界面下在编辑工具栏中显示闹钟入口，搜索界面不显示；与撤销、恢复、收起统一靠右排布。
-                                val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
-                                    it > System.currentTimeMillis()
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (allowAlarm) {
-                                        Row(
-                                            modifier = Modifier
-                                                .weight(1f, fill = false)
-                                                .height(48.dp)
-                                                .widthIn(min = 48.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .focusProperties { canFocus = false }
-                                                .clickable(onClick = onAlarmClick)
-                                                .padding(horizontal = 10.dp),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            val alarmTint = if (activeAlarmMillis != null) {
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                    },
+                                    onRemove = { removeIdx ->
+                                        if (removeIdx in editAttachments.indices) {
+                                            pushUndoSnapshot()
+                                            val updated = editAttachments.toMutableList().apply {
+                                                removeAt(removeIdx)
                                             }
-                                            AlarmClockIcon(
-                                                color = alarmTint,
-                                                strokeWidthDp = 1.8f,
-                                                modifier = Modifier.size(19.dp)
+                                            editAttachments = updated
+                                            onAttachmentsChange(updated)
+                                        }
+                                    },
+                                    onPreview = { previewIdx ->
+                                        onGalleryClick(editAttachments, previewIdx)
+                                    },
+                                    onDragStart = {
+                                        if (!editValue.selection.collapsed) {
+                                            editValue = editValue.copy(
+                                                selection = TextRange(editValue.selection.end)
                                             )
-                                            if (activeAlarmMillis != null) {
-                                                Spacer(modifier = Modifier.width(5.dp))
-                                                Text(
-                                                    text = NoteAlarmScheduler.formatCompactAlarmTime(
-                                                        activeAlarmMillis,
-                                                        note.dateString
-                                                    ),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = alarmTint,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
                                         }
                                     }
+                                )
+                            }
 
-                                    // 闹钟右侧紧邻插入图片按钮，随后为撤销、恢复，与最右侧收起按钮之间空出一个按钮宽度（48.dp）。
-                                    IconButton(
-                                        onClick = { onRequestPickImages() },
-                                        enabled = !isImportingImages,
-                                        modifier = Modifier.focusProperties { canFocus = false }
+                            // 操作图标统一使用同一套矢量绘制与 IconButton 布局，
+                            // 不再依赖不同 Unicode 字符的字体基线，因此图形中心天然对齐。
+                            // 方式 A：仅日期浏览界面下在编辑工具栏中显示闹钟入口，搜索界面不显示；与撤销、恢复、收起统一靠右排布。
+                            val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
+                                it > System.currentTimeMillis()
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (allowAlarm) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .height(48.dp)
+                                            .widthIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .focusProperties { canFocus = false }
+                                            .clickable(onClick = onAlarmClick)
+                                            .padding(horizontal = 10.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        InsertImageIcon(
-                                            color = if (isImportingImages) {
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
+                                        val alarmTint = if (activeAlarmMillis != null) {
+                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                        }
+                                        AlarmClockIcon(
+                                            color = alarmTint,
                                             strokeWidthDp = 1.8f,
                                             modifier = Modifier.size(19.dp)
                                         )
-                                    }
-
-                                    EditorActionButton(
-                                        symbol = EditorActionSymbol.Undo,
-                                        contentDescription = "撤销",
-                                        enabled = undoHistory.isNotEmpty(),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        onClick = { undoEdit() }
-                                    )
-                                    EditorActionButton(
-                                        symbol = EditorActionSymbol.Redo,
-                                        contentDescription = "恢复",
-                                        enabled = redoHistory.isNotEmpty(),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        onClick = { redoEdit() }
-                                    )
-                                    Spacer(modifier = Modifier.width(48.dp))
-                                    EditorActionButton(
-                                        symbol = EditorActionSymbol.Collapse,
-                                        contentDescription = "收起编辑",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        onClick = {
-                                            finishHintCardEditing(restoreMainFocus = false)
-                                            onCloseEdit()
+                                        if (activeAlarmMillis != null) {
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = NoteAlarmScheduler.formatCompactAlarmTime(
+                                                    activeAlarmMillis,
+                                                    note.dateString
+                                                ),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = alarmTint,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
+                                    }
+                                }
+
+                                // 闹钟右侧紧邻插入图片按钮，随后为撤销、恢复，与最右侧收起按钮之间空出一个按钮宽度（48.dp）。
+                                IconButton(
+                                    onClick = { onRequestPickImages() },
+                                    enabled = !isImportingImages,
+                                    modifier = Modifier.focusProperties { canFocus = false }
+                                ) {
+                                    InsertImageIcon(
+                                        color = if (isImportingImages) {
+                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        strokeWidthDp = 1.8f,
+                                        modifier = Modifier.size(19.dp)
                                     )
                                 }
+
+                                EditorActionButton(
+                                    symbol = EditorActionSymbol.Undo,
+                                    contentDescription = "撤销",
+                                    enabled = undoHistory.isNotEmpty(),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    onClick = { undoEdit() }
+                                )
+                                EditorActionButton(
+                                    symbol = EditorActionSymbol.Redo,
+                                    contentDescription = "恢复",
+                                    enabled = redoHistory.isNotEmpty(),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    onClick = { redoEdit() }
+                                )
+                                Spacer(modifier = Modifier.width(48.dp))
+                                EditorActionButton(
+                                    symbol = EditorActionSymbol.Collapse,
+                                    contentDescription = "收起编辑",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    onClick = {
+                                        finishHintCardEditing(restoreMainFocus = false)
+                                        onCloseEdit()
+                                    }
+                                )
                             }
                         }
-                    )
+                    }
                 }
             }
 
