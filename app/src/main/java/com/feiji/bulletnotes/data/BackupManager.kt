@@ -35,8 +35,11 @@ object BackupManager {
     private const val KEY_CLEANED = "backup_cleanup_date_v125"
     private const val KEY_IMAGE_MIRROR_TREE = "saf_image_mirror_tree_v1"
     private const val KEY_IMAGE_MIRROR_MAP = "saf_image_mirror_map_v1"
+    private const val KEY_VIDEO_MIRROR_TREE = "saf_video_mirror_tree_v1"
+    private const val KEY_VIDEO_MIRROR_MAP = "saf_video_mirror_map_v1"
 
     private const val IMAGES_SUBDIR_NAME = "图片"
+    private const val VIDEOS_SUBDIR_NAME = "视频"
     private const val NOMEDIA_FILE_NAME = ".nomedia"
     private const val TEMP_RENAME_PREFIX = ".__feiji_tmp_"
 
@@ -176,6 +179,8 @@ object BackupManager {
             .remove(KEY_CLEANED)
             .remove(KEY_IMAGE_MIRROR_TREE)
             .remove(KEY_IMAGE_MIRROR_MAP)
+            .remove(KEY_VIDEO_MIRROR_TREE)
+            .remove(KEY_VIDEO_MIRROR_MAP)
             .commit()
         if (!previousRaw.isNullOrBlank() && previousRaw != uri.toString()) {
             runCatching {
@@ -532,12 +537,14 @@ object BackupManager {
             val targets = LinkedHashMap<String, String>() // internalFile -> displayName
             for (note in notes) {
                 for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
+                    if (att.isVideo) continue
                     if (att.file !in targets) {
                         targets[att.file] = att.name
                     }
                 }
             }
             for (legacyFile in NoteImageStore.extractAllReferencedFilenamesFromNotes(notes)) {
+                if (legacyFile.startsWith("vc_")) continue
                 if (legacyFile !in targets) {
                     targets[legacyFile] = legacyFile
                 }
@@ -573,6 +580,264 @@ object BackupManager {
         }
     }
 
+    /**
+     * 将笔记引用的朋友圈压缩视频镜像同步到授权备份目录的「视频/」子目录：
+     * - 自动创建「视频/」与 `.nomedia` 空文件，避免视频混入系统相册；
+     * - 严格按文件唯一标识与字节大小增量跳过，已同步的大视频绝不重复拷贝；
+     * - 新视频采用临时名流式写入 -> 完成后原子重命名，防止中途打断留下损坏的半截 `.mp4`；
+     * - 支持退出编辑 `@标签` 重命名，并自动清理已彻底删除的受管视频，绝不触碰用户自放文件。
+     */
+    suspend fun syncVideosToBackupFolder(
+        context: Context,
+        allNotes: Collection<NoteEntity>
+    ): Int = withContext(Dispatchers.IO) {
+        if (!hasBackupFolder(context)) return@withContext 0
+        try {
+            val root = tree(context)
+            val desiredByInternalFile = buildDesiredVideoMirrorMap(context, allNotes)
+            val previousMap = loadVideoMirrorMap(context, root)
+
+            if (desiredByInternalFile.isEmpty() && previousMap.isEmpty()) {
+                return@withContext 0
+            }
+
+            val videosDir = findSubDir(
+                context = context,
+                root = root,
+                subDirName = VIDEOS_SUBDIR_NAME,
+                createIfMissing = desiredByInternalFile.isNotEmpty()
+            ) ?: return@withContext 0
+            val entries = queryDirEntries(context, root, videosDir.docId)
+            ensureNoMediaFile(context, videosDir, entries)
+
+            val resolver = context.contentResolver
+            val filesByName = LinkedHashMap<String, SafEntry>(entries.size)
+            for (entry in entries) {
+                if (entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                if (entry.name == NOMEDIA_FILE_NAME) continue
+                filesByName[entry.name] = entry
+            }
+
+            var changes = 0
+
+            // 阶段 1：处理可读名变更（如 @标签 重命名）
+            val pendingRenames = LinkedHashMap<String, String>()
+            for ((internalFile, desiredName) in desiredByInternalFile) {
+                val prevName = previousMap[internalFile] ?: continue
+                if (prevName != desiredName && filesByName.containsKey(prevName)) {
+                    pendingRenames[internalFile] = prevName
+                }
+            }
+            for ((internalFile, currentName) in pendingRenames.toMap()) {
+                val desiredName = desiredByInternalFile[internalFile] ?: continue
+                if (filesByName.containsKey(desiredName)) {
+                    val doc = filesByName[currentName] ?: continue
+                    val tempName = "$TEMP_RENAME_PREFIX$internalFile"
+                    val renamedUri = runCatching {
+                        DocumentsContract.renameDocument(resolver, doc.uri, tempName)
+                    }.getOrNull()
+                    if (renamedUri != null) {
+                        val actualName = queryDisplayName(context, renamedUri) ?: tempName
+                        val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
+                        filesByName.remove(currentName)
+                        filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                        pendingRenames[internalFile] = actualName
+                    }
+                }
+            }
+            for ((internalFile, currentName) in pendingRenames) {
+                val desiredName = desiredByInternalFile[internalFile] ?: continue
+                if (filesByName.containsKey(desiredName)) continue
+                val doc = filesByName[currentName] ?: continue
+                val renamedUri = runCatching {
+                    DocumentsContract.renameDocument(resolver, doc.uri, desiredName)
+                }.getOrNull()
+                if (renamedUri != null) {
+                    val actualName = queryDisplayName(context, renamedUri) ?: desiredName
+                    val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
+                    filesByName.remove(currentName)
+                    filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                    changes++
+                }
+            }
+
+            // 阶段 2：增量流式写入缺失或大小不一致的视频（临时名写入完成后再原子改名）
+            val currentMapped = LinkedHashMap<String, String>(desiredByInternalFile.size)
+            for ((internalFile, desiredName) in desiredByInternalFile) {
+                val localFile = NoteVideoStore.resolveSafeVideoFile(context, internalFile) ?: continue
+                if (!localFile.isFile || localFile.length() <= 0L) continue
+
+                val existing = filesByName[desiredName]
+                val ownedByOtherInternal = previousMap.any { (k, v) -> v == desiredName && k != internalFile }
+                val alreadyUpToDate = existing != null &&
+                    existing.size == localFile.length() &&
+                    !ownedByOtherInternal
+
+                if (alreadyUpToDate) {
+                    currentMapped[internalFile] = desiredName
+                    continue
+                }
+
+                // 若已有损坏或旧版本的同名文件，先清理再以临时名写入并原子提交
+                if (existing != null) {
+                    deleteSafDocument(context, existing.uri, videosDir.uri)
+                    filesByName.remove(desiredName)
+                }
+
+                val tempName = "$TEMP_RENAME_PREFIX$internalFile"
+                filesByName[tempName]?.let { staleTmp ->
+                    deleteSafDocument(context, staleTmp.uri, videosDir.uri)
+                    filesByName.remove(tempName)
+                }
+
+                val tempUri = runCatching {
+                    DocumentsContract.createDocument(
+                        resolver,
+                        videosDir.uri,
+                        "video/mp4",
+                        tempName
+                    )
+                }.getOrNull()
+
+                if (tempUri != null) {
+                    val written = runCatching {
+                        val out = resolver.openOutputStream(tempUri, "rwt")
+                            ?: resolver.openOutputStream(tempUri, "w")
+                            ?: error("无法打开视频输出流")
+                        out.use { output ->
+                            FileInputStream(localFile).use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    output.write(buf, 0, n)
+                                }
+                            }
+                            output.flush()
+                        }
+                        true
+                    }.getOrDefault(false)
+
+                    if (written) {
+                        val finalUri = runCatching {
+                            DocumentsContract.renameDocument(resolver, tempUri, desiredName)
+                        }.getOrNull() ?: tempUri
+                        val actualName = queryDisplayName(context, finalUri) ?: desiredName
+                        val docId = runCatching { DocumentsContract.getDocumentId(finalUri) }.getOrDefault("")
+                        filesByName[actualName] = SafEntry(
+                            docId = docId,
+                            name = actualName,
+                            mimeType = "video/mp4",
+                            size = localFile.length(),
+                            uri = finalUri
+                        )
+                        currentMapped[internalFile] = actualName
+                        changes++
+                    } else {
+                        deleteSafDocument(context, tempUri, videosDir.uri)
+                    }
+                }
+            }
+
+            // 阶段 3：清理已删除受管视频与残留临时文件
+            val desiredNames = currentMapped.values.toSet()
+            val managedOldNames = previousMap.values.toSet()
+            for ((name, doc) in filesByName.toList()) {
+                val shouldRemove = (name in managedOldNames && name !in desiredNames) ||
+                    name.startsWith(TEMP_RENAME_PREFIX)
+                if (shouldRemove && deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                    changes++
+                }
+            }
+
+            saveVideoMirrorMap(context, root, currentMapped)
+            changes
+        } catch (e: Exception) {
+            Log.w("FeiJiBackup", "Sync videos to backup folder failed", e)
+            0
+        }
+    }
+
+    /** 恢复备份时，若应用私有目录缺少笔记引用的视频，自动从「视频/」子目录流式恢复并补齐封面缩略图。 */
+    suspend fun restoreMissingVideosFromBackupFolder(
+        context: Context,
+        notes: Collection<NoteEntity>
+    ): Int = withContext(Dispatchers.IO) {
+        if (!hasBackupFolder(context)) return@withContext 0
+        try {
+            val root = tree(context)
+            val videosDir = findSubDir(context, root, VIDEOS_SUBDIR_NAME, createIfMissing = false)
+                ?: return@withContext 0
+            val entries = queryDirEntries(context, root, videosDir.docId)
+            if (entries.isEmpty()) return@withContext 0
+
+            val filesByName = HashMap<String, SafEntry>(entries.size)
+            for (entry in entries) {
+                if (entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                if (entry.name == NOMEDIA_FILE_NAME) continue
+                filesByName[entry.name] = entry
+            }
+            if (filesByName.isEmpty()) return@withContext 0
+
+            val targets = LinkedHashMap<String, NoteImageAttachment>() // internalFile -> att
+            for (note in notes) {
+                for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
+                    if (att.isVideo && att.file !in targets) {
+                        targets[att.file] = att
+                    }
+                }
+            }
+            if (targets.isEmpty()) return@withContext 0
+
+            val resolver = context.contentResolver
+            val restoredMap = loadVideoMirrorMap(context, root).toMutableMap()
+            var restoredCount = 0
+
+            for ((internalFile, att) in targets) {
+                val existingLocal = NoteVideoStore.resolveSafeVideoFile(context, internalFile)
+                val videoReady = if (existingLocal != null && existingLocal.isFile && existingLocal.length() > 0L) {
+                    true
+                } else {
+                    val doc = filesByName[att.name] ?: filesByName[internalFile]
+                    if (doc == null || doc.size > NoteVideoStore.MAX_COMPRESSED_VIDEO_BYTES * 2) {
+                        false
+                    } else {
+                        val ok = runCatching {
+                            resolver.openInputStream(doc.uri)?.use { stream ->
+                                NoteVideoStore.saveRestoredVideoFromStream(context, internalFile, stream)
+                            } ?: false
+                        }.getOrDefault(false)
+                        if (ok) {
+                            restoredMap[internalFile] = doc.name
+                            restoredCount++
+                        }
+                        ok
+                    }
+                }
+
+                // 若视频已就位但封面缩略图缺失，直接从视频首帧重建原封面文件名
+                val coverName = att.cover
+                if (videoReady && !coverName.isNullOrBlank()) {
+                    val coverFile = NoteImageStore.resolveSafeImageFile(context, coverName)
+                    if (coverFile == null || !coverFile.isFile || coverFile.length() <= 0L) {
+                        val localVideo = NoteVideoStore.resolveSafeVideoFile(context, internalFile)
+                        if (localVideo != null && localVideo.isFile) {
+                            NoteVideoStore.extractAndSaveCover(context, localVideo, coverName)
+                        }
+                    }
+                }
+            }
+
+            if (restoredCount > 0) {
+                saveVideoMirrorMap(context, root, restoredMap)
+            }
+            restoredCount
+        } catch (e: Exception) {
+            Log.w("FeiJiBackup", "Restore videos from backup folder failed", e)
+            0
+        }
+    }
+
     private fun buildDesiredImageMirrorMap(
         context: Context,
         allNotes: Collection<NoteEntity>
@@ -585,6 +850,7 @@ object BackupManager {
 
         for (note in orderedNotes) {
             for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
+                if (att.isVideo) continue
                 if (att.file in desired) continue
                 val localFile = NoteImageStore.resolveSafeImageFile(context, att.file) ?: continue
                 if (!localFile.isFile || localFile.length() <= 0L) continue
@@ -599,12 +865,39 @@ object BackupManager {
         }
 
         for (legacyFile in NoteImageStore.extractAllReferencedFilenamesFromNotes(orderedNotes)) {
+            if (legacyFile.startsWith("vc_")) continue
             if (legacyFile in desired) continue
             val localFile = NoteImageStore.resolveSafeImageFile(context, legacyFile) ?: continue
             if (!localFile.isFile || localFile.length() <= 0L) continue
             val uniqueName = disambiguateDisplayName(legacyFile, usedNames)
             desired[legacyFile] = uniqueName
             usedNames.add(uniqueName)
+        }
+        return desired
+    }
+
+    private fun buildDesiredVideoMirrorMap(
+        context: Context,
+        allNotes: Collection<NoteEntity>
+    ): LinkedHashMap<String, String> {
+        val orderedNotes = allNotes.sortedWith(
+            compareBy<NoteEntity> { it.dateString }.thenBy { it.orderIndex }.thenBy { it.id }
+        )
+        val desired = LinkedHashMap<String, String>()
+        val usedNames = HashSet<String>()
+
+        for (note in orderedNotes) {
+            for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
+                if (!att.isVideo) continue
+                if (att.file in desired) continue
+                val localFile = NoteVideoStore.resolveSafeVideoFile(context, att.file) ?: continue
+                if (!localFile.isFile || localFile.length() <= 0L) continue
+                val rawName = NoteImageStore.sanitizeDisplayName(att.name).ifBlank { att.file }
+                val safeBaseName = if (rawName.endsWith(".mp4", ignoreCase = true)) rawName else "$rawName.mp4"
+                val uniqueName = disambiguateDisplayName(safeBaseName, usedNames)
+                desired[att.file] = uniqueName
+                usedNames.add(uniqueName)
+            }
         }
         return desired
     }
@@ -666,10 +959,19 @@ object BackupManager {
     }
 
     private fun findImagesDir(context: Context, root: Uri, createIfMissing: Boolean): SafEntry? {
+        return findSubDir(context, root, IMAGES_SUBDIR_NAME, createIfMissing)
+    }
+
+    private fun findSubDir(
+        context: Context,
+        root: Uri,
+        subDirName: String,
+        createIfMissing: Boolean
+    ): SafEntry? {
         val rootDocId = DocumentsContract.getTreeDocumentId(root)
         val rootEntries = queryDirEntries(context, root, rootDocId)
         val existing = rootEntries.firstOrNull {
-            it.mimeType == DocumentsContract.Document.MIME_TYPE_DIR && it.name == IMAGES_SUBDIR_NAME
+            it.mimeType == DocumentsContract.Document.MIME_TYPE_DIR && it.name == subDirName
         }
         if (existing != null) return existing
         if (!createIfMissing) return null
@@ -680,13 +982,13 @@ object BackupManager {
                 context.contentResolver,
                 parentUri,
                 DocumentsContract.Document.MIME_TYPE_DIR,
-                IMAGES_SUBDIR_NAME
+                subDirName
             )
         }.getOrNull() ?: return null
         val createdDocId = runCatching { DocumentsContract.getDocumentId(createdUri) }.getOrNull() ?: return null
         return SafEntry(
             docId = createdDocId,
-            name = IMAGES_SUBDIR_NAME,
+            name = subDirName,
             mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
             size = 0L,
             uri = createdUri
@@ -750,6 +1052,24 @@ object BackupManager {
         prefs(context).edit()
             .putString(KEY_IMAGE_MIRROR_TREE, root.toString())
             .putString(KEY_IMAGE_MIRROR_MAP, gson.toJson(map))
+            .apply()
+    }
+
+    private fun loadVideoMirrorMap(context: Context, root: Uri): Map<String, String> {
+        val sp = prefs(context)
+        if (sp.getString(KEY_VIDEO_MIRROR_TREE, null) != root.toString()) {
+            return emptyMap()
+        }
+        val raw = sp.getString(KEY_VIDEO_MIRROR_MAP, null) ?: return emptyMap()
+        return runCatching {
+            gson.fromJson<Map<String, String>>(raw, stringMapType).orEmpty()
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveVideoMirrorMap(context: Context, root: Uri, map: Map<String, String>) {
+        prefs(context).edit()
+            .putString(KEY_VIDEO_MIRROR_TREE, root.toString())
+            .putString(KEY_VIDEO_MIRROR_MAP, gson.toJson(map))
             .apply()
     }
 
@@ -1022,6 +1342,7 @@ object BackupManager {
             }
             noteDao.restoreAllFromBackup(sanitizedNotes)
             val restoredImagesCount = restoreMissingImagesFromBackupFolder(context, sanitizedNotes)
+            val restoredVideosCount = restoreMissingVideosFromBackupFolder(context, sanitizedNotes)
 
             val hasSettings = restoredSettings != null
             if (restoredSettings != null) {
@@ -1059,15 +1380,15 @@ object BackupManager {
             }
 
             val prefix = if (isEncrypted) "已解密并恢复" else "已从备份恢复"
-            val msg = when {
-                hasSettings && restoredImagesCount > 0 ->
-                    "$prefix ${notes.size} 条笔记、设置及 $restoredImagesCount 张图片"
-                hasSettings ->
-                    "$prefix ${notes.size} 条笔记及设置"
-                restoredImagesCount > 0 ->
-                    "$prefix ${notes.size} 条笔记及 $restoredImagesCount 张图片"
-                else ->
-                    "$prefix ${notes.size} 条笔记"
+            val extras = buildList {
+                if (hasSettings) add("设置")
+                if (restoredImagesCount > 0) add("$restoredImagesCount 张图片")
+                if (restoredVideosCount > 0) add("$restoredVideosCount 个视频")
+            }
+            val msg = if (extras.isEmpty()) {
+                "$prefix ${notes.size} 条笔记"
+            } else {
+                "$prefix ${notes.size} 条笔记、${extras.joinToString("、")}"
             }
             RestoreResult.Success(notes.size, msg)
         } catch (e: Exception) {

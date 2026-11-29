@@ -107,6 +107,17 @@ fun EditableAttachmentGrid(
 ) {
     if (attachments.isEmpty()) return
 
+    if (attachments.size == 1 && attachments[0].isVideo) {
+        VideoAttachmentCard(
+            attachment = attachments[0],
+            modifier = modifier,
+            compactEditMode = true,
+            onClick = { onPreview(0) },
+            onRemove = { onRemove(0) }
+        )
+        return
+    }
+
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val scrollState = rememberScrollState()
@@ -448,12 +459,21 @@ fun BrowseAttachmentGrid(
         DisposableEffect(hitTester, segmentKey) {
             onDispose { hitTester?.unregister(segmentKey) }
         }
-        SingleBrowseAttachmentTile(
-            attachment = att,
-            modifier = modifier.onGloballyPositioned { coords ->
-                hitTester?.registerAttachment(segmentKey, coords, 0, fallbackRawOffset)
-            }
-        )
+        if (att.isVideo) {
+            VideoAttachmentCard(
+                attachment = att,
+                modifier = modifier.onGloballyPositioned { coords ->
+                    hitTester?.registerAttachment(segmentKey, coords, 0, fallbackRawOffset)
+                }
+            )
+        } else {
+            SingleBrowseAttachmentTile(
+                attachment = att,
+                modifier = modifier.onGloballyPositioned { coords ->
+                    hitTester?.registerAttachment(segmentKey, coords, 0, fallbackRawOffset)
+                }
+            )
+        }
         return
     }
 

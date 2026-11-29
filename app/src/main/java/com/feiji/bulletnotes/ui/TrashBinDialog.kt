@@ -197,10 +197,13 @@ fun TrashBinDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    val attCount = remember(note.attachmentsJson) {
-                                        NoteImageStore.parseAttachments(note.attachmentsJson).size
+                                    val attachments = remember(note.attachmentsJson) {
+                                        NoteImageStore.parseAttachments(note.attachmentsJson)
                                     }
+                                    val hasVideo = attachments.any { it.isVideo }
+                                    val attCount = attachments.size
                                     val emptyText = when {
+                                        hasVideo -> "[视频]"
                                         attCount == 1 -> "[图片]"
                                         attCount > 1 -> "[$attCount 张图片]"
                                         else -> "（空笔记）"
@@ -214,7 +217,11 @@ fun TrashBinDialog(
                                         )
                                     )
                                     Spacer(modifier = Modifier.height(5.dp))
-                                    val metaSuffix = if (attCount > 0 && note.content.isNotBlank()) " · ${attCount}图" else ""
+                                    val metaSuffix = when {
+                                        hasVideo && note.content.isNotBlank() -> " · 视频"
+                                        attCount > 0 && note.content.isNotBlank() -> " · ${attCount}图"
+                                        else -> ""
+                                    }
                                     Text(
                                         text = "${note.dateString} · $remainingText$metaSuffix",
                                         fontSize = 11.sp,

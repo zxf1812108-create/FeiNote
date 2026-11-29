@@ -3540,10 +3540,17 @@
     try {
       const arr = JSON.parse(note.attachmentsJson);
       if (!Array.isArray(arr)) return [];
-      return arr.filter((x) => x && typeof x.file === 'string' && x.file.trim().length > 0).map((x) => ({
-        file: x.file.trim(),
-        name: (typeof x.name === 'string' && x.name.trim()) ? x.name.trim() : x.file.trim()
-      }));
+      return arr.filter((x) => x && typeof x.file === 'string' && x.file.trim().length > 0).map((x) => {
+        const file = x.file.trim();
+        const isVideo = x.type === 'video' || /\.mp4$/i.test(file);
+        return {
+          file,
+          name: (typeof x.name === 'string' && x.name.trim()) ? x.name.trim() : file,
+          type: isVideo ? 'video' : 'image',
+          cover: (typeof x.cover === 'string' && x.cover.trim()) ? x.cover.trim() : '',
+          durationMs: typeof x.durationMs === 'number' ? x.durationMs : 0
+        };
+      });
     } catch (_) {
       return [];
     }
@@ -3556,11 +3563,34 @@
   }
 
   function buildAttachmentUrl(att) {
+    if (att && att.type === 'video') {
+      return '/api/videos/' + encodeURIComponent(att.file) + '?name=' + encodeURIComponent(att.name || att.file);
+    }
     return '/api/images/' + encodeURIComponent(att.file) + '?name=' + encodeURIComponent(att.name || att.file);
   }
 
   function buildAttachmentsGrid(attachments) {
     const grid = document.createElement('div');
+    if (attachments.length === 1 && attachments[0].type === 'video') {
+      grid.className = 'note-attachments-grid single';
+      const att = attachments[0];
+      const video = document.createElement('video');
+      video.className = 'note-att-single';
+      video.src = buildAttachmentUrl(att);
+      video.controls = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      if (att.cover) {
+        video.poster = '/api/images/' + encodeURIComponent(att.cover);
+      }
+      video.style.maxWidth = '340px';
+      video.style.maxHeight = '260px';
+      video.style.borderRadius = '8px';
+      video.style.background = '#000';
+      video.addEventListener('click', (e) => e.stopPropagation());
+      grid.appendChild(video);
+      return grid;
+    }
     if (attachments.length === 1) {
       grid.className = 'note-attachments-grid single';
       const att = attachments[0];

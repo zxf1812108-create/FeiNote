@@ -522,6 +522,32 @@ object LanWebServer {
             return
         }
 
+        // 3.6 流式读取本地私有视频（严格校验安全文件名与会话鉴权，支持 HTTP Range 206 分片拖动进度，避免整包读入内存 OOM）
+        if ((method == "GET" || method == "HEAD") && path.startsWith("/api/videos/")) {
+            val filename = path.removePrefix("/api/videos/")
+            val videoFile = NoteVideoStore.resolveSafeVideoFile(appContext, filename)
+            if (videoFile == null || !videoFile.isFile || videoFile.length() <= 0L) {
+                writeJson(sock, 404, mapOf("error" to "视频不存在"))
+                return
+            }
+            val requestedName = req.query["name"]?.let { NoteImageStore.sanitizeDisplayName(it) }.orEmpty()
+            val extraHeaders = if (requestedName.isNotBlank()) {
+                val encoded = java.net.URLEncoder.encode(requestedName, "UTF-8").replace("+", "%20")
+                listOf("Content-Disposition: inline; filename*=UTF-8''$encoded")
+            } else {
+                emptyList()
+            }
+            writeFileRangeResponse(
+                sock = sock,
+                file = videoFile,
+                contentType = "video/mp4",
+                rangeHeader = req.headers["range"],
+                headOnly = method == "HEAD",
+                extraHeaders = extraHeaders
+            )
+            return
+        }
+
         // 4. 元数据（日历笔记日期圆点、回收站数量、记忆曲线参数、最早五角星日期、手机主题偏好）
         if (method == "GET" && path == "/api/meta") {
             enforceTrashLimit(appContext, noteDao)
@@ -1314,6 +1340,102 @@ object LanWebServer {
         out.write(header.toByteArray(Charsets.ISO_8859_1))
         if (body.isNotEmpty()) {
             out.write(body)
+        }
+        out.flush()
+    }
+
+    /** 流式输出大文件并支持标准单区间 HTTP Range（206 Partial Content），供浏览器 `<video>` 拖动进度。 */
+    private fun writeFileRangeResponse(
+        sock: Socket,
+        file: java.io.File,
+        contentType: String,
+        rangeHeader: String?,
+        headOnly: Boolean,
+        extraHeaders: List<String> = emptyList()
+    ) {
+        val totalLength = file.length()
+        if (totalLength <= 0L) {
+            writeResponse(sock, 404, "text/plain; charset=utf-8", ByteArray(0))
+            return
+        }
+
+        var start = 0L
+        var end = totalLength - 1L
+        var isPartial = false
+
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            val spec = rangeHeader.substring(6).substringBefore(',').trim()
+            val dash = spec.indexOf('-')
+            if (dash >= 0) {
+                val startStr = spec.substring(0, dash).trim()
+                val endStr = spec.substring(dash + 1).trim()
+                val parsedStart = startStr.toLongOrNull()
+                val parsedEnd = endStr.toLongOrNull()
+                when {
+                    startStr.isEmpty() && parsedEnd != null && parsedEnd > 0L -> {
+                        // suffix-byte-range-spec: bytes=-500
+                        start = (totalLength - parsedEnd).coerceAtLeast(0L)
+                        end = totalLength - 1L
+                        isPartial = true
+                    }
+                    parsedStart != null && parsedStart >= 0L -> {
+                        start = parsedStart
+                        end = (parsedEnd ?: (totalLength - 1L)).coerceAtMost(totalLength - 1L)
+                        isPartial = true
+                    }
+                }
+            }
+        }
+
+        if (isPartial && (start >= totalLength || start > end)) {
+            val header = buildString {
+                append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                append("Content-Range: bytes */").append(totalLength).append("\r\n")
+                append("Content-Length: 0\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            val out = sock.getOutputStream()
+            out.write(header.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            return
+        }
+
+        val contentLength = (end - start + 1L).coerceAtLeast(0L)
+        val statusLine = if (isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+        val header = buildString {
+            append(statusLine).append("\r\n")
+            append("Content-Type: ").append(contentType).append("\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (isPartial) {
+                append("Content-Range: bytes ").append(start).append('-').append(end)
+                    .append('/').append(totalLength).append("\r\n")
+            }
+            append("Content-Length: ").append(contentLength).append("\r\n")
+            append("Cache-Control: private, max-age=3600\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("X-Frame-Options: DENY\r\n")
+            append("Connection: close\r\n")
+            for (h in extraHeaders) {
+                append(h).append("\r\n")
+            }
+            append("\r\n")
+        }
+
+        val out = sock.getOutputStream()
+        out.write(header.toByteArray(Charsets.ISO_8859_1))
+        if (!headOnly && contentLength > 0L) {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(start)
+                val buf = ByteArray(64 * 1024)
+                var remaining = contentLength
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = raf.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    remaining -= n
+                }
+            }
         }
         out.flush()
     }

@@ -105,5 +105,12 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.google.gson)
 
+    // Media3 (Video Compression & Playback)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.ui)
+    implementation(libs.androidx.media3.transformer)
+    implementation(libs.androidx.media3.effect)
+    implementation(libs.androidx.media3.common)
+
     debugImplementation(libs.androidx.ui.tooling)
 }

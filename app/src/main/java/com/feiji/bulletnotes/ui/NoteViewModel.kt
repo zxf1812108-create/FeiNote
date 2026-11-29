@@ -19,10 +19,12 @@ import com.feiji.bulletnotes.data.MemoryCurvePreferences
 import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
+import com.feiji.bulletnotes.data.NoteVideoStore
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.data.WifiAutoSyncManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -183,9 +185,19 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         val updatedAttachments: List<NoteImageAttachment>
     )
 
+    data class VideoImportState(
+        val noteId: Long,
+        val progress: Int
+    )
+
     @Volatile private var pendingImagePickNoteId: Long? = null
+    @Volatile private var pendingVideoPickNoteId: Long? = null
+    @Volatile private var activeVideoImportHandle: NoteVideoStore.VideoImportHandle? = null
+    private var videoImportJob: Job? = null
     private val _importingImageNoteId = MutableStateFlow<Long?>(null)
     val importingImageNoteId: StateFlow<Long?> = _importingImageNoteId.asStateFlow()
+    private val _importingVideoState = MutableStateFlow<VideoImportState?>(null)
+    val importingVideoState: StateFlow<VideoImportState?> = _importingVideoState.asStateFlow()
     private val _imageImportCompleted = MutableStateFlow<ImageImportEvent?>(null)
     val imageImportCompleted: StateFlow<ImageImportEvent?> = _imageImportCompleted.asStateFlow()
 
@@ -578,11 +590,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         val success = BackupManager.exportBackup(app, noteDao)
                         if (success) lastSnapshot = BackupManager.snapshotJson(app, allNotes)
                         runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
+                        runCatching { BackupManager.syncVideosToBackupFolder(app, allNotes) }
                         _backupFiles.value = runCatching { BackupManager.listBackups(app) }.getOrDefault(emptyList())
                         val label = folderName ?: "所选文件夹"
                         _userMessage.value = when {
-                            success && isManualSwitch -> "备份文件夹已更换为「$label」，最新备份与图片已同步"
-                            success && hasLocalNotes -> "备份文件夹已更新为「$label」，最新备份与图片已同步"
+                            success && isManualSwitch -> "备份文件夹已更换为「$label」，最新备份与媒体已同步"
+                            success && hasLocalNotes -> "备份文件夹已更新为「$label」，最新备份与媒体已同步"
                             success -> "备份文件夹已设置，今日备份已保存"
                             else -> "文件夹已设置，但备份写入失败"
                         }
@@ -789,6 +802,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
+        runCatching { BackupManager.syncVideosToBackupFolder(app, allNotes) }
     }
 
     /** 立即检查并备份；同时等待正在进行的正文写入，避免导出旧内容。 */
@@ -813,6 +827,19 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 异步将当前压缩视频镜像同步到授权备份目录「视频/」（不阻塞正文输入）。 */
+    private fun syncVideosToBackupFolderAsync(app: Application) {
+        if (!BackupManager.hasBackupFolder(app)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = contentWriteMutex.withLock {
+                noteDao.getAllNotesForBackup()
+            }
+            backupMutex.withLock {
+                runCatching { BackupManager.syncVideosToBackupFolder(app, snapshot) }
+            }
+        }
+    }
+
     private fun startBackupLoop() {
         if (backupLoop?.isActive == true) return
         backupLoop = viewModelScope.launch(Dispatchers.IO) {
@@ -823,12 +850,13 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     _userMessage.value = "清理旧备份失败：${e.localizedMessage ?: "未知错误"}"
                 }
             }
-            // 启动时记录当前数据作为比较基线并一次性补齐历史存量图片到「图片/」；退出编辑时立即备份，另每 5 分钟兜底检查。
+            // 启动时记录当前数据作为比较基线并一次性补齐历史存量图片/视频到外部目录；退出编辑时立即备份，另每 5 分钟兜底检查。
             contentWriteMutex.withLock {
                 backupMutex.withLock {
                     val allNotes = noteDao.getAllNotesForBackup()
                     lastSnapshot = BackupManager.snapshotJson(app, allNotes)
                     runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
+                    runCatching { BackupManager.syncVideosToBackupFolder(app, allNotes) }
                 }
             }
             while (isActive) {
@@ -873,6 +901,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         val allNotes = noteDao.getAllNotesForBackup()
         NoteImageStore.cleanupOrphanImagesForNotes(app, allNotes)
+        NoteVideoStore.cleanupOrphanVideosForNotes(app, allNotes)
     }
 
     /** 跨日从后台回到前台时刷新“今天”日期状态；若原本停留在今天则同步前进到新的一天。 */
@@ -1485,6 +1514,13 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         val latest = noteDao.getNoteById(targetNoteId)
                         if (latest != null && !latest.isDeleted) {
                             val currentAttachments = NoteImageStore.parseAttachments(latest.attachmentsJson)
+                            if (currentAttachments.any { it.isVideo }) {
+                                for (file in importedFiles) {
+                                    runCatching { NoteImageStore.resolveSafeImageFile(app, file)?.delete() }
+                                }
+                                _userMessage.value = "已有视频的笔记不能再添加图片，请先删除视频"
+                                return@withLock
+                            }
                             val existingNames = linkedSetOf<String>()
                             for (n in noteDao.getAllNotesForBackup()) {
                                 for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
@@ -1551,6 +1587,177 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 if (_importingImageNoteId.value == targetNoteId) {
                     _importingImageNoteId.value = null
+                }
+            }
+        }
+    }
+
+    /** 准备从系统选择器选择单个视频并绑定目标笔记 ID。 */
+    fun prepareVideoPickForNote(noteId: Long) {
+        pendingVideoPickNoteId = noteId
+    }
+
+    fun clearPendingVideoPick() {
+        pendingVideoPickNoteId = null
+    }
+
+    /** 取消当前正在进行中的视频读取/压缩任务。 */
+    fun cancelVideoImport() {
+        activeVideoImportHandle?.cancel()
+        activeVideoImportHandle = null
+        videoImportJob?.cancel()
+        videoImportJob = null
+        _importingVideoState.value = null
+        _userMessage.value = "已取消视频导入"
+    }
+
+    /**
+     * 处理系统视频选择器返回的单条视频 URI：
+     * - 独立后台协程执行，绝不阻塞正文继续输入与落库；
+     * - 严格执行“图文互斥”与“单条笔记最多 1 个视频”规则；
+     * - 按微信朋友圈标准压缩（最长 10 分钟、压缩后 <= 150MB）并提取封面；
+     * - 写入成功后异步镜像到外部「视频/」子目录（带 .nomedia）。
+     */
+    fun handlePickedVideo(uri: Uri) {
+        val targetNoteId = pendingVideoPickNoteId ?: _editingNoteId.value
+        pendingVideoPickNoteId = null
+        if (targetNoteId == null) {
+            _userMessage.value = "未找到目标笔记，请进入编辑后再添加视频"
+            return
+        }
+        if (_importingVideoState.value != null) {
+            _userMessage.value = "正在压缩另一段视频，请稍候"
+            return
+        }
+
+        val handle = NoteVideoStore.VideoImportHandle()
+        activeVideoImportHandle = handle
+        videoImportJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            try {
+                // 前置互斥检查，避免白等转码
+                val preCheckNote = noteDao.getNoteById(targetNoteId)
+                if (preCheckNote == null || preCheckNote.isDeleted) {
+                    _userMessage.value = "目标笔记已删除"
+                    return@launch
+                }
+                val existingAtts = NoteImageStore.parseAttachments(preCheckNote.attachmentsJson)
+                if (existingAtts.any { !it.isVideo }) {
+                    _userMessage.value = "已有图片的笔记不能添加视频，请先删除图片"
+                    return@launch
+                }
+                if (existingAtts.any { it.isVideo }) {
+                    _userMessage.value = "每条笔记最多只能附加一个视频"
+                    return@launch
+                }
+
+                _importingVideoState.value = VideoImportState(noteId = targetNoteId, progress = 1)
+                val result = NoteVideoStore.importAndCompressVideo(
+                    context = app,
+                    uri = uri,
+                    handle = handle,
+                    onProgress = { pct ->
+                        if (!handle.cancelled) {
+                            _importingVideoState.value = VideoImportState(
+                                noteId = targetNoteId,
+                                progress = pct
+                            )
+                        }
+                    }
+                )
+
+                val imported = result.getOrElse { err ->
+                    if (err is CancellationException || handle.cancelled) {
+                        return@launch
+                    }
+                    _userMessage.value = err.message?.takeIf { it.isNotBlank() } ?: "视频压缩导入失败，请重试"
+                    return@launch
+                }
+
+                if (handle.cancelled) {
+                    NoteVideoStore.deleteVideoAndCoverQuietly(app, imported.file, imported.cover)
+                    return@launch
+                }
+
+                // 等待正在进行的正文写入后再加锁落库，防止覆盖正文状态
+                latestContentWriteJob?.join()
+
+                var attached = false
+                var shouldNotifySync = false
+                contentWriteMutex.withLock {
+                    val latest = noteDao.getNoteById(targetNoteId)
+                    if (latest == null || latest.isDeleted) {
+                        NoteVideoStore.deleteVideoAndCoverQuietly(app, imported.file, imported.cover)
+                        return@withLock
+                    }
+                    val currentAttachments = NoteImageStore.parseAttachments(latest.attachmentsJson)
+                    if (currentAttachments.isNotEmpty()) {
+                        NoteVideoStore.deleteVideoAndCoverQuietly(app, imported.file, imported.cover)
+                        _userMessage.value = if (currentAttachments.any { it.isVideo }) {
+                            "每条笔记最多只能附加一个视频"
+                        } else {
+                            "已有图片的笔记不能添加视频"
+                        }
+                        return@withLock
+                    }
+
+                    val existingNames = linkedSetOf<String>()
+                    for (n in noteDao.getAllNotesForBackup()) {
+                        for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
+                            existingNames.add(att.name)
+                        }
+                    }
+                    val displayName = NoteImageStore.nextDefaultAttachmentName(
+                        dateString = latest.dateString,
+                        existingNames = existingNames,
+                        extension = "mp4"
+                    )
+                    val videoAttachment = NoteImageAttachment(
+                        file = imported.file,
+                        name = displayName,
+                        type = NoteImageStore.ATTACHMENT_TYPE_VIDEO,
+                        cover = imported.cover,
+                        durationMs = imported.durationMs,
+                        width = imported.width,
+                        height = imported.height
+                    )
+                    val updated = listOf(videoAttachment)
+                    val encoded = NoteImageStore.encodeAttachments(updated)
+                    val now = System.currentTimeMillis()
+                    noteDao.updateNoteAttachments(targetNoteId, encoded, now)
+                    _searchResults.value = _searchResults.value.map {
+                        if (it.id == targetNoteId) it.copy(attachmentsJson = encoded, updatedAt = now) else it
+                    }
+                    attached = true
+                    _imageImportCompleted.value = ImageImportEvent(
+                        eventId = now,
+                        noteId = targetNoteId,
+                        updatedAttachments = updated
+                    )
+
+                    if (_editingNoteId.value != targetNoteId) {
+                        applyTrailingAtTagRenameLocked(
+                            latest.copy(attachmentsJson = encoded, updatedAt = now),
+                            updated
+                        )
+                        backupMutex.withLock {
+                            backupIfChangedLocked(app)
+                        }
+                        shouldNotifySync = true
+                    }
+                }
+
+                if (shouldNotifySync) {
+                    notifyLocalDataChangedForSync()
+                } else if (attached && _todayBackupPrompt.value == null) {
+                    syncVideosToBackupFolderAsync(app)
+                }
+            } finally {
+                if (activeVideoImportHandle === handle) {
+                    activeVideoImportHandle = null
+                }
+                if (_importingVideoState.value?.noteId == targetNoteId) {
+                    _importingVideoState.value = null
                 }
             }
         }
@@ -1786,6 +1993,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        activeVideoImportHandle?.cancel()
+        videoImportJob?.cancel()
         webDavForegroundSyncLoop?.cancel()
         debouncedWebDavSyncJob?.cancel()
         starRolloverJob?.cancel()

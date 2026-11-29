@@ -232,12 +232,14 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
     }
     val starReviewUndoEvent by viewModel.starReviewUndoEvent.collectAsState()
     val importingImageNoteId by viewModel.importingImageNoteId.collectAsState()
+    val importingVideoState by viewModel.importingVideoState.collectAsState()
     val imageImportCompleted by viewModel.imageImportCompleted.collectAsState()
     var noteToChangeDate by remember { mutableStateOf<NoteEntity?>(null) }
     var noteToReview by remember { mutableStateOf<NoteEntity?>(null) }
     var noteForAlarm by remember { mutableStateOf<NoteEntity?>(null) }
     var previewImageFilename by remember { mutableStateOf<String?>(null) }
     var previewGallery by remember { mutableStateOf<Pair<List<NoteImageAttachment>, Int>?>(null) }
+    var previewVideoAttachment by remember { mutableStateOf<NoteImageAttachment?>(null) }
     val photoPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
@@ -295,6 +297,64 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
             }.onFailure {
                 viewModel.clearPendingImagePick()
                 viewModel.showMessage("无法打开系统图片选择器")
+            }
+        }
+    }
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.handlePickedVideo(uri)
+        } else {
+            viewModel.clearPendingVideoPick()
+        }
+    }
+    val fallbackDocumentVideoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val picked = extractUrisFromPickerIntent(result.data).firstOrNull()
+            if (picked != null) {
+                viewModel.handlePickedVideo(picked)
+            } else {
+                viewModel.clearPendingVideoPick()
+                viewModel.showMessage("未获取到所选视频，请重试")
+            }
+        } else {
+            viewModel.clearPendingVideoPick()
+        }
+    }
+    fun launchVideoPickerForNote(noteId: Long) {
+        viewModel.prepareVideoPickForNote(noteId)
+        val usePhotoPicker = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
+        }.getOrDefault(false)
+        if (usePhotoPicker) {
+            val launched = runCatching {
+                videoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
+            }.isSuccess
+            if (launched) return
+        }
+        val openDocIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "video/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching {
+            fallbackDocumentVideoPickerLauncher.launch(openDocIntent)
+        }.onFailure {
+            val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "video/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                fallbackDocumentVideoPickerLauncher.launch(getContentIntent)
+            }.onFailure {
+                viewModel.clearPendingVideoPick()
+                viewModel.showMessage("无法打开系统视频选择器")
             }
         }
     }
@@ -1212,6 +1272,8 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                     viewModel.updateNoteContentAndAttachments(note.id, newText, updatedAttachments)
                                 },
                                 isImportingImages = (importingImageNoteId == note.id),
+                                videoCompressionProgress = importingVideoState?.takeIf { it.noteId == note.id }?.progress,
+                                isAnyVideoImporting = (importingVideoState != null),
                                 imageImportEvent = imageImportCompleted?.takeIf { it.noteId == note.id },
                                 onImageImportEventConsumed = { eventId ->
                                     viewModel.clearImageImportCompleted(eventId)
@@ -1252,10 +1314,24 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                     previewImageFilename = filename
                                 },
                                 onGalleryClick = { attachments, startIndex ->
-                                    previewGallery = attachments to startIndex
+                                    val target = attachments.getOrNull(startIndex)
+                                    if (target != null && target.isVideo) {
+                                        previewVideoAttachment = target
+                                    } else {
+                                        previewGallery = attachments to startIndex
+                                    }
                                 },
                                 onRequestPickImages = {
                                     launchImagePickerForNote(note.id)
+                                },
+                                onRequestPickVideo = {
+                                    launchVideoPickerForNote(note.id)
+                                },
+                                onCancelVideoImport = {
+                                    viewModel.cancelVideoImport()
+                                },
+                                onMediaHintMessage = { msg ->
+                                    viewModel.showMessage(msg)
                                 }
                             )
                         }
@@ -1603,6 +1679,13 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
         )
     }
 
+    previewVideoAttachment?.let { videoAtt ->
+        FullscreenVideoPlayerDialog(
+            attachment = videoAtt,
+            onDismiss = { previewVideoAttachment = null }
+        )
+    }
+
     previewImageFilename?.let { filename ->
         FullscreenImagePreviewDialog(
             filename = filename,
@@ -1782,6 +1865,8 @@ fun BulletNoteRow(
     onAttachmentsChange: (List<NoteImageAttachment>) -> Unit,
     onContentAndAttachmentsChange: (String, List<NoteImageAttachment>) -> Unit,
     isImportingImages: Boolean,
+    videoCompressionProgress: Int?,
+    isAnyVideoImporting: Boolean,
     imageImportEvent: NoteViewModel.ImageImportEvent?,
     onImageImportEventConsumed: (Long) -> Unit,
     onTaskToggle: (String) -> Unit,
@@ -1797,7 +1882,10 @@ fun BulletNoteRow(
     onAlarmClick: () -> Unit,
     onImageClick: (String) -> Unit,
     onGalleryClick: (List<NoteImageAttachment>, Int) -> Unit,
-    onRequestPickImages: () -> Unit
+    onRequestPickImages: () -> Unit,
+    onRequestPickVideo: () -> Unit,
+    onCancelVideoImport: () -> Unit,
+    onMediaHintMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     val focusRequester = remember { FocusRequester() }
@@ -2254,12 +2342,13 @@ fun BulletNoteRow(
                             }
                         }
                     } else {
-                        // 收起浏览模式：单行行内 Markdown 渲染；含附件时显示极简图片标记，点击整行展开。
+                        // 收起浏览模式：单行行内 Markdown 渲染；含媒体附件时显示极简标记，点击整行展开。
+                        val hasVideoAttachment = persistedAttachments.any { it.isVideo }
                         if (note.content.isBlank() && persistedAttachments.isNotEmpty()) {
-                            val label = if (persistedAttachments.size == 1) {
-                                "[图片]"
-                            } else {
-                                "[${persistedAttachments.size} 张图片]"
+                            val label = when {
+                                hasVideoAttachment -> "[视频]"
+                                persistedAttachments.size == 1 -> "[图片]"
+                                else -> "[${persistedAttachments.size} 张图片]"
                             }
                             Text(
                                 text = label,
@@ -2292,7 +2381,7 @@ fun BulletNoteRow(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "[图]",
+                                    text = if (hasVideoAttachment) "[视]" else "[图]",
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                     maxLines = 1
@@ -2390,6 +2479,14 @@ fun BulletNoteRow(
                                     onClick = {}
                                 )
                         ) {
+                            if (videoCompressionProgress != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                VideoCompressionProgressBanner(
+                                    progress = videoCompressionProgress,
+                                    onCancel = onCancelVideoImport
+                                )
+                            }
+
                             if (editAttachments.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(8.dp))
                                 EditableAttachmentGrid(
@@ -2426,10 +2523,15 @@ fun BulletNoteRow(
 
                             // 操作图标统一使用同一套矢量绘制与 IconButton 布局，
                             // 不再依赖不同 Unicode 字符的字体基线，因此图形中心天然对齐。
-                            // 方式 A：仅日期浏览界面下在编辑工具栏中显示闹钟入口，搜索界面不显示；与撤销、恢复、收起统一靠右排布。
+                            // 方式 A：仅日期浏览界面下在编辑工具栏中显示闹钟入口，搜索界面不显示；与图片、视频、撤销、恢复、收起统一靠右排布。
                             val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
                                 it > System.currentTimeMillis()
                             }
+                            val hasEditVideo = editAttachments.any { it.isVideo }
+                            val hasEditImages = editAttachments.any { !it.isVideo }
+                            val isCompressingThisNote = videoCompressionProgress != null
+                            val imageActionBlocked = isImportingImages || isCompressingThisNote || hasEditVideo
+                            val videoActionBlocked = isImportingImages || isAnyVideoImporting || hasEditImages || hasEditVideo
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End,
@@ -2440,11 +2542,11 @@ fun BulletNoteRow(
                                         modifier = Modifier
                                             .weight(1f, fill = false)
                                             .height(48.dp)
-                                            .widthIn(min = 48.dp)
+                                            .widthIn(min = 44.dp)
                                             .clip(RoundedCornerShape(8.dp))
                                             .focusProperties { canFocus = false }
                                             .clickable(onClick = onAlarmClick)
-                                            .padding(horizontal = 10.dp),
+                                            .padding(horizontal = 8.dp),
                                         horizontalArrangement = Arrangement.Center,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
@@ -2474,14 +2576,48 @@ fun BulletNoteRow(
                                     }
                                 }
 
-                                // 闹钟右侧紧邻插入图片按钮，随后为撤销、恢复，与最右侧收起按钮之间空出一个按钮宽度（48.dp）。
+                                // 闹钟右侧依次为插入图片、插入视频（图文互斥）、撤销、恢复，与最右侧收起按钮保留清晰间距。
                                 IconButton(
-                                    onClick = { onRequestPickImages() },
-                                    enabled = !isImportingImages,
-                                    modifier = Modifier.focusProperties { canFocus = false }
+                                    onClick = {
+                                        when {
+                                            isImportingImages || isCompressingThisNote -> Unit
+                                            hasEditVideo -> onMediaHintMessage("已有视频的笔记不能添加图片，请先删除视频")
+                                            else -> onRequestPickImages()
+                                        }
+                                    },
+                                    enabled = !isImportingImages && !isCompressingThisNote,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .focusProperties { canFocus = false }
                                 ) {
                                     InsertImageIcon(
-                                        color = if (isImportingImages) {
+                                        color = if (imageActionBlocked) {
+                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        strokeWidthDp = 1.8f,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        when {
+                                            isImportingImages -> Unit
+                                            isAnyVideoImporting -> onMediaHintMessage("正在压缩视频，请稍候")
+                                            hasEditImages -> onMediaHintMessage("已有图片的笔记不能添加视频，请先删除图片")
+                                            hasEditVideo -> onMediaHintMessage("每条笔记最多只能附加一个视频")
+                                            else -> onRequestPickVideo()
+                                        }
+                                    },
+                                    enabled = !isImportingImages,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .focusProperties { canFocus = false }
+                                ) {
+                                    InsertVideoIcon(
+                                        color = if (videoActionBlocked) {
                                             MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -2505,7 +2641,7 @@ fun BulletNoteRow(
                                     tint = MaterialTheme.colorScheme.primary,
                                     onClick = { redoEdit() }
                                 )
-                                Spacer(modifier = Modifier.width(48.dp))
+                                Spacer(modifier = Modifier.width(24.dp))
                                 EditorActionButton(
                                     symbol = EditorActionSymbol.Collapse,
                                     contentDescription = "收起编辑",
@@ -3073,6 +3209,7 @@ private fun KeywordHintCard(
                     } else {
                         // 默认最多展开 3 行；渲染行内 Markdown 并保留无序列表圆点。
                         val emptyFallback = when {
+                            hintAttachments.any { it.isVideo } -> "[视频]"
                             hintAttachments.size == 1 -> "[图片]"
                             hintAttachments.size > 1 -> "[${hintAttachments.size} 张图片]"
                             else -> " "

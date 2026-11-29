@@ -25,14 +25,25 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 笔记图片附件元信息：
- * - [file]：应用私有目录 note_images/ 下的安全唯一存储文件名（防跨设备同名覆盖与改名重传）；
- * - [name]：可读展示与导出文件名（如 261128-1.jpg 或按末尾 @公园 命名后的 261128-公园1.jpg）。
+ * 笔记媒体附件元信息（图片与视频统一结构，向后兼容旧版纯图片数据）：
+ * - [file]：私有目录（note_images/ 或 note_videos/）下的安全唯一存储文件名；
+ * - [name]：可读展示与导出文件名（如 261128-1.jpg、261128-公园1.mp4）；
+ * - [type]：null 或 "image" 表示图片；"video" 表示视频；
+ * - [cover]：视频封面缩略图文件名（存于 note_images/），用于列表/编辑态秒开；
+ * - [durationMs] / [width] / [height]：视频时长与展示宽高（已考虑旋转角度）。
  */
 data class NoteImageAttachment(
     val file: String = "",
-    val name: String = ""
-)
+    val name: String = "",
+    val type: String? = null,
+    val cover: String? = null,
+    val durationMs: Long? = null,
+    val width: Int? = null,
+    val height: Int? = null
+) {
+    val isVideo: Boolean
+        get() = type == NoteImageStore.ATTACHMENT_TYPE_VIDEO || file.endsWith(".mp4", ignoreCase = true)
+}
 
 /**
  * 飞记本地私有图片存储、朋友圈级压缩、附件命名与解码中心（纯 Android 标准库，零新增第三方依赖）：
@@ -45,6 +56,8 @@ data class NoteImageAttachment(
 object NoteImageStore {
 
     const val SCHEME = "img://"
+    const val ATTACHMENT_TYPE_IMAGE = "image"
+    const val ATTACHMENT_TYPE_VIDEO = "video"
     private const val IMAGE_DIR_NAME = "note_images"
     private const val MOMENTS_NORMAL_LONG_EDGE = 1280
     private const val MOMENTS_TALL_LONG_EDGE = 1600
@@ -56,6 +69,7 @@ object NoteImageStore {
     const val DEFAULT_GC_GRACE_PERIOD_MS = 5 * 60 * 1000L
 
     private val validFilenameRegex = Regex("""^[a-zA-Z0-9_-]{4,64}\.(?:webp|jpg|jpeg|png)$""")
+    private val validVideoFilenameRegex = Regex("""^[a-zA-Z0-9_-]{4,64}\.mp4$""")
     private val localImageMarkdownRegex =
         Regex("""!\[([^\]\n]*)]\(img://([a-zA-Z0-9_-]{4,64}\.(?:webp|jpg|jpeg|png))\)""")
     private val datePrefixFormatter = DateTimeFormatter.ofPattern("yyMMdd", Locale.ROOT)
@@ -84,6 +98,10 @@ object NoteImageStore {
         return validFilenameRegex.matches(filename)
     }
 
+    fun isValidVideoFilename(filename: String): Boolean {
+        return validVideoFilenameRegex.matches(filename)
+    }
+
     /** 解析 `img://<filename>`；仅当文件名严格通过白名单校验时返回文件名，否则返回 null。 */
     fun parseLocalImageFilename(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
@@ -98,41 +116,85 @@ object NoteImageStore {
         return localImageMarkdownRegex.containsMatchIn(content)
     }
 
-    /** 解析数据库字段 attachmentsJson 为合法的图片附件列表。 */
+    /** 解析数据库字段 attachmentsJson 为合法的媒体附件列表（自动执行图文互斥与单视频限制）。 */
     fun parseAttachments(attachmentsJson: String?): List<NoteImageAttachment> {
         if (attachmentsJson.isNullOrBlank()) return emptyList()
         return try {
             val raw: List<NoteImageAttachment>? = gson.fromJson(attachmentsJson, attachmentListType)
             if (raw.isNullOrEmpty()) return emptyList()
-            val result = ArrayList<NoteImageAttachment>(raw.size)
+            val sanitized = ArrayList<NoteImageAttachment>(raw.size)
             for (item in raw) {
                 @Suppress("USELESS_ELVIS")
                 val safeFile = (item.file ?: "").trim()
-                if (!isValidFilename(safeFile)) continue
+                val looksLikeVideo = item.type == ATTACHMENT_TYPE_VIDEO ||
+                    safeFile.endsWith(".mp4", ignoreCase = true)
                 @Suppress("USELESS_ELVIS")
                 val rawName = (item.name ?: "").trim()
                 val safeName = sanitizeDisplayName(rawName).ifBlank { safeFile }
-                result.add(NoteImageAttachment(file = safeFile, name = safeName))
+                if (looksLikeVideo) {
+                    if (!isValidVideoFilename(safeFile)) continue
+                    val safeCover = item.cover?.trim()?.takeIf { isValidFilename(it) }
+                    sanitized.add(
+                        NoteImageAttachment(
+                            file = safeFile,
+                            name = safeName,
+                            type = ATTACHMENT_TYPE_VIDEO,
+                            cover = safeCover,
+                            durationMs = item.durationMs?.takeIf { it > 0L },
+                            width = item.width?.takeIf { it > 0 },
+                            height = item.height?.takeIf { it > 0 }
+                        )
+                    )
+                } else {
+                    if (!isValidFilename(safeFile)) continue
+                    sanitized.add(NoteImageAttachment(file = safeFile, name = safeName))
+                }
             }
-            result
+            enforceMediaExclusivity(sanitized)
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    /** 将图片附件列表编码为紧凑 JSON（空列表返回空字符串）。 */
+    /** 将媒体附件列表编码为紧凑 JSON（空列表返回空字符串；严格保持图文互斥与单视频上限）。 */
     fun encodeAttachments(attachments: List<NoteImageAttachment>): String {
         if (attachments.isEmpty()) return ""
         val sanitized = attachments.mapNotNull { item ->
             val safeFile = item.file.trim()
-            if (!isValidFilename(safeFile)) {
-                null
+            val safeName = sanitizeDisplayName(item.name).ifBlank { safeFile }
+            if (item.isVideo) {
+                if (!isValidVideoFilename(safeFile)) {
+                    null
+                } else {
+                    val safeCover = item.cover?.trim()?.takeIf { isValidFilename(it) }
+                    NoteImageAttachment(
+                        file = safeFile,
+                        name = safeName,
+                        type = ATTACHMENT_TYPE_VIDEO,
+                        cover = safeCover,
+                        durationMs = item.durationMs?.takeIf { it > 0L },
+                        width = item.width?.takeIf { it > 0 },
+                        height = item.height?.takeIf { it > 0 }
+                    )
+                }
             } else {
-                val safeName = sanitizeDisplayName(item.name).ifBlank { safeFile }
-                NoteImageAttachment(file = safeFile, name = safeName)
+                if (!isValidFilename(safeFile)) {
+                    null
+                } else {
+                    NoteImageAttachment(file = safeFile, name = safeName)
+                }
             }
         }
-        return if (sanitized.isEmpty()) "" else gson.toJson(sanitized)
+        val normalized = enforceMediaExclusivity(sanitized)
+        return if (normalized.isEmpty()) "" else gson.toJson(normalized)
+    }
+
+    private fun enforceMediaExclusivity(items: List<NoteImageAttachment>): List<NoteImageAttachment> {
+        if (items.isEmpty()) return emptyList()
+        val images = items.filterNot { it.isVideo }
+        if (images.isNotEmpty()) return images
+        val firstVideo = items.firstOrNull { it.isVideo } ?: return emptyList()
+        return listOf(firstVideo)
     }
 
     /** 清洗可能来自旧版备份或远端同步的 attachmentsJson（兼容 null 与非法项）。 */
@@ -242,12 +304,19 @@ object NoteImageStore {
         return if (changed) renamed else null
     }
 
-    /** 提取多条笔记（含独立附件与历史 Markdown 引用）涉及的全部本地图片存储文件名。 */
+    /** 提取多条笔记（含独立图片附件、视频封面缩略图与历史 Markdown 引用）涉及的全部本地图片存储文件名。 */
     fun extractAllReferencedFilenamesFromNotes(notes: Iterable<NoteEntity>): Set<String> {
         val result = linkedSetOf<String>()
         for (note in notes) {
             for (att in parseAttachments(note.attachmentsJson)) {
-                result.add(att.file)
+                if (att.isVideo) {
+                    val cover = att.cover
+                    if (!cover.isNullOrBlank() && isValidFilename(cover)) {
+                        result.add(cover)
+                    }
+                } else {
+                    result.add(att.file)
+                }
             }
             if (note.content.contains(SCHEME)) {
                 for (match in localImageMarkdownRegex.findAll(note.content)) {
@@ -255,6 +324,19 @@ object NoteImageStore {
                     if (isValidFilename(name)) {
                         result.add(name)
                     }
+                }
+            }
+        }
+        return result
+    }
+
+    /** 提取多条笔记涉及的全部本地视频存储文件名（.mp4）。 */
+    fun extractAllReferencedVideoFilenamesFromNotes(notes: Iterable<NoteEntity>): Set<String> {
+        val result = linkedSetOf<String>()
+        for (note in notes) {
+            for (att in parseAttachments(note.attachmentsJson)) {
+                if (att.isVideo && isValidVideoFilename(att.file)) {
+                    result.add(att.file)
                 }
             }
         }
@@ -403,6 +485,51 @@ object NoteImageStore {
                 filename
             } finally {
                 stagedFile.delete()
+            }
+        }
+    }
+
+    /** 将视频首帧位图压缩并保存到 note_images/ 作为封面缩略图，可选指定已有安全文件名。 */
+    fun saveBitmapAsVideoCover(
+        context: Context,
+        source: Bitmap,
+        preferredFilename: String? = null
+    ): String? {
+        val app = context.applicationContext
+        val dir = getImageDir(app)
+        val longSide = max(source.width, source.height).coerceAtLeast(1)
+        val scaled = if (longSide > 960) {
+            val scale = 960f / longSide.toFloat()
+            val targetW = (source.width * scale).roundToInt().coerceAtLeast(1)
+            val targetH = (source.height * scale).roundToInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(source, targetW, targetH, true)
+        } else {
+            source
+        }
+        val filename = preferredFilename?.takeIf { isValidFilename(it) }
+            ?: generateUniquePrefixedJpegFilename(dir, "vc_")
+        val targetFile = File(dir, filename)
+        val tempFile = File(dir, "$filename.tmp")
+        return try {
+            FileOutputStream(tempFile).use { fos ->
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 80, fos)) {
+                    error("封面压缩失败")
+                }
+                fos.fd.sync()
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            evictCacheForFilename(filename)
+            notifyImagesUpdated()
+            filename
+        } catch (_: Throwable) {
+            tempFile.delete()
+            null
+        } finally {
+            if (scaled !== source && !scaled.isRecycled) {
+                scaled.recycle()
             }
         }
     }
@@ -715,6 +842,10 @@ object NoteImageStore {
     }
 
     private fun generateUniqueJpegFilename(dir: File): String {
+        return generateUniquePrefixedJpegFilename(dir, "")
+    }
+
+    private fun generateUniquePrefixedJpegFilename(dir: File, prefix: String): String {
         repeat(8) {
             val bytes = ByteArray(8)
             secureRandom.nextBytes(bytes)
@@ -725,11 +856,11 @@ object NoteImageStore {
                     append("0123456789abcdef"[v and 0x0F])
                 }
             }
-            val candidate = "$hex.jpg"
+            val candidate = "$prefix$hex.jpg"
             if (!File(dir, candidate).exists()) {
                 return candidate
             }
         }
-        return "img_${System.currentTimeMillis()}.jpg"
+        return "${prefix}img_${System.currentTimeMillis()}.jpg"
     }
 }
