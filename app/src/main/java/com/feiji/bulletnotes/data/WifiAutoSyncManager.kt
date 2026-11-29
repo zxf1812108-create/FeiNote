@@ -14,6 +14,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
@@ -26,6 +28,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -51,7 +54,11 @@ object WifiAutoSyncManager {
     private const val UNICAST_REPLY_COOLDOWN_MS = 2_000L
     private const val TCP_CONNECT_TIMEOUT_MS = 4_000
     private const val TCP_READ_TIMEOUT_MS = 15_000
+    private const val TCP_IMAGE_TIMEOUT_MS = 25_000
     private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
+    private const val MAX_IMAGES_PER_SESSION = 40
+    private const val IMAGE_FRAME_TYPE_DATA: Byte = 1
+    private const val IMAGE_FRAME_TYPE_DONE: Byte = 2
     private const val GROUP_HMAC_DOMAIN = "feiji-wifi-sync-group-v1"
 
     private val gson = Gson()
@@ -69,7 +76,7 @@ object WifiAutoSyncManager {
     @Volatile private var activeNoteDao: NoteDao? = null
     @Volatile private var activeWithDbLock: (suspend (suspend () -> Unit) -> Unit)? = null
     @Volatile private var activeIsEditingProvider: (() -> Boolean)? = null
-    @Volatile private var activeOnSyncApplied: ((notesChanged: Boolean, settingsChanged: Boolean) -> Unit)? = null
+    @Volatile private var activeOnSyncApplied: ((notesChanged: Boolean, settingsChanged: Boolean, imagesChanged: Boolean) -> Unit)? = null
 
     @Volatile private var activeDeviceId: String = ""
     @Volatile private var activeEncryptionPassword: String = ""
@@ -96,7 +103,9 @@ object WifiAutoSyncManager {
         val deferred: Boolean = false,
         val notes: List<NoteEntity>? = null,
         val tombstones: List<DeletedNoteTombstone>? = null,
-        val settings: SyncMergeEngine.SyncableSettings? = null
+        val settings: SyncMergeEngine.SyncableSettings? = null,
+        val imageSyncCapable: Boolean = false,
+        val availableImages: List<String>? = null
     )
 
     fun start(
@@ -104,7 +113,7 @@ object WifiAutoSyncManager {
         noteDao: NoteDao,
         withDbLock: suspend (suspend () -> Unit) -> Unit,
         isEditingProvider: () -> Boolean,
-        onSyncApplied: (notesChanged: Boolean, settingsChanged: Boolean) -> Unit
+        onSyncApplied: (notesChanged: Boolean, settingsChanged: Boolean, imagesChanged: Boolean) -> Unit
     ) {
         val app = context.applicationContext
         val config = WebDavBackupManager.getConfig(app)
@@ -443,7 +452,7 @@ object WifiAutoSyncManager {
                 }
 
                 var outcome = SyncMergeEngine.MergeResult()
-                var responseBytes: ByteArray? = null
+                var imagesReceived = 0
 
                 syncMutex.withLock {
                     if (!running.get()) return
@@ -454,26 +463,54 @@ object WifiAutoSyncManager {
                             nonce = reqPacket.nonce,
                             deferred = true
                         )
-                        responseBytes = BackupManager.encryptBackupBytes(
+                        val deferBytes = BackupManager.encryptBackupBytes(
                             gson.toJson(deferResp).toByteArray(Charsets.UTF_8),
                             password
                         )
+                        writeFrame(output, deferBytes)
                         return@withLock
                     }
                     outcome = mergeIncomingPacket(reqPacket)
                     val postMergePacket = buildLocalPacket(reqPacket.nonce)
-                    responseBytes = BackupManager.encryptBackupBytes(
+                    val responseBytes = BackupManager.encryptBackupBytes(
                         gson.toJson(postMergePacket).toByteArray(Charsets.UTF_8),
                         password
                     )
+                    writeFrame(output, responseBytes)
+
+                    val ctx = appContext
+                    if (ctx != null && reqPacket.imageSyncCapable) {
+                        sock.soTimeout = TCP_IMAGE_TIMEOUT_MS
+                        // 阶段 2A：接收发起端补发来的本机缺失图片
+                        imagesReceived = readEncryptedImageBatch(
+                            input = input,
+                            password = password,
+                            expectedNonce = reqPacket.nonce,
+                            context = ctx
+                        )
+                        // 阶段 2B：向发起端发送本机已有而对方缺失的被引用图片
+                        val peerAvailable = reqPacket.availableImages.orEmpty().toSet()
+                        val localAvailable = postMergePacket.availableImages.orEmpty()
+                        val toSend = localAvailable.filter { it !in peerAvailable }
+                        sendEncryptedImageBatch(
+                            output = output,
+                            password = password,
+                            nonce = reqPacket.nonce,
+                            context = ctx,
+                            filenamesToSend = toSend
+                        )
+                    }
+
                     stateDirty.set(true)
                     refreshStateHashLocked()
                 }
 
-                responseBytes?.let { writeFrame(output, it) }
-
-                if (outcome.notesChanged || outcome.settingsChanged) {
-                    activeOnSyncApplied?.invoke(outcome.notesChanged, outcome.settingsChanged)
+                if (outcome.notesChanged || outcome.settingsChanged || imagesReceived > 0) {
+                    activeOnSyncApplied?.invoke(
+                        outcome.notesChanged,
+                        outcome.settingsChanged,
+                        imagesReceived > 0
+                    )
                 }
             } catch (e: Exception) {
                 Log.d(TAG, "Handle incoming TCP sync ended: ${e.message}")
@@ -486,6 +523,7 @@ object WifiAutoSyncManager {
         if (!running.get() || password.isEmpty()) return
 
         var outcome = SyncMergeEngine.MergeResult()
+        var imagesReceived = 0
         var syncedOk = false
 
         syncMutex.withLock {
@@ -515,6 +553,30 @@ object WifiAutoSyncManager {
 
                     if (activeIsEditingProvider?.invoke() == true) return@use
                     outcome = mergeIncomingPacket(respPacket)
+
+                    val ctx = appContext
+                    if (ctx != null && respPacket.imageSyncCapable) {
+                        sock.soTimeout = TCP_IMAGE_TIMEOUT_MS
+                        // 阶段 2A：向响应端发送本机已有而对方缺失的被引用图片
+                        val peerAvailable = respPacket.availableImages.orEmpty().toSet()
+                        val localAvailableAfterMerge = listLocalAvailableImagesSnapshot(ctx)
+                        val toSend = localAvailableAfterMerge.filter { it !in peerAvailable }
+                        sendEncryptedImageBatch(
+                            output = output,
+                            password = password,
+                            nonce = nonce,
+                            context = ctx,
+                            filenamesToSend = toSend
+                        )
+                        // 阶段 2B：接收响应端补发来的本机缺失图片
+                        imagesReceived = readEncryptedImageBatch(
+                            input = input,
+                            password = password,
+                            expectedNonce = nonce,
+                            context = ctx
+                        )
+                    }
+
                     stateDirty.set(true)
                     refreshStateHashLocked()
                     syncedOk = true
@@ -524,8 +586,12 @@ object WifiAutoSyncManager {
             }
         }
 
-        if (syncedOk && (outcome.notesChanged || outcome.settingsChanged)) {
-            activeOnSyncApplied?.invoke(outcome.notesChanged, outcome.settingsChanged)
+        if (syncedOk && (outcome.notesChanged || outcome.settingsChanged || imagesReceived > 0)) {
+            activeOnSyncApplied?.invoke(
+                outcome.notesChanged,
+                outcome.settingsChanged,
+                imagesReceived > 0
+            )
         }
     }
 
@@ -543,7 +609,93 @@ object WifiAutoSyncManager {
         output.flush()
     }
 
+    private fun sendEncryptedImageBatch(
+        output: DataOutputStream,
+        password: String,
+        nonce: String,
+        context: Context,
+        filenamesToSend: List<String>
+    ) {
+        var sentCount = 0
+        for (filename in filenamesToSend) {
+            if (sentCount >= MAX_IMAGES_PER_SESSION) break
+            val rawBytes = NoteImageStore.readImageBytesForSync(context, filename) ?: continue
+            val plainFrame = encodeImageDataFrame(nonce, filename, rawBytes)
+            val encrypted = BackupManager.encryptBackupBytes(plainFrame, password)
+            if (encrypted.size > MAX_FRAME_BYTES) continue
+            writeFrame(output, encrypted)
+            sentCount++
+        }
+        val donePlain = encodeImageDoneFrame(nonce)
+        val encryptedDone = BackupManager.encryptBackupBytes(donePlain, password)
+        writeFrame(output, encryptedDone)
+    }
+
+    private fun readEncryptedImageBatch(
+        input: DataInputStream,
+        password: String,
+        expectedNonce: String,
+        context: Context
+    ): Int {
+        var savedCount = 0
+        repeat(MAX_IMAGES_PER_SESSION + 2) {
+            val encFrame = runCatching { readFrame(input) }.getOrNull() ?: return savedCount
+            val plainFrame = BackupManager.decryptRawBytes(encFrame, password) ?: return savedCount
+            val dis = DataInputStream(ByteArrayInputStream(plainFrame))
+            val frameType = runCatching { dis.readByte() }.getOrNull() ?: return savedCount
+            val frameNonce = runCatching { dis.readUTF() }.getOrNull() ?: return savedCount
+            if (frameNonce != expectedNonce) return savedCount
+
+            when (frameType) {
+                IMAGE_FRAME_TYPE_DONE -> return savedCount
+                IMAGE_FRAME_TYPE_DATA -> {
+                    val filename = runCatching { dis.readUTF() }.getOrNull() ?: return savedCount
+                    val byteLen = runCatching { dis.readInt() }.getOrNull() ?: return savedCount
+                    if (byteLen !in 1..NoteImageStore.MAX_SYNC_IMAGE_BYTES) return savedCount
+                    val imageBytes = ByteArray(byteLen)
+                    if (runCatching { dis.readFully(imageBytes) }.isFailure) return savedCount
+                    if (NoteImageStore.saveSyncedImageBytes(context, filename, imageBytes)) {
+                        savedCount++
+                    }
+                }
+                else -> return savedCount
+            }
+        }
+        return savedCount
+    }
+
+    private fun encodeImageDataFrame(nonce: String, filename: String, imageBytes: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream(64 + filename.length + imageBytes.size)
+        DataOutputStream(baos).use { dos ->
+            dos.writeByte(IMAGE_FRAME_TYPE_DATA.toInt())
+            dos.writeUTF(nonce)
+            dos.writeUTF(filename)
+            dos.writeInt(imageBytes.size)
+            dos.write(imageBytes)
+        }
+        return baos.toByteArray()
+    }
+
+    private fun encodeImageDoneFrame(nonce: String): ByteArray {
+        val baos = ByteArrayOutputStream(32 + nonce.length)
+        DataOutputStream(baos).use { dos ->
+            dos.writeByte(IMAGE_FRAME_TYPE_DONE.toInt())
+            dos.writeUTF(nonce)
+        }
+        return baos.toByteArray()
+    }
+
     // ==================== 数据快照、摘要与统一双向合并 ====================
+
+    private suspend fun listLocalAvailableImagesSnapshot(ctx: Context): List<String> {
+        val dao = activeNoteDao ?: return emptyList()
+        val withDbLock = activeWithDbLock ?: return emptyList()
+        var contents: List<String> = emptyList()
+        withDbLock {
+            contents = dao.getAllNotesForBackup().map { it.content }
+        }
+        return NoteImageStore.listExistingReferencedImages(ctx, contents)
+    }
 
     private suspend fun buildLocalPacket(nonce: String): WifiSyncPacket {
         val ctx = appContext ?: error("Context unavailable")
@@ -561,6 +713,8 @@ object WifiAutoSyncManager {
             settings = SyncMergeEngine.readLocalSyncableSettings(ctx)
         }
 
+        val availableImages = NoteImageStore.listExistingReferencedImages(ctx, notes.map { it.content })
+
         return WifiSyncPacket(
             v = PROTOCOL_VERSION,
             deviceId = activeDeviceId,
@@ -568,7 +722,9 @@ object WifiAutoSyncManager {
             deferred = false,
             notes = notes,
             tombstones = tombstones,
-            settings = settings
+            settings = settings,
+            imageSyncCapable = true,
+            availableImages = availableImages
         )
     }
 
@@ -607,16 +763,33 @@ object WifiAutoSyncManager {
         val dao = activeNoteDao ?: return ""
         val withDbLock = activeWithDbLock ?: return ""
         var hash = ""
+        var noteContents: List<String> = emptyList()
         withDbLock {
             val cutoff = System.currentTimeMillis() - SyncMergeEngine.TOMBSTONE_RETENTION_MS
             val notes = dao.getAllNotesForBackup()
             val tombstones = dao.getAllTombstones().filter { it.syncId.isNotBlank() && it.deletedAt >= cutoff }
             val settings = SyncMergeEngine.readLocalSyncableSettings(ctx)
             hash = SyncMergeEngine.computeFullStateHash(notes, tombstones, settings)
+            noteContents = notes.map { it.content }
+        }
+        val availableImages = NoteImageStore.listExistingReferencedImages(ctx, noteContents)
+        if (availableImages.isNotEmpty()) {
+            hash = sha256Hex("$hash|imgs:${availableImages.joinToString(",")}")
         }
         cachedStateHash = hash
         stateDirty.set(false)
         return hash
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            sb.append("0123456789abcdef"[v ushr 4])
+            sb.append("0123456789abcdef"[v and 0x0F])
+        }
+        return sb.toString()
     }
 
     private fun computeGroupHash(password: String): String {

@@ -351,7 +351,31 @@ object BackupManager {
         return gson.toJson(envelope).toByteArray(Charsets.UTF_8)
     }
 
+    /** 解密由 encryptBackupBytes 生成的加密外壳并返回原始明文字节，供同 Wi-Fi 图片增量同步使用。 */
+    fun decryptRawBytes(bytes: ByteArray, password: String): ByteArray? {
+        if (password.isEmpty()) return null
+        return try {
+            val rawText = bytes.toString(Charsets.UTF_8)
+            val parsedRoot = JsonParser.parseString(rawText)
+            if (!parsedRoot.isJsonObject || parsedRoot.asJsonObject.get("feiji_encrypted")?.asBoolean != true) {
+                return null
+            }
+            val envelope = gson.fromJson(parsedRoot, EncryptedBackupEnvelope::class.java)
+                ?: return null
+            if (envelope.salt.isBlank() || envelope.iv.isBlank() || envelope.data.isBlank()) {
+                return null
+            }
+            decryptEnvelopeBytes(envelope, password)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun decryptEnvelope(envelope: EncryptedBackupEnvelope, password: String): String {
+        return decryptEnvelopeBytes(envelope, password).toString(Charsets.UTF_8)
+    }
+
+    private fun decryptEnvelopeBytes(envelope: EncryptedBackupEnvelope, password: String): ByteArray {
         val salt = Base64.decode(envelope.salt, Base64.DEFAULT)
         val iv = Base64.decode(envelope.iv, Base64.DEFAULT)
         val cipherBytes = Base64.decode(envelope.data, Base64.DEFAULT)
@@ -362,12 +386,11 @@ object BackupManager {
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(ENC_GCM_TAG_BITS, iv))
         val decryptedBytes = cipher.doFinal(cipherBytes)
 
-        val plainBytes = if (envelope.gzip) {
+        return if (envelope.gzip) {
             GZIPInputStream(ByteArrayInputStream(decryptedBytes)).use { it.readBytes() }
         } else {
             decryptedBytes
         }
-        return plainBytes.toString(Charsets.UTF_8)
     }
 
     private fun deriveAesKey(password: String, salt: ByteArray, iterations: Int): ByteArray {

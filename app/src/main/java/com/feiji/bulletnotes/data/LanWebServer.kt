@@ -491,6 +491,29 @@ object LanWebServer {
             return
         }
 
+        // 3.5 读取本地私有图片（严格校验安全文件名，需通过局域网会话鉴权）
+        if (method == "GET" && path.startsWith("/api/images/")) {
+            val filename = path.removePrefix("/api/images/")
+            val imageFile = NoteImageStore.resolveSafeImageFile(appContext, filename)
+            if (imageFile == null || !imageFile.isFile) {
+                writeJson(sock, 404, mapOf("error" to "图片不存在"))
+                return
+            }
+            val bytes = runCatching { imageFile.readBytes() }.getOrNull()
+            if (bytes == null || bytes.isEmpty()) {
+                writeJson(sock, 404, mapOf("error" to "图片读取失败"))
+                return
+            }
+            writeResponse(
+                sock = sock,
+                status = 200,
+                contentType = NoteImageStore.mimeTypeForFilename(filename),
+                body = bytes,
+                cacheControl = "private, max-age=3600"
+            )
+            return
+        }
+
         // 4. 元数据（日历笔记日期圆点、回收站数量、记忆曲线参数、最早五角星日期、手机主题偏好）
         if (method == "GET" && path == "/api/meta") {
             enforceTrashLimit(appContext, noteDao)
@@ -1231,7 +1254,8 @@ object LanWebServer {
         status: Int,
         contentType: String,
         body: ByteArray,
-        extraHeaders: List<String> = emptyList()
+        extraHeaders: List<String> = emptyList(),
+        cacheControl: String = "no-store"
     ) {
         val reason = when (status) {
             200 -> "OK"
@@ -1248,7 +1272,7 @@ object LanWebServer {
             append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
             append("Content-Length: ").append(body.size).append("\r\n")
-            append("Cache-Control: no-store\r\n")
+            append("Cache-Control: ").append(cacheControl).append("\r\n")
             append("X-Content-Type-Options: nosniff\r\n")
             append("X-Frame-Options: DENY\r\n")
             append("Connection: close\r\n")

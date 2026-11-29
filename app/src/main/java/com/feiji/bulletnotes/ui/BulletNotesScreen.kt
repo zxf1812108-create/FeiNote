@@ -135,11 +135,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.net.Uri
 import com.feiji.bulletnotes.alarm.NoteAlarmScheduler
 import com.feiji.bulletnotes.data.BulletType
 import com.feiji.bulletnotes.data.KeywordHintEngine
 import com.feiji.bulletnotes.data.KeywordHintIndex
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LightOnlineGreen
@@ -214,6 +216,17 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
     var noteToChangeDate by remember { mutableStateOf<NoteEntity?>(null) }
     var noteToReview by remember { mutableStateOf<NoteEntity?>(null) }
     var noteForAlarm by remember { mutableStateOf<NoteEntity?>(null) }
+    var previewImageFilename by remember { mutableStateOf<String?>(null) }
+    var pendingImagePickCallback by remember { mutableStateOf<((List<Uri>) -> Unit)?>(null) }
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        val callback = pendingImagePickCallback
+        pendingImagePickCallback = null
+        if (uris.isNotEmpty() && callback != null) {
+            callback(uris)
+        }
+    }
     var showExactAlarmPermissionDialog by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     // 多行笔记单击在单行收起与展开浏览态间切换，长按原地松手进入编辑模式。
@@ -1152,6 +1165,21 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                     if (!isSearchMode) {
                                         noteForAlarm = note
                                     }
+                                },
+                                onImageClick = { filename ->
+                                    previewImageFilename = filename
+                                },
+                                onRequestPickImages = { onPicked ->
+                                    pendingImagePickCallback = onPicked
+                                    runCatching {
+                                        imagePickerLauncher.launch("image/*")
+                                    }.onFailure {
+                                        pendingImagePickCallback = null
+                                        viewModel.showMessage("无法打开系统图片选择器")
+                                    }
+                                },
+                                onImageImportError = { msg ->
+                                    viewModel.showMessage(msg)
                                 }
                             )
                         }
@@ -1474,6 +1502,13 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
             }
         )
     }
+
+    previewImageFilename?.let { filename ->
+        FullscreenImagePreviewDialog(
+            filename = filename,
+            onDismiss = { previewImageFilename = null }
+        )
+    }
 }
 
 private const val NOTE_LONG_PRESS_TIMEOUT_MS = 350L
@@ -1649,21 +1684,27 @@ fun BulletNoteRow(
     onHintContentChange: (Long, String) -> Unit,
     onHintEditFinished: (Long) -> Unit,
     allowAlarm: Boolean = true,
-    onAlarmClick: () -> Unit
+    onAlarmClick: () -> Unit,
+    onImageClick: (String) -> Unit,
+    onRequestPickImages: (onPicked: (List<Uri>) -> Unit) -> Unit,
+    onImageImportError: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val rowCoroutineScope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var isImportingImages by remember(note.id, isEditing) { mutableStateOf(false) }
 
     var textLayout by remember {
         mutableStateOf<TextLayoutResult?>(null)
     }
     // 记录实际排版后的第一行高度，项目符号据此动态垂直居中，避免固定 dp 偏移。
     var firstLineHeightPx by remember(note.id) { mutableStateOf(0f) }
-    // 记录单行预览时是否发生视觉截断（超宽折行），与显式换行共同判定是否为多行笔记。
+    // 记录单行预览时是否发生视觉截断（超宽折行），与显式换行、含本地图片共同判定为可展开笔记。
     var isFirstLineEllipsized by remember(note.id, note.content) { mutableStateOf(false) }
     val hasMoreParagraphs = note.content.contains('\n')
-    val isCollapsedMultiLine = !isExpanded && (hasMoreParagraphs || isFirstLineEllipsized)
+    val hasLocalImage = remember(note.content) { NoteImageStore.containsLocalImage(note.content) }
+    val isCollapsedMultiLine = !isExpanded && (hasMoreParagraphs || isFirstLineEllipsized || hasLocalImage)
     var isLongPressReady by remember(note.id, isEditing) { mutableStateOf(false) }
     var textFieldCoordinates by remember {
         mutableStateOf<LayoutCoordinates?>(null)
@@ -1732,6 +1773,53 @@ fun BulletNoteRow(
         val next = redoHistory.removeAt(redoHistory.lastIndex)
         editValue = TextFieldValue(next, selection = TextRange(next.length))
         onContentChange(next)
+    }
+
+    fun insertImagesAtCursor(uris: List<Uri>) {
+        if (uris.isEmpty() || isImportingImages) return
+        isImportingImages = true
+        rowCoroutineScope.launch {
+            try {
+                val importedNames = ArrayList<String>(uris.size)
+                var failedCount = 0
+                for (uri in uris) {
+                    val result = NoteImageStore.importImage(context, uri)
+                    val filename = result.getOrNull()
+                    if (filename != null) {
+                        importedNames.add(filename)
+                    } else {
+                        failedCount++
+                    }
+                }
+                if (importedNames.isNotEmpty()) {
+                    val current = editValue
+                    val text = current.text
+                    val start = minOf(current.selection.start, current.selection.end).coerceIn(0, text.length)
+                    val end = maxOf(current.selection.start, current.selection.end).coerceIn(start, text.length)
+                    val before = text.substring(0, start)
+                    val after = text.substring(end)
+                    val imageLines = importedNames.joinToString("\n") { "![](${NoteImageStore.SCHEME}$it)" }
+                    val prefix = if (before.isNotEmpty() && !before.endsWith('\n')) "\n" else ""
+                    val suffix = if (after.isNotEmpty() && !after.startsWith('\n')) "\n" else ""
+                    val updatedText = before + prefix + imageLines + suffix + after
+                    val newCursor = (before.length + prefix.length + imageLines.length).coerceIn(0, updatedText.length)
+
+                    undoHistory.add(text)
+                    if (undoHistory.size > 100) undoHistory.removeAt(0)
+                    redoHistory.clear()
+                    editValue = TextFieldValue(updatedText, selection = TextRange(newCursor))
+                    onContentChange(updatedText)
+                    runCatching { focusRequester.requestFocus() }
+                }
+                if (failedCount > 0) {
+                    onImageImportError(
+                        if (importedNames.isEmpty()) "图片导入失败，请重试" else "有 $failedCount 张图片导入失败"
+                    )
+                }
+            } finally {
+                isImportingImages = false
+            }
+        }
     }
 
     // 关键字即时提示卡片状态（仅绑定到当前笔记的本次编辑会话）
@@ -1958,14 +2046,22 @@ fun BulletNoteRow(
                                     onTap = { tapLocalOffset ->
                                         val expanded = latestIsExpanded.value
                                         if (expanded) {
-                                            val url = latestHitTester.value.findLinkAt(
+                                            val clickedImage = latestHitTester.value.findImageAt(
                                                 dragCoordinates,
                                                 tapLocalOffset
                                             )
-                                            if (url != null) {
-                                                openSafeMarkdownUrl(context, url)
+                                            if (clickedImage != null) {
+                                                onImageClick(clickedImage)
                                             } else {
-                                                onToggleExpand(false)
+                                                val url = latestHitTester.value.findLinkAt(
+                                                    dragCoordinates,
+                                                    tapLocalOffset
+                                                )
+                                                if (url != null) {
+                                                    openSafeMarkdownUrl(context, url)
+                                                } else {
+                                                    onToggleExpand(false)
+                                                }
                                             }
                                         } else if (latestIsCollapsedMultiLine.value) {
                                             onToggleExpand(true)
@@ -2171,7 +2267,27 @@ fun BulletNoteRow(
                                         }
                                     }
 
-                                    // 闹钟、撤销、恢复靠右排布，与最右侧的收起按钮之间空出一个按钮宽度（48.dp）。
+                                    // 闹钟右侧紧邻插入图片按钮，随后为撤销、恢复，与最右侧收起按钮之间空出一个按钮宽度（48.dp）。
+                                    IconButton(
+                                        onClick = {
+                                            onRequestPickImages { uris ->
+                                                insertImagesAtCursor(uris)
+                                            }
+                                        },
+                                        enabled = !isImportingImages,
+                                        modifier = Modifier.focusProperties { canFocus = false }
+                                    ) {
+                                        InsertImageIcon(
+                                            color = if (isImportingImages) {
+                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            strokeWidthDp = 1.8f,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+
                                     EditorActionButton(
                                         symbol = EditorActionSymbol.Undo,
                                         contentDescription = "撤销",
@@ -2314,7 +2430,8 @@ fun BulletNoteRow(
                 },
                 onCollapseHintEdit = {
                     finishHintCardEditing(restoreMainFocus = true)
-                }
+                },
+                onImageClick = onImageClick
             )
         }
     }
@@ -2391,7 +2508,8 @@ private fun KeywordHintCard(
     onEnterEdit: () -> Unit,
     onContentChange: (String) -> Unit,
     onTaskToggle: (String) -> Unit,
-    onCollapseHintEdit: () -> Unit
+    onCollapseHintEdit: () -> Unit,
+    onImageClick: (String) -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -2405,7 +2523,8 @@ private fun KeywordHintCard(
 
     val lines = remember(hintNote.content) { hintNote.content.split('\n') }
     val hasMoreThan3Paragraphs = lines.size > 3
-    val isTruncatedPreview = !isExpanded && (hasMoreThan3Paragraphs || isPreviewOverflow)
+    val hasLocalImage = remember(hintNote.content) { NoteImageStore.containsLocalImage(hintNote.content) }
+    val isTruncatedPreview = !isExpanded && (hasMoreThan3Paragraphs || isPreviewOverflow || hasLocalImage)
 
     val firstLineHeightDp = with(density) { firstLineHeightPx.toDp() }
     val bulletVerticalOffset = if (firstLineHeightPx > 0f) {
@@ -2651,14 +2770,22 @@ private fun KeywordHintCard(
                                     },
                                     onTap = { tapLocalOffset ->
                                         if (latestHintExpanded.value) {
-                                            val url = latestHintHitTester.value.findLinkAt(
+                                            val clickedImage = latestHintHitTester.value.findImageAt(
                                                 hintContentCoords,
                                                 tapLocalOffset
                                             )
-                                            if (url != null) {
-                                                openSafeMarkdownUrl(context, url)
+                                            if (clickedImage != null) {
+                                                onImageClick(clickedImage)
                                             } else {
-                                                onToggleExpand(false)
+                                                val url = latestHintHitTester.value.findLinkAt(
+                                                    hintContentCoords,
+                                                    tapLocalOffset
+                                                )
+                                                if (url != null) {
+                                                    openSafeMarkdownUrl(context, url)
+                                                } else {
+                                                    onToggleExpand(false)
+                                                }
                                             }
                                         } else if (latestHintTruncated.value) {
                                             onToggleExpand(true)
@@ -3052,6 +3179,43 @@ private fun AlarmClockIcon(
             strokeWidth = sw * 0.9f,
             cap = StrokeCap.Round
         )
+    }
+}
+
+/** 极简线性插入图片图标，统一采用 24x24 坐标系与闹钟及其他矢量按钮保持风格一致。 */
+@Composable
+private fun InsertImageIcon(
+    color: Color,
+    strokeWidthDp: Float = 1.8f,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val scale = size.width / 24f
+        val sw = strokeWidthDp.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val inset = 3.2f * scale
+        val boxSide = 17.6f * scale
+
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(inset, inset),
+            size = androidx.compose.ui.geometry.Size(boxSide, boxSide),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.2f * scale, 3.2f * scale),
+            style = stroke
+        )
+        drawCircle(
+            color = color,
+            radius = 1.55f * scale,
+            center = Offset(8.6f * scale, 8.8f * scale)
+        )
+        val mountain = Path().apply {
+            moveTo(4.2f * scale, 18.2f * scale)
+            lineTo(9.8f * scale, 12.6f * scale)
+            lineTo(13.6f * scale, 16.2f * scale)
+            lineTo(16.2f * scale, 13.6f * scale)
+            lineTo(20.0f * scale, 17.6f * scale)
+        }
+        drawPath(path = mountain, color = color, style = stroke)
     }
 }
 

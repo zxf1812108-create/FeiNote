@@ -95,6 +95,13 @@ object MarkdownParser {
             override val rawEnd: Int
         ) : MarkdownBlock()
 
+        data class Image(
+            val alt: String,
+            val filename: String,
+            override val rawStart: Int,
+            override val rawEnd: Int
+        ) : MarkdownBlock()
+
         data class Paragraph(
             val inline: ParsedInline,
             override val rawStart: Int,
@@ -120,6 +127,7 @@ object MarkdownParser {
     private val unorderedItemRegex = Regex("""^([ \t]*)[-*+][ \t]+(.*)$""")
     private val orderedItemRegex = Regex("""^([ \t]*)(\d+\.)[ \t]+(.*)$""")
     private val quoteRegex = Regex("""^[ \t]*>[ \t]?(.*)$""")
+    private val localImageRegex = Regex("""!\[([^\]\n]*)]\(img://([a-zA-Z0-9_-]{4,64}\.(?:webp|jpg|jpeg|png))\)""")
 
     private fun splitRawLines(source: String): List<RawLine> {
         if (source.isEmpty()) return emptyList()
@@ -310,12 +318,63 @@ object MarkdownParser {
                 continue
             }
 
-            // 9. 普通段落行
-            val inline = parseInline(source, line.start, line.end)
-            blocks.add(MarkdownBlock.Paragraph(inline, line.start, line.end))
+            // 9. 普通段落行（若包含本地 img:// 图片，则拆分为段落与图片块以便展开浏览态直接渲染图片）
+            if (text.contains(NoteImageStore.SCHEME)) {
+                appendParagraphOrLocalImageBlocks(source, line, blocks)
+            } else {
+                val inline = parseInline(source, line.start, line.end)
+                blocks.add(MarkdownBlock.Paragraph(inline, line.start, line.end))
+            }
             idx++
         }
         return blocks
+    }
+
+    private fun appendParagraphOrLocalImageBlocks(
+        source: String,
+        line: RawLine,
+        blocks: MutableList<MarkdownBlock>
+    ) {
+        val matches = localImageRegex.findAll(line.text).toList()
+        if (matches.isEmpty()) {
+            val inline = parseInline(source, line.start, line.end)
+            blocks.add(MarkdownBlock.Paragraph(inline, line.start, line.end))
+            return
+        }
+
+        var cursor = 0
+        for (match in matches) {
+            val matchStart = match.range.first
+            val matchEnd = match.range.last + 1
+            if (matchStart > cursor) {
+                val beforeSlice = line.text.substring(cursor, matchStart)
+                if (beforeSlice.isNotBlank()) {
+                    val segStart = line.start + cursor
+                    val segEnd = line.start + matchStart
+                    blocks.add(MarkdownBlock.Paragraph(parseInline(source, segStart, segEnd), segStart, segEnd))
+                }
+            }
+            val alt = match.groupValues[1].trim()
+            val filename = match.groupValues[2]
+            if (NoteImageStore.isValidFilename(filename)) {
+                blocks.add(
+                    MarkdownBlock.Image(
+                        alt = alt,
+                        filename = filename,
+                        rawStart = line.start + matchStart,
+                        rawEnd = line.start + matchEnd
+                    )
+                )
+            }
+            cursor = matchEnd
+        }
+        if (cursor < line.text.length) {
+            val tailSlice = line.text.substring(cursor)
+            if (tailSlice.isNotBlank()) {
+                val segStart = line.start + cursor
+                blocks.add(MarkdownBlock.Paragraph(parseInline(source, segStart, line.end), segStart, line.end))
+            }
+        }
     }
 
     /**
@@ -582,6 +641,11 @@ object MarkdownParser {
                 is MarkdownBlock.OrderedListItem -> sb.append(b.inline.displayText)
                 is MarkdownBlock.TaskListItem -> sb.append(b.inline.displayText)
                 is MarkdownBlock.HorizontalRule -> Unit
+                is MarkdownBlock.Image -> {
+                    if (b.alt.isNotBlank()) {
+                        sb.append(b.alt)
+                    }
+                }
                 is MarkdownBlock.Paragraph -> sb.append(b.inline.displayText)
                 is MarkdownBlock.BlankLine -> Unit
             }
@@ -647,13 +711,14 @@ object MarkdownParser {
                     }
                 }
 
-                // 3. 图片语法 ![alt](url) -> 不自动拉取外链图，安全渲染为可点击链接标签
+                // 3. 图片语法 ![alt](url) -> 本地 img:// 渲染为轻量占位标签，外链不自动拉取仅作安全链接标签
                 if (ch == '!' && i + 1 < to && source[i + 1] == '[') {
                     val linkMatch = matchLink(source, i + 1, to)
                     if (linkMatch != null) {
                         val altText = source.substring(linkMatch.labelStart, linkMatch.labelEnd).trim()
+                        val isLocalImg = NoteImageStore.parseLocalImageFilename(linkMatch.url) != null
                         val shown = if (altText.isNotEmpty()) "[图片: $altText]" else "[图片]"
-                        val safeUrl = linkMatch.url.takeIf { isSafeUrl(it) }
+                        val safeUrl = if (isLocalImg) null else linkMatch.url.takeIf { isSafeUrl(it) }
                         val runStart = display.length
                         for (cIdx in shown.indices) {
                             display.append(shown[cIdx])

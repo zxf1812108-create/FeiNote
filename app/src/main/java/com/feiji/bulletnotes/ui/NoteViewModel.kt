@@ -17,6 +17,7 @@ import com.feiji.bulletnotes.data.MarkdownParser
 import com.feiji.bulletnotes.data.MemoryCurveConfig
 import com.feiji.bulletnotes.data.MemoryCurvePreferences
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.WebDavBackupManager
@@ -253,8 +254,13 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 noteDao = noteDao,
                 withDbLock = { block -> contentWriteMutex.withLock { block() } },
                 isEditingProvider = { _editingNoteId.value != null },
-                onSyncApplied = { notesChanged, settingsChanged ->
-                    handleRemoteSyncApplied(notesChanged, settingsChanged, fromWifi = true)
+                onSyncApplied = { notesChanged, settingsChanged, imagesChanged ->
+                    handleRemoteSyncApplied(
+                        notesChanged = notesChanged,
+                        settingsChanged = settingsChanged,
+                        fromWifi = true,
+                        imagesChanged = imagesChanged
+                    )
                 }
             )
         } else {
@@ -333,7 +339,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleRemoteSyncApplied(
         notesChanged: Boolean,
         settingsChanged: Boolean,
-        fromWifi: Boolean
+        fromWifi: Boolean,
+        imagesChanged: Boolean = false
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
@@ -376,9 +383,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 if (_todayBackupPrompt.value == null) {
                     backupIfChanged(app)
                 }
-                if (fromWifi) {
-                    _userMessage.value = "已与局域网设备完成同步"
-                }
+            }
+            if (fromWifi && (notesChanged || settingsChanged || imagesChanged)) {
+                _userMessage.value = "已与局域网设备完成同步"
             }
         }
     }
@@ -718,10 +725,18 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         purgeExpiredTrash()
         viewModelScope.launch(Dispatchers.IO) {
             NoteAlarmScheduler.rescheduleAllActiveAlarms(application)
+            delay(4_000L)
+            runOrphanImageCleanup()
         }
         if (BackupManager.hasBackupFolder(application)) startBackupLoop()
         else _needsBackupSetup.value = true
         startWebDavLoop()
+    }
+
+    private suspend fun runOrphanImageCleanup() {
+        val app = getApplication<Application>()
+        val allContents = noteDao.getAllNotesForBackup().map { it.content }
+        NoteImageStore.cleanupOrphanImages(app, allContents)
     }
 
     /** 跨日从后台回到前台时刷新“今天”日期状态；若原本停留在今天则同步前进到新的一天。 */
@@ -828,6 +843,10 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 notifyLocalDataChangedForSync()
             }
         }
+    }
+
+    fun showMessage(message: String) {
+        _userMessage.value = message
     }
 
     fun clearUserMessage() {
@@ -1300,6 +1319,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (purgedIds.isNotEmpty()) {
+                runOrphanImageCleanup()
                 notifyLocalDataChangedForSync()
             }
         }
@@ -1364,6 +1384,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     backupIfChangedLocked(app)
                 }
             }
+            runOrphanImageCleanup()
             notifyLocalDataChangedForSync()
         }
     }
@@ -1385,6 +1406,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (deletedIds.isNotEmpty()) {
+                runOrphanImageCleanup()
                 _userMessage.value = "回收站已清空"
                 notifyLocalDataChangedForSync()
             }
