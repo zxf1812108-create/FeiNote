@@ -202,12 +202,19 @@ object SyncMergeEngine {
             }
         }
 
-        // 4. 历史旧版备份去重：未命中 syncId 时按 (dateString, createdAt, content) 确定性收敛到更小 syncId
+        // 4. 历史旧版备份去重：未命中 syncId 时优先按 (dateString, createdAt, content) 收敛，
+        // 若仍未命中且为非空正文笔记，再按 (createdAt, content) 唯一兜底匹配（兼容五角星复习改日期后的旧版同源笔记）
         val remappedRemoteBySyncId = linkedMapOf<String, NoteEntity>()
         val localByLegacyKey = mutableMapOf<String, MutableList<NoteEntity>>()
+        val localByContentCreatedKey = mutableMapOf<String, MutableList<NoteEntity>>()
         for (local in localBySyncId.values) {
             if (local.createdAt > 0L) {
                 localByLegacyKey.getOrPut(legacyDedupKey(local)) { mutableListOf() }.add(local)
+                if (local.content.isNotBlank()) {
+                    localByContentCreatedKey
+                        .getOrPut(legacyContentCreatedKey(local)) { mutableListOf() }
+                        .add(local)
+                }
             }
         }
 
@@ -220,9 +227,19 @@ object SyncMergeEngine {
                     if (prev == null) remoteNote else pickWinningNote(prev, remoteNote)
                 continue
             }
-            val candidates = localByLegacyKey[legacyDedupKey(remoteNote)]
-            val matchedLocal = candidates?.firstOrNull { cand ->
+            val exactCandidates = localByLegacyKey[legacyDedupKey(remoteNote)]
+            val matchedLocal = exactCandidates?.firstOrNull { cand ->
                 !remoteBySyncId.containsKey(cand.syncId) && cand.syncId !in legacyMatchedLocalSyncIds
+            } ?: if (remoteNote.content.isNotBlank()) {
+                val fallbackCandidates = localByContentCreatedKey[legacyContentCreatedKey(remoteNote)]
+                    ?.filter { cand ->
+                        !remoteBySyncId.containsKey(cand.syncId) &&
+                            cand.syncId !in legacyMatchedLocalSyncIds &&
+                            cand.bulletType == remoteNote.bulletType
+                    }
+                if (fallbackCandidates?.size == 1) fallbackCandidates.first() else null
+            } else {
+                null
             }
             if (matchedLocal != null) {
                 legacyMatchedLocalSyncIds.add(matchedLocal.syncId)
@@ -387,9 +404,15 @@ object SyncMergeEngine {
         }
 
         val remoteByLegacyKey = mutableMapOf<String, MutableList<NoteEntity>>()
+        val remoteByContentCreatedKey = mutableMapOf<String, MutableList<NoteEntity>>()
         for (r in remoteBySyncId.values) {
             if (r.createdAt > 0L) {
                 remoteByLegacyKey.getOrPut(legacyDedupKey(r)) { mutableListOf() }.add(r)
+                if (r.content.isNotBlank()) {
+                    remoteByContentCreatedKey
+                        .getOrPut(legacyContentCreatedKey(r)) { mutableListOf() }
+                        .add(r)
+                }
             }
         }
 
@@ -405,6 +428,16 @@ object SyncMergeEngine {
             val legacyMatch = if (localNote.createdAt > 0L) {
                 remoteByLegacyKey[legacyDedupKey(localNote)]?.firstOrNull { cand ->
                     !localBySyncId.containsKey(cand.syncId) && cand.syncId !in matchedRemoteSids
+                } ?: if (localNote.content.isNotBlank()) {
+                    val fallbackCandidates = remoteByContentCreatedKey[legacyContentCreatedKey(localNote)]
+                        ?.filter { cand ->
+                            !localBySyncId.containsKey(cand.syncId) &&
+                                cand.syncId !in matchedRemoteSids &&
+                                cand.bulletType == localNote.bulletType
+                        }
+                    if (fallbackCandidates?.size == 1) fallbackCandidates.first() else null
+                } else {
+                    null
                 }
             } else {
                 null
@@ -506,7 +539,51 @@ object SyncMergeEngine {
     private fun legacyDedupKey(note: NoteEntity): String =
         "${note.dateString}|${note.createdAt}|${note.content}"
 
+    private fun legacyContentCreatedKey(note: NoteEntity): String =
+        "${note.createdAt}|${note.content}"
+
+    /**
+     * 确定性、可交换（pickWinningNote(a, b) == pickWinningNote(b, a)）的笔记版本合并：
+     * - 常规字段按 updatedAt（LWW）及确定性次序胜出；
+     * - 对两端均为有效五角星知识卡片的笔记执行复习进度字段级保护：
+     *   当非 LWW 胜出端拥有明确更新的复习时间戳（lastReviewedAt 更大）时，
+     *   保留胜出端的正文/附件，同时合并更新一端的复习进度与复习排期日期，
+     *   彻底防止另一端自动顺延、排序偏移、轻微时钟偏差或并发正文修改吞掉复习记录。
+     */
     private fun pickWinningNote(a: NoteEntity, b: NoteEntity): NoteEntity {
+        val baseWinner = pickBaseLwwWinner(a, b)
+        val other = if (baseWinner === a) b else a
+
+        if (!baseWinner.isDeleted &&
+            !other.isDeleted &&
+            baseWinner.bulletType == BulletType.STAR &&
+            other.bulletType == BulletType.STAR
+        ) {
+            val winReviewAt = baseWinner.lastReviewedAt ?: -1L
+            val otherReviewAt = other.lastReviewedAt ?: -1L
+            if (otherReviewAt > winReviewAt) {
+                val dateChanged = baseWinner.dateString != other.dateString
+                return baseWinner.copy(
+                    dateString = other.dateString,
+                    orderIndex = if (dateChanged) other.orderIndex else baseWinner.orderIndex,
+                    alarmTimeMillis = if (dateChanged && other.alarmTimeMillis != null) {
+                        other.alarmTimeMillis
+                    } else {
+                        baseWinner.alarmTimeMillis
+                    },
+                    reviewCount = other.reviewCount,
+                    reviewIntervalDays = other.reviewIntervalDays,
+                    easeFactor = other.easeFactor,
+                    lastReviewedAt = other.lastReviewedAt,
+                    updatedAt = maxOf(baseWinner.updatedAt, other.updatedAt)
+                )
+            }
+        }
+
+        return baseWinner
+    }
+
+    private fun pickBaseLwwWinner(a: NoteEntity, b: NoteEntity): NoteEntity {
         if (a.updatedAt != b.updatedAt) {
             return if (a.updatedAt > b.updatedAt) a else b
         }
@@ -517,6 +594,14 @@ object SyncMergeEngine {
         val bDel = b.deletedAt ?: -1L
         if (aDel != bDel) {
             return if (aDel > bDel) a else b
+        }
+        val aRev = a.lastReviewedAt ?: -1L
+        val bRev = b.lastReviewedAt ?: -1L
+        if (aRev != bRev) {
+            return if (aRev > bRev) a else b
+        }
+        if (a.reviewCount != b.reviewCount) {
+            return if (a.reviewCount > b.reviewCount) a else b
         }
         val contentCmp = a.content.compareTo(b.content)
         if (contentCmp != 0) return if (contentCmp > 0) a else b

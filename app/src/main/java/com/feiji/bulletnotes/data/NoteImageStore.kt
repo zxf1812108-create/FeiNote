@@ -298,86 +298,112 @@ object NoteImageStore {
      * - 超长截屏（宽高比 > 3）短边 <= 1080px，保留文字可读性；
      * - 以 JPEG 质量 78 编码原子落盘，返回唯一存储文件名（如 `a1b2c3d4e5f67890.jpg`）。
      */
+    private const val MAX_SOURCE_IMAGE_BYTES = 50L * 1024L * 1024L
+
     suspend fun importImage(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val app = context.applicationContext
             val resolver = app.contentResolver
+            val dir = getImageDir(app)
 
-            val orientation = runCatching {
-                resolver.openInputStream(uri)?.use { stream ->
-                    ExifInterface(stream).getAttributeInt(
+            // 仅打开一次 ContentResolver 流并暂存到本地私有临时文件，
+            // 彻底规避部分云相册/OEM ContentProvider 不允许二次 openInputStream 以及 ExifInterface(InputStream) 兼容问题。
+            val stagedFile = File(dir, "src_${System.currentTimeMillis()}_${secureRandom.nextInt(1_000_000)}.tmp")
+            try {
+                val copiedBytes = resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(stagedFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_SOURCE_IMAGE_BYTES) {
+                                error("图片文件过大")
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                        output.flush()
+                        total
+                    }
+                } ?: error("无法读取所选图片")
+
+                if (copiedBytes <= 0L) {
+                    error("所选图片内容为空")
+                }
+
+                val orientation = runCatching {
+                    ExifInterface(stagedFile.absolutePath).getAttributeInt(
                         ExifInterface.TAG_ORIENTATION,
                         ExifInterface.ORIENTATION_NORMAL
                     )
-                } ?: ExifInterface.ORIENTATION_NORMAL
-            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, boundsOpts)
-            } ?: error("无法读取所选图片")
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(stagedFile.absolutePath, boundsOpts)
 
-            val rawW = boundsOpts.outWidth
-            val rawH = boundsOpts.outHeight
-            if (rawW <= 0 || rawH <= 0) {
-                error("不支持的图片格式或文件已损坏")
-            }
-
-            val swapDims = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
-                orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
-                orientation == ExifInterface.ORIENTATION_TRANSVERSE
-            val orientedW = if (swapDims) rawH else rawW
-            val orientedH = if (swapDims) rawW else rawH
-            val (targetW, targetH) = computeMomentsTargetSize(orientedW, orientedH)
-
-            val sampleSize = computeInSampleSizeForTarget(
-                rawW = orientedW,
-                rawH = orientedH,
-                targetW = targetW,
-                targetH = targetH
-            )
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val decoded = resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: error("图片解码失败")
-
-            val finalBitmap = transformBitmapToMomentsSize(
-                source = decoded,
-                exifOrientation = orientation,
-                targetW = targetW,
-                targetH = targetH
-            )
-            val dir = getImageDir(app)
-            val filename = generateUniqueJpegFilename(dir)
-            val targetFile = File(dir, filename)
-            val tempFile = File(dir, "$filename.tmp")
-
-            try {
-                FileOutputStream(tempFile).use { fos ->
-                    val ok = finalBitmap.compress(Bitmap.CompressFormat.JPEG, MOMENTS_JPEG_QUALITY, fos)
-                    if (!ok) error("图片压缩失败")
-                    fos.fd.sync()
+                val rawW = boundsOpts.outWidth
+                val rawH = boundsOpts.outHeight
+                if (rawW <= 0 || rawH <= 0) {
+                    error("不支持的图片格式或文件已损坏")
                 }
-                if (!tempFile.renameTo(targetFile)) {
-                    tempFile.copyTo(targetFile, overwrite = true)
+
+                val swapDims = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                    orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orientation == ExifInterface.ORIENTATION_TRANSVERSE
+                val orientedW = if (swapDims) rawH else rawW
+                val orientedH = if (swapDims) rawW else rawH
+                val (targetW, targetH) = computeMomentsTargetSize(orientedW, orientedH)
+
+                val sampleSize = computeInSampleSizeForTarget(
+                    rawW = orientedW,
+                    rawH = orientedH,
+                    targetW = targetW,
+                    targetH = targetH
+                )
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val decoded = BitmapFactory.decodeFile(stagedFile.absolutePath, decodeOpts)
+                    ?: error("图片解码失败")
+
+                val finalBitmap = transformBitmapToMomentsSize(
+                    source = decoded,
+                    exifOrientation = orientation,
+                    targetW = targetW,
+                    targetH = targetH
+                )
+                val filename = generateUniqueJpegFilename(dir)
+                val targetFile = File(dir, filename)
+                val tempFile = File(dir, "$filename.tmp")
+
+                try {
+                    FileOutputStream(tempFile).use { fos ->
+                        val ok = finalBitmap.compress(Bitmap.CompressFormat.JPEG, MOMENTS_JPEG_QUALITY, fos)
+                        if (!ok) error("图片压缩失败")
+                        fos.fd.sync()
+                    }
+                    if (!tempFile.renameTo(targetFile)) {
+                        tempFile.copyTo(targetFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                } catch (e: Throwable) {
                     tempFile.delete()
+                    throw e
+                } finally {
+                    if (finalBitmap !== decoded) {
+                        finalBitmap.recycle()
+                    }
+                    decoded.recycle()
                 }
-            } catch (e: Throwable) {
-                tempFile.delete()
-                throw e
-            } finally {
-                if (finalBitmap !== decoded) {
-                    finalBitmap.recycle()
-                }
-                decoded.recycle()
-            }
 
-            notifyImagesUpdated()
-            filename
+                notifyImagesUpdated()
+                filename
+            } finally {
+                stagedFile.delete()
+            }
         }
     }
 

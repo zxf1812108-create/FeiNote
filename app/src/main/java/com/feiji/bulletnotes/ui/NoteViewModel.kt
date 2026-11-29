@@ -23,10 +23,12 @@ import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.data.WifiAutoSyncManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -169,6 +171,19 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     val backupFiles: StateFlow<List<BackupManager.BackupFile>> = _backupFiles.asStateFlow()
     private val _todayBackupPrompt = MutableStateFlow<BackupManager.BackupFile?>(null)
     val todayBackupPrompt: StateFlow<BackupManager.BackupFile?> = _todayBackupPrompt.asStateFlow()
+    // 图片选择与导入状态由 ViewModel 托管，确保跨 Activity 重建与列表项重组不丢图
+    data class ImageImportEvent(
+        val eventId: Long,
+        val noteId: Long,
+        val updatedAttachments: List<NoteImageAttachment>
+    )
+
+    @Volatile private var pendingImagePickNoteId: Long? = null
+    private val _importingImageNoteId = MutableStateFlow<Long?>(null)
+    val importingImageNoteId: StateFlow<Long?> = _importingImageNoteId.asStateFlow()
+    private val _imageImportCompleted = MutableStateFlow<ImageImportEvent?>(null)
+    val imageImportCompleted: StateFlow<ImageImportEvent?> = _imageImportCompleted.asStateFlow()
+
     private val backupMutex = Mutex()
     private val webDavMutex = Mutex()
     private var lastSnapshot: String? = null
@@ -176,6 +191,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private var webDavLoop: Job? = null
     private var webDavForegroundSyncLoop: Job? = null
     private var debouncedWebDavSyncJob: Job? = null
+    private var starRolloverJob: Job? = null
+    @Volatile private var initialForegroundWebDavSyncSignal: CompletableDeferred<Unit>? = null
     // 保留最近一次正文写入任务，并串成队列，确保退出编辑时能等待全部输入落库。
     @Volatile private var latestContentWriteJob: Job? = null
     @Volatile private var isAppInForeground: Boolean = false
@@ -225,15 +242,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         updateWifiAutoSyncLifecycle()
         if (isForeground) {
             refreshTodayOnForegroundIfNeeded()
-            rolloverOverdueStarNotesIfFirstOpenToday()
             purgeExpiredTrash()
             viewModelScope.launch(Dispatchers.IO) {
                 cleanOldBackupsSafely(getApplication())
             }
             startForegroundWebDavSyncLoop()
+            scheduleStarRolloverAfterInitialSync()
         } else {
             webDavForegroundSyncLoop?.cancel()
             webDavForegroundSyncLoop = null
+            initialForegroundWebDavSyncSignal?.complete(Unit)
             val pendingPush = debouncedWebDavSyncJob
             if (pendingPush?.isActive == true) {
                 pendingPush.cancel()
@@ -271,13 +289,23 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startForegroundWebDavSyncLoop() {
         webDavForegroundSyncLoop?.cancel()
+        initialForegroundWebDavSyncSignal?.complete(Unit)
         val app = getApplication<Application>()
         val cfg = WebDavBackupManager.getConfig(app)
-        if (!isAppInForeground || !cfg.enabled || !cfg.isConfigured()) return
+        if (!isAppInForeground || !cfg.enabled || !cfg.isConfigured()) {
+            initialForegroundWebDavSyncSignal = null
+            return
+        }
 
+        val firstSyncSignal = CompletableDeferred<Unit>()
+        initialForegroundWebDavSyncSignal = firstSyncSignal
         webDavForegroundSyncLoop = viewModelScope.launch(Dispatchers.IO) {
-            // 回到前台立即先拉取最新同步再执行每日备份，避免未同步旧数据覆盖昨日快照。
-            performWebDavSyncAndBackup(app, runDailyBackup = true, force = false)
+            try {
+                // 回到前台立即先拉取最新同步再执行每日备份，避免未同步旧数据覆盖昨日快照。
+                performWebDavSyncAndBackup(app, runDailyBackup = true, force = false)
+            } finally {
+                firstSyncSignal.complete(Unit)
+            }
             while (isActive && isAppInForeground) {
                 delay(90_000L)
                 if (!isAppInForeground) break
@@ -286,19 +314,19 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun notifyLocalDataChangedForSync() {
+    private fun notifyLocalDataChangedForSync(webDavDelayMs: Long = 8_000L) {
         WifiAutoSyncManager.notifyLocalDataChanged()
-        scheduleDebouncedWebDavSync()
+        scheduleDebouncedWebDavSync(webDavDelayMs)
     }
 
-    /** 本地笔记或设置变更后防抖 8 秒静默推送到坚果云，避免连续输入触发高频请求。 */
-    private fun scheduleDebouncedWebDavSync() {
+    /** 本地笔记或设置变更后防抖静默推送到坚果云，避免连续输入触发高频请求。 */
+    private fun scheduleDebouncedWebDavSync(delayMs: Long = 8_000L) {
         val app = getApplication<Application>()
         val cfg = WebDavBackupManager.getConfig(app)
         if (!cfg.enabled || !cfg.isConfigured()) return
         debouncedWebDavSyncJob?.cancel()
         debouncedWebDavSyncJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(8_000L)
+            delay(delayMs.coerceAtLeast(300L))
             performWebDavSyncAndBackup(app, runDailyBackup = false, force = true)
         }
     }
@@ -722,7 +750,10 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
-        rolloverOverdueStarNotesIfFirstOpenToday()
+        val cfg = WebDavBackupManager.getConfig(application)
+        if (!cfg.enabled || !cfg.isConfigured()) {
+            rolloverOverdueStarNotesIfFirstOpenToday()
+        }
         purgeExpiredTrash()
         viewModelScope.launch(Dispatchers.IO) {
             NoteAlarmScheduler.rescheduleAllActiveAlarms(application)
@@ -756,8 +787,35 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * 先同步、后顺延：若已开启云端同步，最多短暂等待首轮前台同步（2.5 秒）后再执行当日逾期五角星顺延，
+     * 避免本地在拉取到他端复习结果前就提前顺延闪现旧卡片。
+     */
+    private fun scheduleStarRolloverAfterInitialSync() {
+        val app = getApplication<Application>()
+        val todayStr = LocalDate.now().format(dateFormatter)
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_LAST_STAR_ROLLOVER_DATE, null) == todayStr) return
+
+        val syncSignal = initialForegroundWebDavSyncSignal
+        if (syncSignal == null || syncSignal.isCompleted) {
+            rolloverOverdueStarNotesIfFirstOpenToday()
+            return
+        }
+
+        starRolloverJob?.cancel()
+        starRolloverJob = viewModelScope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(2_500L) {
+                syncSignal.await()
+            }
+            rolloverOverdueStarNotesIfFirstOpenToday()
+        }
+    }
+
+    /**
      * 每天首次打开软件时检查：将早于今天的五角星笔记自动调整到今天，
      * 并按原日期越早越靠前排在今天列表最前方，保留今天已有笔记的相对顺序。
+     * 注意：自动顺延与顺带挪动 orderIndex 属于各端确定性本地整理，绝不刷新 updatedAt，
+     * 避免在跨设备同步合并时用本地未复习状态反向覆盖他端更早完成的复习进度。
      */
     private fun rolloverOverdueStarNotesIfFirstOpenToday() {
         val app = getApplication<Application>()
@@ -790,8 +848,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         val movedNote = note.copy(
                             dateString = todayStr,
                             orderIndex = index,
-                            alarmTimeMillis = shiftedAlarm,
-                            updatedAt = now
+                            alarmTimeMillis = shiftedAlarm
                         )
                         updates.add(movedNote)
                         if (note.alarmTimeMillis != null || shiftedAlarm != null) {
@@ -805,8 +862,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         if (note.orderIndex != shiftedOrder) {
                             updates.add(
                                 note.copy(
-                                    orderIndex = shiftedOrder,
-                                    updatedAt = now
+                                    orderIndex = shiftedOrder
                                 )
                             )
                         }
@@ -1104,6 +1160,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val pendingContentWrite = latestContentWriteJob
             pendingContentWrite?.join()
+            val app = getApplication<Application>()
             var undoEvent: StarReviewUndoEvent? = null
             contentWriteMutex.withLock {
                 val latest = noteDao.getNoteById(note.id) ?: note
@@ -1138,10 +1195,13 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     updatedAt = now
                 )
                 noteDao.updateNote(updated)
-                NoteAlarmScheduler.syncNoteAlarm(getApplication(), updated)
+                NoteAlarmScheduler.syncNoteAlarm(app, updated)
                 _searchResults.value = _searchResults.value
                     .map { if (it.id == updated.id) updated else it }
                     .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
+                backupMutex.withLock {
+                    backupIfChangedLocked(app)
+                }
                 undoEvent = StarReviewUndoEvent(
                     eventId = now,
                     previousNote = latest,
@@ -1151,7 +1211,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             }
             undoEvent?.let { event ->
                 _starReviewUndoEvent.value = event
-                notifyLocalDataChangedForSync()
+                notifyLocalDataChangedForSync(webDavDelayMs = 2_500L)
             }
         }
     }
@@ -1161,6 +1221,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun undoStarReview(previousNote: NoteEntity) {
         viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
             contentWriteMutex.withLock {
                 val current = noteDao.getNoteById(previousNote.id) ?: return@withLock
                 if (current.isDeleted) return@withLock
@@ -1177,13 +1238,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     updatedAt = now
                 )
                 noteDao.updateNote(restored)
-                NoteAlarmScheduler.syncNoteAlarm(getApplication(), restored)
+                NoteAlarmScheduler.syncNoteAlarm(app, restored)
                 _searchResults.value = _searchResults.value
                     .map { if (it.id == restored.id) restored else it }
                     .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
+                backupMutex.withLock {
+                    backupIfChangedLocked(app)
+                }
             }
             _starReviewUndoEvent.value = null
-            notifyLocalDataChangedForSync()
+            notifyLocalDataChangedForSync(webDavDelayMs = 2_500L)
         }
     }
 
@@ -1262,43 +1326,127 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 导入选中的图片并按该笔记所属日期分配默认递增编号（例如 261128-1.jpg、261128-2.jpg）。
-     * 返回（成功导入的新附件列表，失败张数）。
-     */
-    suspend fun importAttachmentsForNote(
-        dateString: String,
-        currentAttachments: List<NoteImageAttachment>,
-        uris: List<Uri>
-    ): Pair<List<NoteImageAttachment>, Int> = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val app = getApplication<Application>()
-        val existingNames = linkedSetOf<String>()
-        for (n in noteDao.getAllNotesForBackup()) {
-            for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
-                existingNames.add(att.name)
-            }
+    /** 记录即将选图插入的目标笔记 ID（托管在 ViewModel 中，跨 Activity 重建不丢失）。 */
+    fun prepareImagePickForNote(noteId: Long) {
+        pendingImagePickNoteId = noteId
+    }
+
+    fun clearPendingImagePick() {
+        pendingImagePickNoteId = null
+    }
+
+    fun clearImageImportCompleted(eventId: Long) {
+        if (_imageImportCompleted.value?.eventId == eventId) {
+            _imageImportCompleted.value = null
         }
-        for (att in currentAttachments) {
-            existingNames.add(att.name)
+    }
+
+    /**
+     * 接收系统图片选择器返回的 Uri 列表：
+     * - 在 viewModelScope 中执行压缩导入并直接串行落库（不依赖单行 UI 协程生命周期）；
+     * - 纳入 latestContentWriteJob 队列，确保退出编辑时必然等待图片落库，不会误删纯图新笔记；
+     * - 落库后发出 ImageImportEvent 通知编辑框同步缩略图与撤销历史。
+     */
+    fun handlePickedImages(uris: List<Uri>) {
+        val targetNoteId = pendingImagePickNoteId ?: _editingNoteId.value
+        pendingImagePickNoteId = null
+        if (uris.isEmpty()) return
+        if (targetNoteId == null) {
+            _userMessage.value = "未找到目标笔记，请进入编辑后再插入图片"
+            return
         }
 
-        val added = ArrayList<NoteImageAttachment>(uris.size)
-        var failed = 0
-        for (uri in uris) {
-            val file = NoteImageStore.importImage(app, uri).getOrNull()
-            if (file != null) {
-                val displayName = NoteImageStore.nextDefaultAttachmentName(
-                    dateString = dateString,
-                    existingNames = existingNames,
-                    extension = file.substringAfterLast('.', "jpg")
-                )
-                existingNames.add(displayName)
-                added.add(NoteImageAttachment(file = file, name = displayName))
-            } else {
-                failed++
+        val previousWrite = latestContentWriteJob
+        latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
+            _importingImageNoteId.value = targetNoteId
+            try {
+                val app = getApplication<Application>()
+                val importedFiles = ArrayList<String>(uris.size)
+                var failedCount = 0
+                for (uri in uris) {
+                    val file = NoteImageStore.importImage(app, uri).getOrNull()
+                    if (file != null) {
+                        importedFiles.add(file)
+                    } else {
+                        failedCount++
+                    }
+                }
+
+                previousWrite?.join()
+
+                var appendedCount = 0
+                var shouldNotifySync = false
+                if (importedFiles.isNotEmpty()) {
+                    contentWriteMutex.withLock {
+                        val latest = noteDao.getNoteById(targetNoteId)
+                        if (latest != null && !latest.isDeleted) {
+                            val currentAttachments = NoteImageStore.parseAttachments(latest.attachmentsJson)
+                            val existingNames = linkedSetOf<String>()
+                            for (n in noteDao.getAllNotesForBackup()) {
+                                for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
+                                    existingNames.add(att.name)
+                                }
+                            }
+                            for (att in currentAttachments) {
+                                existingNames.add(att.name)
+                            }
+
+                            val added = ArrayList<NoteImageAttachment>(importedFiles.size)
+                            for (file in importedFiles) {
+                                val displayName = NoteImageStore.nextDefaultAttachmentName(
+                                    dateString = latest.dateString,
+                                    existingNames = existingNames,
+                                    extension = file.substringAfterLast('.', "jpg")
+                                )
+                                existingNames.add(displayName)
+                                added.add(NoteImageAttachment(file = file, name = displayName))
+                            }
+
+                            val updated = currentAttachments + added
+                            val encoded = NoteImageStore.encodeAttachments(updated)
+                            val now = System.currentTimeMillis()
+                            noteDao.updateNoteAttachments(targetNoteId, encoded, now)
+                            _searchResults.value = _searchResults.value.map {
+                                if (it.id == targetNoteId) it.copy(attachmentsJson = encoded, updatedAt = now) else it
+                            }
+                            appendedCount = added.size
+                            _imageImportCompleted.value = ImageImportEvent(
+                                eventId = now,
+                                noteId = targetNoteId,
+                                updatedAttachments = updated
+                            )
+
+                            // 若用户在压缩期间已经退出编辑态，立即补做 @标签重命名与备份/同步
+                            if (_editingNoteId.value != targetNoteId) {
+                                applyTrailingAtTagRenameLocked(
+                                    latest.copy(attachmentsJson = encoded, updatedAt = now),
+                                    updated
+                                )
+                                backupMutex.withLock {
+                                    backupIfChangedLocked(app)
+                                }
+                                shouldNotifySync = true
+                            }
+                        }
+                    }
+                }
+
+                if (shouldNotifySync) {
+                    notifyLocalDataChangedForSync()
+                }
+                if (failedCount > 0) {
+                    _userMessage.value = if (appendedCount == 0) {
+                        "图片导入失败，请重试"
+                    } else {
+                        "有 $failedCount 张图片导入失败"
+                    }
+                }
+            } finally {
+                if (_importingImageNoteId.value == targetNoteId) {
+                    _importingImageNoteId.value = null
+                }
             }
         }
-        added to failed
     }
 
     /**
@@ -1533,6 +1681,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         webDavForegroundSyncLoop?.cancel()
         debouncedWebDavSyncJob?.cancel()
+        starRolloverJob?.cancel()
+        initialForegroundWebDavSyncSignal?.complete(Unit)
         WifiAutoSyncManager.stop()
         super.onCleared()
     }

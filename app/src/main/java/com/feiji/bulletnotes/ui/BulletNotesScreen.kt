@@ -1,14 +1,17 @@
 package com.feiji.bulletnotes.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -214,19 +217,71 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
         // 通知权限弹窗返回后无需额外动作，闹钟已保存并由系统全屏闹钟兜底唤醒
     }
     val starReviewUndoEvent by viewModel.starReviewUndoEvent.collectAsState()
+    val importingImageNoteId by viewModel.importingImageNoteId.collectAsState()
+    val imageImportCompleted by viewModel.imageImportCompleted.collectAsState()
     var noteToChangeDate by remember { mutableStateOf<NoteEntity?>(null) }
     var noteToReview by remember { mutableStateOf<NoteEntity?>(null) }
     var noteForAlarm by remember { mutableStateOf<NoteEntity?>(null) }
     var previewImageFilename by remember { mutableStateOf<String?>(null) }
     var previewGallery by remember { mutableStateOf<Pair<List<NoteImageAttachment>, Int>?>(null) }
-    var pendingImagePickCallback by remember { mutableStateOf<((List<Uri>) -> Unit)?>(null) }
-    val imagePickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetMultipleContents()
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
-        val callback = pendingImagePickCallback
-        pendingImagePickCallback = null
-        if (uris.isNotEmpty() && callback != null) {
-            callback(uris)
+        if (uris.isNotEmpty()) {
+            viewModel.handlePickedImages(uris)
+        } else {
+            viewModel.clearPendingImagePick()
+        }
+    }
+    val fallbackDocumentImagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uris = extractUrisFromPickerIntent(result.data)
+            if (uris.isNotEmpty()) {
+                viewModel.handlePickedImages(uris)
+            } else {
+                viewModel.clearPendingImagePick()
+                viewModel.showMessage("未获取到所选图片，请重试")
+            }
+        } else {
+            viewModel.clearPendingImagePick()
+        }
+    }
+    fun launchImagePickerForNote(noteId: Long) {
+        viewModel.prepareImagePickForNote(noteId)
+        val usePhotoPicker = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
+        }.getOrDefault(false)
+        if (usePhotoPicker) {
+            val launched = runCatching {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.isSuccess
+            if (launched) return
+        }
+        val openDocIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching {
+            fallbackDocumentImagePickerLauncher.launch(openDocIntent)
+        }.onFailure {
+            val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                fallbackDocumentImagePickerLauncher.launch(getContentIntent)
+            }.onFailure {
+                viewModel.clearPendingImagePick()
+                viewModel.showMessage("无法打开系统图片选择器")
+            }
         }
     }
     var showExactAlarmPermissionDialog by remember { mutableStateOf(false) }
@@ -1142,8 +1197,10 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                 onContentAndAttachmentsChange = { newText, updatedAttachments ->
                                     viewModel.updateNoteContentAndAttachments(note.id, newText, updatedAttachments)
                                 },
-                                onImportAttachments = { dateStr, currentAtts, uris ->
-                                    viewModel.importAttachmentsForNote(dateStr, currentAtts, uris)
+                                isImportingImages = (importingImageNoteId == note.id),
+                                imageImportEvent = imageImportCompleted?.takeIf { it.noteId == note.id },
+                                onImageImportEventConsumed = { eventId ->
+                                    viewModel.clearImageImportCompleted(eventId)
                                 },
                                 onTaskToggle = { newText ->
                                     viewModel.updateNoteContent(note.id, newText)
@@ -1183,17 +1240,8 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                 onGalleryClick = { attachments, startIndex ->
                                     previewGallery = attachments to startIndex
                                 },
-                                onRequestPickImages = { onPicked ->
-                                    pendingImagePickCallback = onPicked
-                                    runCatching {
-                                        imagePickerLauncher.launch("image/*")
-                                    }.onFailure {
-                                        pendingImagePickCallback = null
-                                        viewModel.showMessage("无法打开系统图片选择器")
-                                    }
-                                },
-                                onImageImportError = { msg ->
-                                    viewModel.showMessage(msg)
+                                onRequestPickImages = {
+                                    launchImagePickerForNote(note.id)
                                 }
                             )
                         }
@@ -1703,7 +1751,9 @@ fun BulletNoteRow(
     onContentChange: (String) -> Unit,
     onAttachmentsChange: (List<NoteImageAttachment>) -> Unit,
     onContentAndAttachmentsChange: (String, List<NoteImageAttachment>) -> Unit,
-    onImportAttachments: suspend (dateString: String, currentAttachments: List<NoteImageAttachment>, uris: List<Uri>) -> Pair<List<NoteImageAttachment>, Int>,
+    isImportingImages: Boolean,
+    imageImportEvent: NoteViewModel.ImageImportEvent?,
+    onImageImportEventConsumed: (Long) -> Unit,
     onTaskToggle: (String) -> Unit,
     onEnterPressed: () -> Unit,
     onDragStart: (downLocalY: Float, wasExpanded: Boolean) -> Unit,
@@ -1717,14 +1767,11 @@ fun BulletNoteRow(
     onAlarmClick: () -> Unit,
     onImageClick: (String) -> Unit,
     onGalleryClick: (List<NoteImageAttachment>, Int) -> Unit,
-    onRequestPickImages: (onPicked: (List<Uri>) -> Unit) -> Unit,
-    onImageImportError: (String) -> Unit
+    onRequestPickImages: () -> Unit
 ) {
     val context = LocalContext.current
-    val rowCoroutineScope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    var isImportingImages by remember(note.id, isEditing) { mutableStateOf(false) }
 
     val persistedAttachments = remember(note.attachmentsJson) {
         NoteImageStore.parseAttachments(note.attachmentsJson)
@@ -1823,27 +1870,16 @@ fun BulletNoteRow(
         onContentAndAttachmentsChange(next.text, next.attachments)
     }
 
-    fun appendImportedAttachments(uris: List<Uri>) {
-        if (uris.isEmpty() || isImportingImages) return
-        isImportingImages = true
-        rowCoroutineScope.launch {
-            try {
-                val (added, failedCount) = onImportAttachments(note.dateString, editAttachments, uris)
-                if (added.isNotEmpty()) {
-                    pushUndoSnapshot()
-                    val updated = editAttachments + added
-                    editAttachments = updated
-                    onAttachmentsChange(updated)
-                    runCatching { focusRequester.requestFocus() }
-                }
-                if (failedCount > 0) {
-                    onImageImportError(
-                        if (added.isEmpty()) "图片导入失败，请重试" else "有 $failedCount 张图片导入失败"
-                    )
-                }
-            } finally {
-                isImportingImages = false
+    // 当 ViewModel 完成选图压缩落库后，同步到当前编辑态附件列表并记入撤销历史。
+    LaunchedEffect(isEditing, imageImportEvent?.eventId) {
+        val event = imageImportEvent ?: return@LaunchedEffect
+        if (isEditing && event.noteId == note.id) {
+            if (event.updatedAttachments != editAttachments) {
+                pushUndoSnapshot()
+                editAttachments = event.updatedAttachments
             }
+            onImageImportEventConsumed(event.eventId)
+            runCatching { focusRequester.requestFocus() }
         }
     }
 
@@ -2389,11 +2425,7 @@ fun BulletNoteRow(
 
                                     // 闹钟右侧紧邻插入图片按钮，随后为撤销、恢复，与最右侧收起按钮之间空出一个按钮宽度（48.dp）。
                                     IconButton(
-                                        onClick = {
-                                            onRequestPickImages { uris ->
-                                                appendImportedAttachments(uris)
-                                            }
-                                        },
+                                        onClick = { onRequestPickImages() },
                                         enabled = !isImportingImages,
                                         modifier = Modifier.focusProperties { canFocus = false }
                                     ) {
@@ -3377,3 +3409,15 @@ private fun InsertImageIcon(
     }
 }
 
+private fun extractUrisFromPickerIntent(data: Intent?): List<Uri> {
+    if (data == null) return emptyList()
+    val result = LinkedHashSet<Uri>()
+    val clip = data.clipData
+    if (clip != null) {
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { result.add(it) }
+        }
+    }
+    data.data?.let { result.add(it) }
+    return result.toList()
+}
