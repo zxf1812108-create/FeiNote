@@ -19,6 +19,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import java.text.BreakIterator
@@ -32,6 +33,7 @@ import java.text.BreakIterator
  */
 class SmartSelectionController {
     var layout: TextLayoutResult? = null
+    var offsetMapping: OffsetMapping = OffsetMapping.Identity
     var containerWidthPx: Int = 0
 
     private var isPointerDown: Boolean = false
@@ -64,7 +66,7 @@ class SmartSelectionController {
         val currentLayout = layout ?: return null
         if (!canUseDirectLayoutHitTest(currentLayout)) return null
 
-        val dragCharIdx = findCharIndexAtPosition(text, currentLayout, position) ?: return null
+        val dragCharIdx = findCharIndexAtPosition(text, currentLayout, position, offsetMapping) ?: return null
         val dragUnit = resolveSmartUnitRange(text, dragCharIdx)
         return mergeSmartRanges(anchor, dragUnit)
     }
@@ -111,7 +113,7 @@ class SmartSelectionController {
         val currentLayout = layout
         if (!isSmartSelecting) {
             val anchorCharIdx = if (canUseDirectLayoutHitTest(currentLayout) && currentLayout != null) {
-                findCharIndexAtPosition(text, currentLayout, pressOriginPos)
+                findCharIndexAtPosition(text, currentLayout, pressOriginPos, offsetMapping)
                     ?: incoming.selection.min.coerceIn(0, text.lastIndex)
             } else {
                 incoming.selection.min.coerceIn(0, text.lastIndex)
@@ -124,7 +126,7 @@ class SmartSelectionController {
 
         val anchor = anchorUnitRange ?: return incoming
         val dragCharIdx = if (canUseDirectLayoutHitTest(currentLayout) && currentLayout != null) {
-            findCharIndexAtPosition(text, currentLayout, currentPointerPos)
+            findCharIndexAtPosition(text, currentLayout, currentPointerPos, offsetMapping)
         } else {
             val activeEnd = incoming.selection.end
             val fallbackIdx = if (activeEnd < anchor.min) activeEnd else (activeEnd - 1)
@@ -274,7 +276,8 @@ private fun mergeSmartRanges(anchor: TextRange, current: TextRange): TextRange {
 private fun findCharIndexAtPosition(
     text: String,
     layout: TextLayoutResult,
-    position: Offset
+    position: Offset,
+    offsetMapping: OffsetMapping
 ): Int? {
     if (text.isEmpty() || layout.lineCount == 0) return null
     val line = layout.getLineForVerticalPosition(position.y)
@@ -283,7 +286,7 @@ private fun findCharIndexAtPosition(
     val lineEndExclusive = layout.getLineEnd(line, visibleEnd = true)
 
     if (lineStart >= lineEndExclusive) {
-        return lineStart.coerceIn(0, text.lastIndex)
+        return offsetMapping.transformedToOriginal(lineStart).coerceIn(0, text.lastIndex)
     }
 
     val lineLeft = layout.getLineLeft(line)
@@ -294,19 +297,19 @@ private fun findCharIndexAtPosition(
         position.x
     }
     val lineCenterY = (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
-    val raw = layout.getOffsetForPosition(Offset(clampedX, lineCenterY))
+    val transOffset = layout.getOffsetForPosition(Offset(clampedX, lineCenterY))
         .coerceIn(lineStart, lineEndExclusive)
 
     // 修正 getOffsetForPosition 按字符中心就近取光标缝隙导致的“按右半边偏选下一字”问题
-    val candidate = when {
-        raw >= lineEndExclusive -> lineEndExclusive - 1
-        raw > lineStart -> {
-            val box = runCatching { layout.getBoundingBox(raw) }.getOrNull()
-            if (box != null && clampedX < box.left) raw - 1 else raw
+    val transCandidate = when {
+        transOffset >= lineEndExclusive -> lineEndExclusive - 1
+        transOffset > lineStart -> {
+            val box = runCatching { layout.getBoundingBox(transOffset) }.getOrNull()
+            if (box != null && clampedX < box.left) transOffset - 1 else transOffset
         }
-        else -> raw
+        else -> transOffset
     }
-    return candidate.coerceIn(0, text.lastIndex)
+    return offsetMapping.transformedToOriginal(transCandidate).coerceIn(0, text.lastIndex)
 }
 
 private fun resolveSmartUnitRange(text: String, charIndex: Int): TextRange {

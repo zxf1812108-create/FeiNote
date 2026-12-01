@@ -80,7 +80,7 @@ import com.feiji.bulletnotes.data.MarkdownParser
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 
-private data class MarkdownRenderPalette(
+internal data class MarkdownRenderPalette(
     val textColor: Color,
     val mutedColor: Color,
     val inlineCodeBg: Color,
@@ -94,7 +94,7 @@ private data class MarkdownRenderPalette(
 )
 
 @Composable
-private fun rememberMarkdownPalette(): MarkdownRenderPalette {
+internal fun rememberMarkdownPalette(): MarkdownRenderPalette {
     val isDark = LocalIsDarkTheme.current
     val onSurface = MaterialTheme.colorScheme.onSurface
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
@@ -174,6 +174,13 @@ class MarkdownHitTester {
             val parsed: MarkdownParser.ParsedInline
         ) : Segment()
 
+        class FormattedText(
+            override val coordinates: LayoutCoordinates,
+            val layout: TextLayoutResult,
+            val formatted: NoteTextFormatting.FormattedNoteText,
+            val rawBaseOffset: Int
+        ) : Segment()
+
         class CodeText(
             override val coordinates: LayoutCoordinates,
             val layout: TextLayoutResult,
@@ -205,6 +212,20 @@ class MarkdownHitTester {
     ) {
         if (coordinates != null && layout != null) {
             segments[key] = Segment.InlineText(coordinates, layout, parsed)
+        } else {
+            segments.remove(key)
+        }
+    }
+
+    fun registerFormattedText(
+        key: String,
+        coordinates: LayoutCoordinates?,
+        layout: TextLayoutResult?,
+        formatted: NoteTextFormatting.FormattedNoteText,
+        rawBaseOffset: Int = 0
+    ) {
+        if (coordinates != null && layout != null) {
+            segments[key] = Segment.FormattedText(coordinates, layout, formatted, rawBaseOffset)
         } else {
             segments.remove(key)
         }
@@ -292,30 +313,62 @@ class MarkdownHitTester {
     fun findLinkAt(containerCoords: LayoutCoordinates?, localInContainer: Offset): String? {
         if (containerCoords == null || !containerCoords.isAttached) return null
         for (segment in segments.values) {
-            if (segment !is Segment.InlineText) continue
-            val segCoords = segment.coordinates
-            if (!segCoords.isAttached) continue
-            val local = runCatching {
-                segCoords.localPositionOf(containerCoords, localInContainer)
-            }.getOrNull() ?: continue
-            val size = segCoords.size
-            if (local.x < 0f || local.y < 0f || local.x > size.width || local.y > size.height) {
-                continue
-            }
-            val layout = segment.layout
-            if (layout.lineCount == 0) continue
-            val line = layout.getLineForVerticalPosition(local.y).coerceIn(0, layout.lineCount - 1)
-            if (local.x < layout.getLineLeft(line) || local.x > layout.getLineRight(line)) {
-                continue
-            }
-            val displayOffset = layout.getOffsetForPosition(local)
-            val url = segment.parsed.findLinkAt(displayOffset)
-                ?: if (displayOffset > 0 && local.x < layout.getLineRight(line)) {
-                    segment.parsed.findLinkAt(displayOffset - 1)
-                } else {
-                    null
+            when (segment) {
+                is Segment.FormattedText -> {
+                    val segCoords = segment.coordinates
+                    if (!segCoords.isAttached) continue
+                    val local = runCatching {
+                        segCoords.localPositionOf(containerCoords, localInContainer)
+                    }.getOrNull() ?: continue
+                    val size = segCoords.size
+                    if (local.x < 0f || local.y < 0f || local.x > size.width || local.y > size.height) {
+                        continue
+                    }
+                    val layout = segment.layout
+                    if (layout.lineCount == 0) continue
+                    val line = layout.getLineForVerticalPosition(local.y).coerceIn(0, layout.lineCount - 1)
+                    if (local.x < layout.getLineLeft(line) || local.x > layout.getLineRight(line)) {
+                        continue
+                    }
+                    val transOffset = layout.getOffsetForPosition(local)
+                    val rawOffset = segment.formatted.offsetMapping.transformedToOriginal(transOffset)
+                    val url = segment.formatted.findUrlAtRawOffset(rawOffset)
+                        ?: if (rawOffset > 0 && local.x < layout.getLineRight(line)) {
+                            segment.formatted.findUrlAtRawOffset(rawOffset - 1)
+                        } else {
+                            null
+                        }
+                    if (url != null) return url
                 }
-            if (url != null) return url
+
+                is Segment.InlineText -> {
+                    val segCoords = segment.coordinates
+                    if (!segCoords.isAttached) continue
+                    val local = runCatching {
+                        segCoords.localPositionOf(containerCoords, localInContainer)
+                    }.getOrNull() ?: continue
+                    val size = segCoords.size
+                    if (local.x < 0f || local.y < 0f || local.x > size.width || local.y > size.height) {
+                        continue
+                    }
+                    val layout = segment.layout
+                    if (layout.lineCount == 0) continue
+                    val line = layout.getLineForVerticalPosition(local.y).coerceIn(0, layout.lineCount - 1)
+                    if (local.x < layout.getLineLeft(line) || local.x > layout.getLineRight(line)) {
+                        continue
+                    }
+                    val displayOffset = layout.getOffsetForPosition(local)
+                    val url = segment.parsed.findLinkAt(displayOffset)
+                        ?: if (displayOffset > 0 && local.x < layout.getLineRight(line)) {
+                            segment.parsed.findLinkAt(displayOffset - 1)
+                        } else {
+                            null
+                        }
+                    if (url != null) return url
+                }
+
+                else -> continue
+            }
         }
         return null
     }
@@ -359,6 +412,11 @@ class MarkdownHitTester {
         val clampedPos = Offset(clampedX, clampedY)
 
         return when (target) {
+            is Segment.FormattedText -> {
+                val transOff = target.layout.getOffsetForPosition(clampedPos)
+                target.rawBaseOffset + target.formatted.offsetMapping.transformedToOriginal(transOff)
+            }
+
             is Segment.InlineText -> {
                 val displayOff = target.layout.getOffsetForPosition(clampedPos)
                 target.parsed.mapDisplayOffsetToRaw(displayOff)
@@ -386,9 +444,9 @@ fun openSafeMarkdownUrl(context: Context, url: String) {
 }
 
 /**
- * 收起单行浏览态 Markdown 渲染：
- * - 保留正文正常字号、无序列表圆点与行内样式；
- * - 精准回报第一行高度和溢出状态，并向 hitTester 注册坐标映射供长按落光标与链接识别。
+ * 收起单行浏览态渲染：
+ * - 纯文本 + 有序/无序列表原样显示（保留 `- `、`* `、`+ `、`1. `，不再替换为圆点）；
+ * - 精准回报第一行高度和溢出状态，并向 hitTester 注册坐标映射供长按落光标与明文链接识别。
  */
 @Composable
 fun MarkdownCollapsedLine(
@@ -401,8 +459,18 @@ fun MarkdownCollapsedLine(
     modifier: Modifier = Modifier
 ) {
     val palette = rememberMarkdownPalette()
-    val parsed = remember(content) { MarkdownParser.parseCollapsedFirstLine(content) }
-    val annotated = remember(parsed, palette) { buildMarkdownAnnotatedString(parsed, palette) }
+    val transformation = rememberNoteVisualTransformation(
+        baseTextStyle = textStyle,
+        markerColor = palette.bulletColor,
+        linkColor = palette.linkColor
+    )
+
+    val (firstLineRaw, firstLineBaseOffset) = remember(content) {
+        extractFirstNonBlankLine(content)
+    }
+    val formatted = remember(firstLineRaw, transformation) {
+        transformation.format(firstLineRaw)
+    }
 
     val segmentKey = "collapsed_$noteId"
     var coords by remember(noteId, content) { mutableStateOf<LayoutCoordinates?>(null) }
@@ -413,7 +481,7 @@ fun MarkdownCollapsedLine(
     }
 
     Text(
-        text = annotated,
+        text = if (firstLineRaw.isEmpty()) AnnotatedString(" ") else formatted.annotatedString,
         style = textStyle,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -421,11 +489,11 @@ fun MarkdownCollapsedLine(
             .fillMaxWidth()
             .onGloballyPositioned { c ->
                 coords = c
-                hitTester?.registerInline(segmentKey, c, textLayout, parsed)
+                hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted, firstLineBaseOffset)
             },
         onTextLayout = { layout ->
             textLayout = layout
-            hitTester?.registerInline(segmentKey, coords, layout, parsed)
+            hitTester?.registerFormattedText(segmentKey, coords, layout, formatted, firstLineBaseOffset)
             if (layout.lineCount > 0) {
                 onFirstLineHeightMeasured(layout.getLineBottom(0) - layout.getLineTop(0))
             }
@@ -435,7 +503,9 @@ fun MarkdownCollapsedLine(
 }
 
 /**
- * 精简多行预览态 Markdown 渲染（用于关键词联想卡片 3 行预览、回收站 2 行摘要）。
+ * 精简多行预览态渲染（用于关键词联想卡片 3 行预览、回收站 2 行摘要）：
+ * - 与编辑态/展开态一致，保留有序/无序列表原样符号（`- ` / `1. `）及悬挂缩进与明文网址高亮；
+ * - 预览态不插入段间距虚拟行，以保证 `maxLines` 精准展示真实行数。
  */
 @Composable
 fun MarkdownPreviewText(
@@ -449,15 +519,22 @@ fun MarkdownPreviewText(
     hitTester: MarkdownHitTester? = null
 ) {
     val palette = rememberMarkdownPalette()
-    val previewPair = remember(content, maxLines) {
-        if (content.isBlank()) {
-            MarkdownParser.ParsedInline(emptyPlaceholder, IntArray(0), emptyList(), 0, 0) to false
-        } else {
-            MarkdownParser.parsePreviewLines(content, maxLines)
-        }
+    val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = LocalDensity.current
+    val previewTransformation = remember(textStyle, palette.bulletColor, palette.linkColor, textMeasurer, density) {
+        NoteTextFormatting.NoteVisualTransformation(
+            baseTextStyle = textStyle,
+            markerColor = palette.bulletColor,
+            linkColor = palette.linkColor,
+            textMeasurer = textMeasurer,
+            density = density,
+            paragraphSpacing = 0.sp,
+            listItemSpacing = 0.sp
+        )
     }
-    val parsed = previewPair.first
-    val annotated = remember(parsed, palette) { buildMarkdownAnnotatedString(parsed, palette) }
+    val formatted = remember(content, previewTransformation) {
+        previewTransformation.format(content)
+    }
 
     val segmentKey = "preview_$maxLines"
     var coords by remember(content, maxLines) { mutableStateOf<LayoutCoordinates?>(null) }
@@ -468,7 +545,7 @@ fun MarkdownPreviewText(
     }
 
     Text(
-        text = annotated,
+        text = if (content.isBlank()) AnnotatedString(emptyPlaceholder) else formatted.annotatedString,
         style = textStyle,
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
@@ -476,23 +553,24 @@ fun MarkdownPreviewText(
             .fillMaxWidth()
             .onGloballyPositioned { c ->
                 coords = c
-                hitTester?.registerInline(segmentKey, c, textLayout, parsed)
+                hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted)
             },
         onTextLayout = { layout ->
             textLayout = layout
-            hitTester?.registerInline(segmentKey, coords, layout, parsed)
+            hitTester?.registerFormattedText(segmentKey, coords, layout, formatted)
             if (layout.lineCount > 0) {
                 onFirstLineHeightMeasured?.invoke(layout.getLineBottom(0) - layout.getLineTop(0))
             }
-            onOverflowChanged?.invoke(layout.hasVisualOverflow || previewPair.second)
+            onOverflowChanged?.invoke(layout.hasVisualOverflow)
         }
     )
 }
 
 /**
- * 展开浏览态完整 Markdown 块级渲染：
- * - 支持 H1–H3、粗/斜/删除线、行内代码、代码块、引用块、无序列表（保留圆点）、有序列表、任务复选框、分割线、安全链接；
- * - 任务复选框支持直接单击切换并写回原文；链接点击与长按落光标由外层统一手势通过 hitTester 协调。
+ * 展开浏览态同源渲染（单个 Text）：
+ * - 与编辑态 BasicTextField 共用完全相同的 NoteVisualTransformation（行高、`\n` 独立段间距、
+ *   有序/无序列表原样前缀与悬挂缩进、明文网址高亮），实现切换模式零跳动；
+ * - 链接点击与长按落光标由外层统一手势通过 hitTester 直接查询唯一 TextLayoutResult 完成。
  */
 @Composable
 fun MarkdownExpandedContent(
@@ -502,319 +580,62 @@ fun MarkdownExpandedContent(
     onFirstLineHeightMeasured: (Float) -> Unit,
     hitTester: MarkdownHitTester? = null,
     onToggleTask: ((updatedContent: String) -> Unit)? = null,
+    visualTransformation: NoteTextFormatting.NoteVisualTransformation? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = rememberMarkdownPalette()
-    val blocks = remember(content) { MarkdownParser.parseBlocks(content) }
-    val latestContent = rememberUpdatedState(content)
-    val latestOnToggleTask = rememberUpdatedState(onToggleTask)
-
-    if (blocks.isEmpty()) {
-        Text(
-            text = " ",
-            style = baseTextStyle,
-            modifier = modifier.fillMaxWidth(),
-            onTextLayout = { layout ->
-                if (layout.lineCount > 0) {
-                    onFirstLineHeightMeasured(layout.getLineBottom(0) - layout.getLineTop(0))
-                }
-            }
-        )
-        return
+    val activeTransformation = visualTransformation ?: rememberNoteVisualTransformation(
+        baseTextStyle = baseTextStyle,
+        markerColor = palette.bulletColor,
+        linkColor = palette.linkColor
+    )
+    val formatted = remember(content, activeTransformation) {
+        activeTransformation.format(content)
     }
 
-    fun MarkdownParser.MarkdownBlock.isListItem(): Boolean =
-        this is MarkdownParser.MarkdownBlock.UnorderedListItem ||
-            this is MarkdownParser.MarkdownBlock.OrderedListItem ||
-            this is MarkdownParser.MarkdownBlock.TaskListItem
+    val segmentKey = "expanded_$noteId"
+    var coords by remember(noteId, content) { mutableStateOf<LayoutCoordinates?>(null) }
+    var textLayout by remember(noteId, content) { mutableStateOf<TextLayoutResult?>(null) }
 
-    Column(
-        modifier = modifier.fillMaxWidth()
-    ) {
-        blocks.forEachIndexed { index, block ->
-            if (index > 0) {
-                val prev = blocks[index - 1]
-                val gapDp = when {
-                    prev is MarkdownParser.MarkdownBlock.BlankLine ||
-                        block is MarkdownParser.MarkdownBlock.BlankLine -> 0.dp
-                    block is MarkdownParser.MarkdownBlock.Heading -> 14.dp
-                    prev is MarkdownParser.MarkdownBlock.Heading -> 6.dp
-                    prev.isListItem() && block.isListItem() -> 5.dp
-                    else -> 10.dp
-                }
-                if (gapDp > 0.dp) {
-                    Spacer(modifier = Modifier.height(gapDp))
-                }
-            }
+    DisposableEffect(hitTester, segmentKey) {
+        onDispose { hitTester?.unregister(segmentKey) }
+    }
 
-            val measureFirst: ((TextLayoutResult) -> Unit)? = if (index == 0) {
-                { layout ->
-                    if (layout.lineCount > 0) {
-                        onFirstLineHeightMeasured(layout.getLineBottom(0) - layout.getLineTop(0))
-                    }
-                }
-            } else {
-                null
-            }
-
-            when (block) {
-                is MarkdownParser.MarkdownBlock.BlankLine -> {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-
-                is MarkdownParser.MarkdownBlock.HorizontalRule -> {
-                    HorizontalDivider(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        thickness = 1.dp,
-                        color = palette.ruleColor
-                    )
-                }
-
-                is MarkdownParser.MarkdownBlock.Heading -> {
-                    val baseSize = if (baseTextStyle.fontSize.value > 0f) baseTextStyle.fontSize else 16.sp
-                    val (scale, weight) = when (block.level) {
-                        1 -> 1.24f to FontWeight.Bold
-                        2 -> 1.14f to FontWeight.SemiBold
-                        else -> 1.07f to FontWeight.SemiBold
-                    }
-                    val headingStyle = baseTextStyle.copy(
-                        fontSize = baseSize * scale,
-                        lineHeight = if (baseTextStyle.lineHeight.value > 0f) baseTextStyle.lineHeight * scale else (baseSize * scale * 1.4f),
-                        fontWeight = weight
-                    )
-                    MarkdownInlineText(
-                        segmentKey = "b_${noteId}_$index",
-                        parsed = block.inline,
-                        style = headingStyle,
-                        palette = palette,
-                        hitTester = hitTester,
-                        onFirstLineLayout = measureFirst
-                    )
-                }
-
-                is MarkdownParser.MarkdownBlock.Quote -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(palette.quoteBarColor)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            block.lines.forEachIndexed { lineIdx, lineInline ->
-                                MarkdownInlineText(
-                                    segmentKey = "q_${noteId}_${index}_$lineIdx",
-                                    parsed = lineInline,
-                                    style = baseTextStyle.copy(color = palette.quoteTextColor),
-                                    palette = palette,
-                                    hitTester = hitTester,
-                                    onFirstLineLayout = if (index == 0 && lineIdx == 0) measureFirst else null
-                                )
-                            }
-                        }
-                    }
-                }
-
-                is MarkdownParser.MarkdownBlock.CodeBlock -> {
-                    val codeTextStyle = baseTextStyle.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.5.sp,
-                        lineHeight = 20.sp
-                    )
-                    val codeKey = "code_${noteId}_$index"
-                    var codeCoords by remember(codeKey, block.code) { mutableStateOf<LayoutCoordinates?>(null) }
-                    var codeLayout by remember(codeKey, block.code) { mutableStateOf<TextLayoutResult?>(null) }
-                    DisposableEffect(hitTester, codeKey) {
-                        onDispose { hitTester?.unregister(codeKey) }
-                    }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(palette.codeBlockBg)
-                            .border(1.dp, palette.codeBlockBorder, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                    ) {
-                        if (block.language.isNotEmpty()) {
-                            Text(
-                                text = block.language,
-                                fontSize = 11.sp,
-                                color = palette.mutedColor,
-                                modifier = Modifier.padding(bottom = 4.dp)
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                        ) {
-                            Text(
-                                text = block.code.ifEmpty { " " },
-                                style = codeTextStyle,
-                                modifier = Modifier.onGloballyPositioned { c ->
-                                    codeCoords = c
-                                    hitTester?.registerCode(
-                                        codeKey,
-                                        c,
-                                        codeLayout,
-                                        block.codeRawStart,
-                                        block.rawEnd
-                                    )
-                                },
-                                onTextLayout = { layout ->
-                                    codeLayout = layout
-                                    hitTester?.registerCode(
-                                        codeKey,
-                                        codeCoords,
-                                        layout,
-                                        block.codeRawStart,
-                                        block.rawEnd
-                                    )
-                                    measureFirst?.invoke(layout)
-                                }
-                            )
-                        }
-                    }
-                }
-
-                is MarkdownParser.MarkdownBlock.UnorderedListItem -> {
-                    val indentDp = (block.indentLevel * 16).dp
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = indentDp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Text(
-                            text = "•",
-                            style = baseTextStyle.copy(
-                                color = palette.bulletColor,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            modifier = Modifier.padding(end = 7.dp)
-                        )
-                        MarkdownInlineText(
-                            segmentKey = "ul_${noteId}_$index",
-                            parsed = block.inline,
-                            style = baseTextStyle,
-                            palette = palette,
-                            hitTester = hitTester,
-                            onFirstLineLayout = measureFirst,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                is MarkdownParser.MarkdownBlock.OrderedListItem -> {
-                    val indentDp = (block.indentLevel * 16).dp
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = indentDp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Text(
-                            text = block.marker,
-                            style = baseTextStyle.copy(color = palette.mutedColor),
-                            modifier = Modifier.padding(end = 6.dp)
-                        )
-                        MarkdownInlineText(
-                            segmentKey = "ol_${noteId}_$index",
-                            parsed = block.inline,
-                            style = baseTextStyle,
-                            palette = palette,
-                            hitTester = hitTester,
-                            onFirstLineLayout = measureFirst,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                is MarkdownParser.MarkdownBlock.TaskListItem -> {
-                    val indentDp = (block.indentLevel * 16).dp
-                    val taskTextStyle = if (block.checked) {
-                        baseTextStyle.copy(
-                            color = palette.mutedColor,
-                            textDecoration = TextDecoration.LineThrough
-                        )
-                    } else {
-                        baseTextStyle
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = indentDp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 3.dp, end = 7.dp)
-                                .size(20.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable(enabled = latestOnToggleTask.value != null) {
-                                    val updated = MarkdownParser.toggleTaskCheckbox(
-                                        latestContent.value,
-                                        block.checkboxCharRawIndex
-                                    )
-                                    if (updated != latestContent.value) {
-                                        latestOnToggleTask.value?.invoke(updated)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            TaskCheckboxGlyph(
-                                checked = block.checked,
-                                color = if (block.checked) palette.mutedColor else palette.bulletColor
-                            )
-                        }
-                        MarkdownInlineText(
-                            segmentKey = "task_${noteId}_$index",
-                            parsed = block.inline,
-                            style = taskTextStyle,
-                            palette = palette,
-                            baseTextDecoration = if (block.checked) TextDecoration.LineThrough else null,
-                            hitTester = hitTester,
-                            onFirstLineLayout = measureFirst,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                is MarkdownParser.MarkdownBlock.Image -> {
-                    MarkdownLocalImageBlock(
-                        segmentKey = "img_${noteId}_$index",
-                        block = block,
-                        palette = palette,
-                        hitTester = hitTester,
-                        isFirstBlock = index == 0,
-                        onFirstLineHeightMeasured = onFirstLineHeightMeasured
-                    )
-                }
-
-                is MarkdownParser.MarkdownBlock.Paragraph -> {
-                    MarkdownInlineText(
-                        segmentKey = "p_${noteId}_$index",
-                        parsed = block.inline,
-                        style = baseTextStyle,
-                        palette = palette,
-                        hitTester = hitTester,
-                        onFirstLineLayout = measureFirst
-                    )
-                }
+    Text(
+        text = if (content.isEmpty()) AnnotatedString(" ") else formatted.annotatedString,
+        style = baseTextStyle,
+        modifier = modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { c ->
+                coords = c
+                hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted)
+            },
+        onTextLayout = { layout ->
+            textLayout = layout
+            hitTester?.registerFormattedText(segmentKey, coords, layout, formatted)
+            if (layout.lineCount > 0) {
+                onFirstLineHeightMeasured(layout.getLineBottom(0) - layout.getLineTop(0))
             }
         }
+    )
+}
+
+private fun extractFirstNonBlankLine(content: String): Pair<String, Int> {
+    if (content.isEmpty()) return "" to 0
+    var lineStart = 0
+    while (lineStart <= content.length) {
+        val nextBreak = content.indexOf('\n', lineStart)
+        val lineEnd = if (nextBreak < 0) content.length else nextBreak
+        val slice = content.substring(lineStart, lineEnd)
+        if (slice.isNotBlank()) {
+            return slice to lineStart
+        }
+        if (nextBreak < 0) break
+        lineStart = nextBreak + 1
     }
+    val firstBreak = content.indexOf('\n')
+    val end = if (firstBreak < 0) content.length else firstBreak
+    return content.substring(0, end) to 0
 }
 
 @Composable

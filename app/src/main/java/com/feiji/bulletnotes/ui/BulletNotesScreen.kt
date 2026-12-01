@@ -1955,6 +1955,16 @@ fun BulletNoteRow(
         }
     }
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
+    val noteRenderPalette = rememberMarkdownPalette()
+    val noteParagraphStyle = MaterialTheme.typography.bodyLarge.copy(
+        color = MaterialTheme.colorScheme.onSurface,
+        lineHeight = bodyLineHeight
+    )
+    val noteVisualTransformation = rememberNoteVisualTransformation(
+        baseTextStyle = noteParagraphStyle,
+        markerColor = noteRenderPalette.bulletColor,
+        linkColor = noteRenderPalette.linkColor
+    )
 
     // 当 ViewModel 完成选图或视频落库后，同步到当前编辑态附件列表。
     LaunchedEffect(isEditing, imageImportEvent?.eventId) {
@@ -2114,9 +2124,13 @@ fun BulletNoteRow(
             ?: return@LaunchedEffect
         val viewport = listViewportBounds ?: return@LaunchedEffect
 
-        // 不使用任何视觉文本转换，布局中的光标索引与原始文本索引一致。
-        val cursorPosition = editValue.selection.end.coerceIn(0, editValue.text.length)
-        val cursor = layout.getCursorRect(cursorPosition)
+        val rawCursorPosition = editValue.selection.end.coerceIn(0, editValue.text.length)
+        val transformedCursorPosition = noteVisualTransformation
+            .format(editValue.text)
+            .offsetMapping
+            .originalToTransformed(rawCursorPosition)
+            .coerceIn(0, layout.layoutInput.text.length)
+        val cursor = layout.getCursorRect(transformedCursorPosition)
 
         // 将光标底部从输入框局部坐标转换为屏幕根坐标。
         val cursorRoot = fieldCoordinates.localToRoot(
@@ -2277,12 +2291,9 @@ fun BulletNoteRow(
                     )
             ) {
                 if (!isEditing) {
-                    val paragraphStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        lineHeight = bodyLineHeight
-                    )
+                    val paragraphStyle = noteParagraphStyle
                     if (isExpanded) {
-                        // 展开浏览模式：完整 Markdown 块级渲染 + 朋友圈风格图片附件宫格（不限高度）。
+                        // 展开浏览模式：与编辑态同源的单控件文本渲染 + 朋友圈风格图片附件宫格（不限高度）。
                         Column(modifier = Modifier.fillMaxWidth()) {
                             if (note.content.isNotBlank() || persistedAttachments.isEmpty()) {
                                 MarkdownExpandedContent(
@@ -2291,7 +2302,8 @@ fun BulletNoteRow(
                                     baseTextStyle = paragraphStyle,
                                     onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
                                     hitTester = markdownHitTester,
-                                    onToggleTask = onTaskToggle
+                                    onToggleTask = onTaskToggle,
+                                    visualTransformation = noteVisualTransformation
                                 )
                             }
                             if (persistedAttachments.isNotEmpty()) {
@@ -2369,13 +2381,19 @@ fun BulletNoteRow(
                     val smartSelectionController = remember(note.id, isEditing) {
                         SmartSelectionController()
                     }
+                    smartSelectionController.offsetMapping =
+                        noteVisualTransformation.format(editValue.text).offsetMapping
                     Column(modifier = Modifier.fillMaxWidth()) {
                         BasicTextField(
                             value = editValue,
                             onValueChange = { incoming ->
-                                val newValue = smartSelectionController.adjustIncomingValue(
+                                val smartAdjusted = smartSelectionController.adjustIncomingValue(
                                     previous = editValue,
                                     incoming = incoming
+                                )
+                                val newValue = NoteTextFormatting.applyListAutoContinuation(
+                                    previous = editValue,
+                                    incoming = smartAdjusted
                                 )
                                 val textChanged = newValue.text != editValue.text
                                 editValue = newValue
@@ -2396,11 +2414,9 @@ fun BulletNoteRow(
                                 .onGloballyPositioned { coordinates ->
                                     textFieldCoordinates = coordinates
                                 },
-                            // 编辑时段内行高保持系统主题默认值，不整体放大行高。
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface,
-                                lineHeight = bodyLineHeight
-                            ),
+                            // 与展开浏览模式共享完全相同的字号、行高、段间距与列表悬挂缩进。
+                            textStyle = noteParagraphStyle,
+                            visualTransformation = noteVisualTransformation,
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                             onTextLayout = { layout ->
                                 textLayout = layout
@@ -2598,9 +2614,9 @@ fun BulletNoteRow(
                 }
             }
 
-            // 浏览状态下：仅当该条笔记存在未来闹钟时，在行末极淡显示闹钟图标与时间；
-            // 仅日期浏览界面可点击修改，搜索界面只读不可设置。
-            if (!isEditing) {
+            // 收起单行浏览状态下：仅当该条笔记存在未来闹钟时，在行末极淡显示闹钟图标与时间；
+            // 展开浏览态的闹钟已移至正文下方，确保展开浏览与编辑模式正文行宽完全一致。
+            if (!isEditing && !isExpanded) {
                 val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
                     it > System.currentTimeMillis()
                 }
@@ -2631,6 +2647,54 @@ fun BulletNoteRow(
                         Text(
                             text = NoteAlarmScheduler.formatCompactAlarmTime(
                                 activeAlarmMillis,
+                                note.dateString
+                            ),
+                            fontSize = 12.sp,
+                            color = mutedColor,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        // 展开浏览态有效闹钟置于正文/附件下方右对齐，既不占用正文行宽，也不与正文点击收起手势冲突。
+        if (!isEditing && isExpanded) {
+            val expandedActiveAlarmMillis = note.alarmTimeMillis?.takeIf {
+                it > System.currentTimeMillis()
+            }
+            if (expandedActiveAlarmMillis != null) {
+                val mutedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 36.dp, top = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .then(
+                                if (allowAlarm) {
+                                    Modifier.clickable(onClick = onAlarmClick)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AlarmClockIcon(
+                            color = mutedColor,
+                            strokeWidthDp = 1.4f,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = NoteAlarmScheduler.formatCompactAlarmTime(
+                                expandedActiveAlarmMillis,
                                 note.dateString
                             ),
                             fontSize = 12.sp,
@@ -3090,11 +3154,17 @@ private fun KeywordHintCard(
                         }
                     )
             ) {
+                val hintRenderPalette = rememberMarkdownPalette()
+                val hintParagraphStyle = MaterialTheme.typography.bodyLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    lineHeight = bodyLineHeight
+                )
+                val hintVisualTransformation = rememberNoteVisualTransformation(
+                    baseTextStyle = hintParagraphStyle,
+                    markerColor = hintRenderPalette.bulletColor,
+                    linkColor = hintRenderPalette.linkColor
+                )
                 if (!isEditingHint) {
-                    val paragraphStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        lineHeight = bodyLineHeight
-                    )
                     if (isExpanded) {
                         Box(
                             modifier = Modifier
@@ -3108,10 +3178,11 @@ private fun KeywordHintCard(
                                     MarkdownExpandedContent(
                                         noteId = hintNote.id,
                                         content = hintNote.content,
-                                        baseTextStyle = paragraphStyle,
+                                        baseTextStyle = hintParagraphStyle,
                                         onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
                                         hitTester = hintHitTester,
-                                        onToggleTask = onTaskToggle
+                                        onToggleTask = onTaskToggle,
+                                        visualTransformation = hintVisualTransformation
                                     )
                                 }
                                 if (hintAttachments.isNotEmpty()) {
@@ -3130,7 +3201,7 @@ private fun KeywordHintCard(
                             }
                         }
                     } else {
-                        // 默认最多展开 3 行；渲染行内 Markdown 并保留无序列表圆点。
+                        // 默认最多展开 3 行；保留有序/无序列表原样符号与悬挂缩进。
                         val emptyFallback = when {
                             hintAttachments.any { it.isVideo } -> "[视频]"
                             hintAttachments.size == 1 -> "[图片]"
@@ -3140,7 +3211,7 @@ private fun KeywordHintCard(
                         MarkdownPreviewText(
                             content = hintNote.content,
                             maxLines = 3,
-                            textStyle = paragraphStyle,
+                            textStyle = hintParagraphStyle,
                             modifier = Modifier.padding(end = 10.dp),
                             emptyPlaceholder = emptyFallback,
                             onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
@@ -3152,12 +3223,18 @@ private fun KeywordHintCard(
                     val hintSmartSelectionController = remember(hintNote.id, isEditingHint) {
                         SmartSelectionController()
                     }
+                    hintSmartSelectionController.offsetMapping =
+                        hintVisualTransformation.format(hintEditValue.text).offsetMapping
                     BasicTextField(
                         value = hintEditValue,
                         onValueChange = { incoming ->
-                            val newValue = hintSmartSelectionController.adjustIncomingValue(
+                            val smartAdjusted = hintSmartSelectionController.adjustIncomingValue(
                                 previous = hintEditValue,
                                 incoming = incoming
+                            )
+                            val newValue = NoteTextFormatting.applyListAutoContinuation(
+                                previous = hintEditValue,
+                                incoming = smartAdjusted
                             )
                             val textChanged = newValue.text != hintEditValue.text
                             hintEditValue = newValue
@@ -3168,10 +3245,8 @@ private fun KeywordHintCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(hintFocusRequester),
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            lineHeight = bodyLineHeight
-                        ),
+                        textStyle = hintParagraphStyle,
+                        visualTransformation = hintVisualTransformation,
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         onTextLayout = { layout ->
                             hintSmartSelectionController.layout = layout
@@ -3188,7 +3263,7 @@ private fun KeywordHintCard(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(end = 10.dp)
-                                        .heightIn(max = 200.dp)
+                                        .heightIn(max = 220.dp)
                                         .verticalScroll(rememberScrollState())
                                 ) {
                                     Box(

@@ -618,39 +618,11 @@ object MarkdownParser {
     }
 
     /**
-     * 生成供全文搜索使用的纯文本：忽略所有 Markdown 标记字符，
-     * 使得搜索“重要会议”可以命中“**重要**会议”，搜索“项目计划”可以命中“# 项目[计划](url)”。
+     * 生成供全文搜索使用的纯文本：当前笔记采用纯文本 + 有序/无序列表同源渲染，
+     * 所见字符即原文内容，直接返回原文即可确保搜索命中与界面显示一致。
      */
     fun stripMarkdownForSearch(source: String): String {
-        if (source.isEmpty()) return ""
-        val blocks = parseBlocks(source)
-        if (blocks.isEmpty()) return ""
-        val sb = StringBuilder(source.length)
-        for (i in blocks.indices) {
-            if (i > 0) sb.append('\n')
-            when (val b = blocks[i]) {
-                is MarkdownBlock.Heading -> sb.append(b.inline.displayText)
-                is MarkdownBlock.Quote -> {
-                    b.lines.forEachIndexed { idx, l ->
-                        if (idx > 0) sb.append('\n')
-                        sb.append(l.displayText)
-                    }
-                }
-                is MarkdownBlock.CodeBlock -> sb.append(b.code)
-                is MarkdownBlock.UnorderedListItem -> sb.append(b.inline.displayText)
-                is MarkdownBlock.OrderedListItem -> sb.append(b.inline.displayText)
-                is MarkdownBlock.TaskListItem -> sb.append(b.inline.displayText)
-                is MarkdownBlock.HorizontalRule -> Unit
-                is MarkdownBlock.Image -> {
-                    if (b.alt.isNotBlank()) {
-                        sb.append(b.alt)
-                    }
-                }
-                is MarkdownBlock.Paragraph -> sb.append(b.inline.displayText)
-                is MarkdownBlock.BlankLine -> Unit
-            }
-        }
-        return sb.toString()
+        return source
     }
 
     /**
