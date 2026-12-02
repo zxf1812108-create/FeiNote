@@ -332,6 +332,37 @@ class MarkdownHitTester {
         return null
     }
 
+    fun findTaskToggleIndexAt(containerCoords: LayoutCoordinates?, localInContainer: Offset): Int? {
+        if (containerCoords == null || !containerCoords.isAttached) return null
+        for (segment in segments.values) {
+            if (segment !is Segment.FormattedText) continue
+            if (segment.formatted.taskCheckboxes.isEmpty()) continue
+            val segCoords = segment.coordinates
+            if (!segCoords.isAttached) continue
+            val local = runCatching {
+                segCoords.localPositionOf(containerCoords, localInContainer)
+            }.getOrNull() ?: continue
+            val size = segCoords.size
+            if (local.x < 0f || local.y < 0f || local.x > size.width || local.y > size.height) {
+                continue
+            }
+            val layout = segment.layout
+            if (layout.lineCount == 0) continue
+            val line = layout.getLineForVerticalPosition(local.y).coerceIn(0, layout.lineCount - 1)
+            if (local.x < layout.getLineLeft(line) - 8f || local.x > layout.getLineRight(line) + 8f) {
+                continue
+            }
+            val transOffset = layout.getOffsetForPosition(local)
+            val rawOffset = segment.formatted.offsetMapping.transformedToOriginal(transOffset)
+            val hit = segment.formatted.findTaskCheckboxAtRawOffset(rawOffset)
+                ?: if (rawOffset > 0) segment.formatted.findTaskCheckboxAtRawOffset(rawOffset - 1) else null
+            if (hit != null) {
+                return segment.rawBaseOffset + hit.statusCharRawIndex
+            }
+        }
+        return null
+    }
+
     fun findLinkAt(containerCoords: LayoutCoordinates?, localInContainer: Offset): String? {
         if (containerCoords == null || !containerCoords.isAttached) return null
         for (segment in segments.values) {
@@ -467,8 +498,8 @@ fun openSafeMarkdownUrl(context: Context, url: String) {
 
 /**
  * 收起单行浏览态渲染：
- * - 纯文本 + 有序/无序列表原样显示（保留 `- `、`* `、`+ `、`1. `，不再替换为圆点）；
- * - 精准回报第一行高度和溢出状态，并向 hitTester 注册坐标映射供长按落光标与明文链接识别。
+ * - 与编辑态同源的 Markdown 排版（保留语法字符原样占位，含标题、任务框、列表、引用、行内强调、分隔线等）；
+ * - 精准回报第一行高度和溢出状态，并向 hitTester 注册坐标映射供长按落光标、任务勾选与链接识别。
  */
 @Composable
 fun MarkdownCollapsedLine(
@@ -480,11 +511,10 @@ fun MarkdownCollapsedLine(
     hitTester: MarkdownHitTester? = null,
     modifier: Modifier = Modifier
 ) {
-    val palette = rememberMarkdownPalette()
+    val palette = rememberNoteFormatPalette()
     val transformation = rememberNoteVisualTransformation(
         baseTextStyle = textStyle,
-        markerColor = palette.bulletColor,
-        linkColor = palette.linkColor
+        palette = palette
     )
 
     val (firstLineRaw, firstLineBaseOffset) = remember(content) {
@@ -509,6 +539,7 @@ fun MarkdownCollapsedLine(
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .fillMaxWidth()
+            .drawNoteDecorations(formatted = formatted, textLayout = textLayout, palette = palette)
             .onGloballyPositioned { c ->
                 coords = c
                 hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted, firstLineBaseOffset)
@@ -526,7 +557,7 @@ fun MarkdownCollapsedLine(
 
 /**
  * 精简多行预览态渲染（用于关键词联想卡片 3 行预览、回收站 2 行摘要）：
- * - 与编辑态/展开态一致，保留有序/无序列表原样符号（`- ` / `1. `）及悬挂缩进与明文网址高亮；
+ * - 与编辑态/展开态同源渲染全部已支持的 Markdown 格式与块级装饰；
  * - 预览态不插入段间距虚拟行，以保证 `maxLines` 精准展示真实行数。
  */
 @Composable
@@ -540,20 +571,13 @@ fun MarkdownPreviewText(
     onOverflowChanged: ((Boolean) -> Unit)? = null,
     hitTester: MarkdownHitTester? = null
 ) {
-    val palette = rememberMarkdownPalette()
-    val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
-    val density = LocalDensity.current
-    val previewTransformation = remember(textStyle, palette.bulletColor, palette.linkColor, textMeasurer, density) {
-        NoteTextFormatting.NoteVisualTransformation(
-            baseTextStyle = textStyle,
-            markerColor = palette.bulletColor,
-            linkColor = palette.linkColor,
-            textMeasurer = textMeasurer,
-            density = density,
-            paragraphSpacing = 0.sp,
-            listItemSpacing = 0.sp
-        )
-    }
+    val palette = rememberNoteFormatPalette()
+    val previewTransformation = rememberNoteVisualTransformation(
+        baseTextStyle = textStyle,
+        palette = palette,
+        paragraphSpacing = 0.sp,
+        listItemSpacing = 0.sp
+    )
     val formatted = remember(content, previewTransformation) {
         previewTransformation.format(content)
     }
@@ -573,6 +597,7 @@ fun MarkdownPreviewText(
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .fillMaxWidth()
+            .drawNoteDecorations(formatted = formatted, textLayout = textLayout, palette = palette)
             .onGloballyPositioned { c ->
                 coords = c
                 hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted)
@@ -590,9 +615,9 @@ fun MarkdownPreviewText(
 
 /**
  * 展开浏览态同源渲染（单个 Text）：
- * - 与编辑态 BasicTextField 共用完全相同的 NoteVisualTransformation（行高、`\n` 独立段间距、
- *   有序/无序列表原样前缀与悬挂缩进、明文网址高亮），实现切换模式零跳动；
- * - 链接点击与长按落光标由外层统一手势通过 hitTester 直接查询唯一 TextLayoutResult 完成。
+ * - 与编辑态 BasicTextField 共用完全相同的 NoteVisualTransformation 与 drawNoteDecorations 装饰层，
+ *   实现编辑与浏览 100% 像素级零跳动；
+ * - 任务勾选、链接点击与长按落光标由外层统一手势通过 hitTester 直接查询唯一 TextLayoutResult 完成。
  */
 @Composable
 fun MarkdownExpandedContent(
@@ -603,13 +628,13 @@ fun MarkdownExpandedContent(
     hitTester: MarkdownHitTester? = null,
     onToggleTask: ((updatedContent: String) -> Unit)? = null,
     visualTransformation: NoteTextFormatting.NoteVisualTransformation? = null,
+    palette: NoteFormatPalette? = null,
     modifier: Modifier = Modifier
 ) {
-    val palette = rememberMarkdownPalette()
+    val activePalette = palette ?: rememberNoteFormatPalette()
     val activeTransformation = visualTransformation ?: rememberNoteVisualTransformation(
         baseTextStyle = baseTextStyle,
-        markerColor = palette.bulletColor,
-        linkColor = palette.linkColor
+        palette = activePalette
     )
     val formatted = remember(content, activeTransformation) {
         activeTransformation.format(content)
@@ -628,6 +653,7 @@ fun MarkdownExpandedContent(
         style = baseTextStyle,
         modifier = modifier
             .fillMaxWidth()
+            .drawNoteDecorations(formatted = formatted, textLayout = textLayout, palette = activePalette)
             .onGloballyPositioned { c ->
                 coords = c
                 hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted)

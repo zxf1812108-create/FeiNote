@@ -1967,15 +1967,14 @@ fun BulletNoteRow(
         }
     }
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
-    val noteRenderPalette = rememberMarkdownPalette()
+    val noteFormatPalette = rememberNoteFormatPalette()
     val noteParagraphStyle = MaterialTheme.typography.bodyLarge.copy(
         color = MaterialTheme.colorScheme.onSurface,
         lineHeight = bodyLineHeight
     )
     val noteVisualTransformation = rememberNoteVisualTransformation(
         baseTextStyle = noteParagraphStyle,
-        markerColor = noteRenderPalette.bulletColor,
-        linkColor = noteRenderPalette.linkColor
+        palette = noteFormatPalette
     )
 
     // 当 ViewModel 完成选图或视频落库后，同步到当前编辑态附件列表。
@@ -2244,28 +2243,50 @@ fun BulletNoteRow(
                                                 if (clickedImage != null) {
                                                     onImageClick(clickedImage)
                                                 } else {
-                                                    val url = latestHitTester.value.findLinkAt(
+                                                    val taskIdx = latestHitTester.value.findTaskToggleIndexAt(
                                                         dragCoordinates,
                                                         tapLocalOffset
                                                     )
-                                                    if (url != null) {
-                                                        openSafeMarkdownUrl(context, url)
+                                                    val toggled = taskIdx?.let {
+                                                        NoteTextFormatting.applyTaskToggle(latestNoteContent.value, it)
+                                                    }
+                                                    if (toggled != null) {
+                                                        onTaskToggle(toggled)
                                                     } else {
-                                                        onToggleExpand(false)
+                                                        val url = latestHitTester.value.findLinkAt(
+                                                            dragCoordinates,
+                                                            tapLocalOffset
+                                                        )
+                                                        if (url != null) {
+                                                            openSafeMarkdownUrl(context, url)
+                                                        } else {
+                                                            onToggleExpand(false)
+                                                        }
                                                     }
                                                 }
                                             }
                                         } else if (latestIsCollapsedMultiLine.value) {
                                             onToggleExpand(true)
                                         } else {
-                                            val url = latestHitTester.value.findLinkAt(
+                                            val taskIdx = latestHitTester.value.findTaskToggleIndexAt(
                                                 dragCoordinates,
                                                 tapLocalOffset
                                             )
-                                            if (url != null) {
-                                                openSafeMarkdownUrl(context, url)
+                                            val toggled = taskIdx?.let {
+                                                NoteTextFormatting.applyTaskToggle(latestNoteContent.value, it)
+                                            }
+                                            if (toggled != null) {
+                                                onTaskToggle(toggled)
                                             } else {
-                                                onSingleLineTap()
+                                                val url = latestHitTester.value.findLinkAt(
+                                                    dragCoordinates,
+                                                    tapLocalOffset
+                                                )
+                                                if (url != null) {
+                                                    openSafeMarkdownUrl(context, url)
+                                                } else {
+                                                    onSingleLineTap()
+                                                }
                                             }
                                         }
                                     },
@@ -2327,7 +2348,8 @@ fun BulletNoteRow(
                                     onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
                                     hitTester = markdownHitTester,
                                     onToggleTask = onTaskToggle,
-                                    visualTransformation = noteVisualTransformation
+                                    visualTransformation = noteVisualTransformation,
+                                    palette = noteFormatPalette
                                 )
                             }
                             if (persistedAttachments.isNotEmpty()) {
@@ -2405,8 +2427,8 @@ fun BulletNoteRow(
                     val smartSelectionController = remember(note.id, isEditing) {
                         SmartSelectionController()
                     }
-                    smartSelectionController.offsetMapping =
-                        noteVisualTransformation.format(editValue.text).offsetMapping
+                    val formattedEdit = noteVisualTransformation.format(editValue.text)
+                    smartSelectionController.offsetMapping = formattedEdit.offsetMapping
                     Column(modifier = Modifier.fillMaxWidth()) {
                         BasicTextField(
                             value = editValue,
@@ -2438,7 +2460,7 @@ fun BulletNoteRow(
                                 .onGloballyPositioned { coordinates ->
                                     textFieldCoordinates = coordinates
                                 },
-                            // 与展开浏览模式共享完全相同的字号、行高、段间距与列表悬挂缩进。
+                            // 与展开浏览模式共享完全相同的排版变换与块级装饰绘制。
                             textStyle = noteParagraphStyle,
                             visualTransformation = noteVisualTransformation,
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -2457,6 +2479,11 @@ fun BulletNoteRow(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .drawNoteDecorations(
+                                            formatted = formattedEdit,
+                                            textLayout = textLayout,
+                                            palette = noteFormatPalette
+                                        )
                                         .smartSelectionObserver(
                                             key = note.id,
                                             controller = smartSelectionController,
@@ -3170,26 +3197,48 @@ private fun KeywordHintCard(
                                                 if (clickedImage != null) {
                                                     onImageClick(clickedImage)
                                                 } else {
-                                                    val url = latestHintHitTester.value.findLinkAt(
+                                                    val taskIdx = latestHintHitTester.value.findTaskToggleIndexAt(
                                                         hintContentCoords,
                                                         tapLocalOffset
                                                     )
-                                                    if (url != null) {
-                                                        openSafeMarkdownUrl(context, url)
+                                                    val toggled = taskIdx?.let {
+                                                        NoteTextFormatting.applyTaskToggle(latestHintContent.value, it)
+                                                    }
+                                                    if (toggled != null) {
+                                                        onTaskToggle(toggled)
                                                     } else {
-                                                        onToggleExpand(false)
+                                                        val url = latestHintHitTester.value.findLinkAt(
+                                                            hintContentCoords,
+                                                            tapLocalOffset
+                                                        )
+                                                        if (url != null) {
+                                                            openSafeMarkdownUrl(context, url)
+                                                        } else {
+                                                            onToggleExpand(false)
+                                                        }
                                                     }
                                                 }
                                             }
                                         } else if (latestHintTruncated.value) {
                                             onToggleExpand(true)
                                         } else {
-                                            val url = latestHintHitTester.value.findLinkAt(
+                                            val taskIdx = latestHintHitTester.value.findTaskToggleIndexAt(
                                                 hintContentCoords,
                                                 tapLocalOffset
                                             )
-                                            if (url != null) {
-                                                openSafeMarkdownUrl(context, url)
+                                            val toggled = taskIdx?.let {
+                                                NoteTextFormatting.applyTaskToggle(latestHintContent.value, it)
+                                            }
+                                            if (toggled != null) {
+                                                onTaskToggle(toggled)
+                                            } else {
+                                                val url = latestHintHitTester.value.findLinkAt(
+                                                    hintContentCoords,
+                                                    tapLocalOffset
+                                                )
+                                                if (url != null) {
+                                                    openSafeMarkdownUrl(context, url)
+                                                }
                                             }
                                         }
                                     },
@@ -3208,15 +3257,14 @@ private fun KeywordHintCard(
                         }
                     )
             ) {
-                val hintRenderPalette = rememberMarkdownPalette()
+                val hintFormatPalette = rememberNoteFormatPalette()
                 val hintParagraphStyle = MaterialTheme.typography.bodyLarge.copy(
                     color = MaterialTheme.colorScheme.onSurface,
                     lineHeight = bodyLineHeight
                 )
                 val hintVisualTransformation = rememberNoteVisualTransformation(
                     baseTextStyle = hintParagraphStyle,
-                    markerColor = hintRenderPalette.bulletColor,
-                    linkColor = hintRenderPalette.linkColor
+                    palette = hintFormatPalette
                 )
                 if (!isEditingHint) {
                     if (isExpanded) {
@@ -3236,7 +3284,8 @@ private fun KeywordHintCard(
                                         onFirstLineHeightMeasured = { h -> firstLineHeightPx = h },
                                         hitTester = hintHitTester,
                                         onToggleTask = onTaskToggle,
-                                        visualTransformation = hintVisualTransformation
+                                        visualTransformation = hintVisualTransformation,
+                                        palette = hintFormatPalette
                                     )
                                 }
                                 if (hintAttachments.isNotEmpty()) {
@@ -3277,8 +3326,11 @@ private fun KeywordHintCard(
                     val hintSmartSelectionController = remember(hintNote.id, isEditingHint) {
                         SmartSelectionController()
                     }
-                    hintSmartSelectionController.offsetMapping =
-                        hintVisualTransformation.format(hintEditValue.text).offsetMapping
+                    var hintEditTextLayout by remember(hintNote.id, isEditingHint) {
+                        mutableStateOf<TextLayoutResult?>(null)
+                    }
+                    val formattedHintEdit = hintVisualTransformation.format(hintEditValue.text)
+                    hintSmartSelectionController.offsetMapping = formattedHintEdit.offsetMapping
                     BasicTextField(
                         value = hintEditValue,
                         onValueChange = { incoming ->
@@ -3303,6 +3355,7 @@ private fun KeywordHintCard(
                         visualTransformation = hintVisualTransformation,
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         onTextLayout = { layout ->
+                            hintEditTextLayout = layout
                             hintSmartSelectionController.layout = layout
                             if (layout.lineCount > 0) {
                                 firstLineHeightPx =
@@ -3323,6 +3376,11 @@ private fun KeywordHintCard(
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .drawNoteDecorations(
+                                                formatted = formattedHintEdit,
+                                                textLayout = hintEditTextLayout,
+                                                palette = hintFormatPalette
+                                            )
                                             .smartSelectionObserver(
                                                 key = hintNote.id,
                                                 controller = hintSmartSelectionController,
