@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -100,9 +101,11 @@ fun NoteAlarmDialog(
     var selectedMinute by remember(note.id) { mutableStateOf<Int?>(initialMinute) }
     var dialMode by remember(note.id) { mutableStateOf(AlarmDialMode.Hour) }
 
+    val isEInk = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
     val dialogSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    val borderColor = MaterialTheme.colorScheme.outlineVariant
+    val borderColor = if (isEInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant
 
     val candidateZdt: ZonedDateTime? = if (selectedHour != null && selectedMinute != null) {
         ZonedDateTime.of(noteDate, LocalTime.of(selectedHour!!, selectedMinute!!), zone)
@@ -137,7 +140,7 @@ fun NoteAlarmDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .border(
-                        width = 1.dp,
+                        width = if (isEInk) 1.5.dp else 1.dp,
                         color = borderColor,
                         shape = RoundedCornerShape(22.dp)
                     )
@@ -152,9 +155,9 @@ fun NoteAlarmDialog(
                     letterSpacing = 0.3.sp,
                     textAlign = TextAlign.Center,
                     color = if (isPastNoteDate || (selectedHour != null && selectedMinute != null && !isFutureTime)) {
-                        contentColor.copy(alpha = 0.72f)
+                        if (isEInk) contentColor else contentColor.copy(alpha = 0.72f)
                     } else {
-                        contentColor.copy(alpha = 0.45f)
+                        if (isEInk) mutedColor else contentColor.copy(alpha = 0.45f)
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -176,7 +179,7 @@ fun NoteAlarmDialog(
                         text = ":",
                         fontSize = 32.sp,
                         fontWeight = FontWeight.Light,
-                        color = contentColor.copy(alpha = 0.45f),
+                        color = if (isEInk) mutedColor else contentColor.copy(alpha = 0.45f),
                         modifier = Modifier.padding(horizontal = 8.dp)
                     )
                     TimeSegmentChip(
@@ -211,7 +214,7 @@ fun NoteAlarmDialog(
                         TextButton(onClick = onClear) {
                             Text(
                                 text = "清除闹钟",
-                                color = contentColor.copy(alpha = 0.65f)
+                                color = if (isEInk) contentColor else contentColor.copy(alpha = 0.65f)
                             )
                         }
                     } else {
@@ -250,6 +253,7 @@ private fun TimeSegmentChip(
     hasValue: Boolean,
     onClick: () -> Unit
 ) {
+    val isEInk = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val chipSurface = MaterialTheme.colorScheme.surface
     Box(
@@ -257,9 +261,9 @@ private fun TimeSegmentChip(
             .width(78.dp)
             .height(54.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (active) contentColor.copy(alpha = 0.08f) else chipSurface)
+            .background(if (active && !isEInk) contentColor.copy(alpha = 0.08f) else chipSurface)
             .border(
-                width = if (active) 1.5.dp else 1.dp,
+                width = if (active) (if (isEInk) 2.dp else 1.5.dp) else 1.dp,
                 color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                 shape = RoundedCornerShape(12.dp)
             )
@@ -271,7 +275,7 @@ private fun TimeSegmentChip(
             fontSize = 32.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = 1.sp,
-            color = if (hasValue) contentColor else contentColor.copy(alpha = 0.32f)
+            color = if (hasValue) contentColor else if (isEInk) MaterialTheme.colorScheme.outlineVariant else contentColor.copy(alpha = 0.32f)
         )
     }
 }
@@ -291,7 +295,11 @@ private fun MinimalistClockDial(
     val minuteRadiusDp = 100.dp
     val density = LocalDensity.current
 
+    val isEInk = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val secondaryColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val outlineVariantColor = MaterialTheme.colorScheme.outlineVariant
     val accentFill = MaterialTheme.colorScheme.primary
     val accentOnFill = MaterialTheme.colorScheme.onPrimary
 
@@ -374,17 +382,21 @@ private fun MinimalistClockDial(
             val center = Offset(size.width / 2f, size.height / 2f)
             val faceRadius = size.minDimension / 2f
 
-            // 极淡表盘底色与外圈细线
+            // 极淡表盘底色与外圈细线（墨水屏严格纯白无灰底，强化纯黑外框与刻度）
+            if (!isEInk) {
+                drawCircle(
+                    color = contentColor.copy(alpha = 0.045f),
+                    radius = faceRadius,
+                    center = center
+                )
+            }
             drawCircle(
-                color = contentColor.copy(alpha = 0.045f),
-                radius = faceRadius,
-                center = center
-            )
-            drawCircle(
-                color = contentColor.copy(alpha = 0.14f),
+                color = if (isEInk) contentColor else contentColor.copy(alpha = 0.14f),
                 radius = faceRadius - 0.8.dp.toPx(),
                 center = center,
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx())
+                style = androidx.compose.ui.graphics.drawscope.Stroke(
+                    width = if (isEInk) 1.2.dp.toPx() else 1.dp.toPx()
+                )
             )
 
             // 12 个极细整点刻度
@@ -395,7 +407,11 @@ private fun MinimalistClockDial(
                 val cosA = cos(rad).toFloat()
                 val sinA = sin(rad).toFloat()
                 drawLine(
-                    color = contentColor.copy(alpha = if (i % 3 == 0) 0.24f else 0.12f),
+                    color = if (isEInk) {
+                        if (i % 3 == 0) contentColor else outlineVariantColor
+                    } else {
+                        contentColor.copy(alpha = if (i % 3 == 0) 0.24f else 0.12f)
+                    },
                     start = Offset(center.x + tickInner * cosA, center.y + tickInner * sinA),
                     end = Offset(center.x + tickOuter * cosA, center.y + tickOuter * sinA),
                     strokeWidth = if (i % 3 == 0) 1.4.dp.toPx() else 1.dp.toPx(),
@@ -403,17 +419,17 @@ private fun MinimalistClockDial(
                 )
             }
 
-            // 小时模式下绘制极淡内圈分隔环，清晰区分 1..12 与 00/13..23
+            // 小时模式下绘制内圈分隔环，清晰区分 1..12 与 00/13..23
             if (mode == AlarmDialMode.Hour) {
                 drawCircle(
-                    color = contentColor.copy(alpha = 0.07f),
+                    color = if (isEInk) outlineVariantColor else contentColor.copy(alpha = 0.07f),
                     radius = ringSplitPx,
                     center = center,
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = 0.8.dp.toPx())
                 )
             }
 
-            // 选中指针与端点实心圆
+            // 选中指针与端点圆（墨水屏采用白底黑框空心环，避免色块填充）
             if (handTarget != null) {
                 val (rad, radius) = handTarget
                 val tip = Offset(
@@ -427,22 +443,41 @@ private fun MinimalistClockDial(
                     strokeWidth = 1.8.dp.toPx(),
                     cap = StrokeCap.Round
                 )
-                drawCircle(
-                    color = accentFill,
-                    radius = selectorRadiusPx,
-                    center = tip
-                )
+                if (isEInk) {
+                    drawCircle(
+                        color = surfaceColor,
+                        radius = selectorRadiusPx,
+                        center = tip
+                    )
+                    drawCircle(
+                        color = contentColor,
+                        radius = selectorRadiusPx,
+                        center = tip,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.8.dp.toPx())
+                    )
+                } else {
+                    drawCircle(
+                        color = accentFill,
+                        radius = selectorRadiusPx,
+                        center = tip
+                    )
+                }
             }
 
             // 表盘中心轴点
             drawCircle(
-                color = if (handTarget != null) accentFill else contentColor.copy(alpha = 0.35f),
+                color = when {
+                    handTarget != null -> accentFill
+                    isEInk -> outlineVariantColor
+                    else -> contentColor.copy(alpha = 0.35f)
+                },
                 radius = 3.5.dp.toPx(),
                 center = center
             )
         }
 
         // 数字刻度层
+        val selectedLabelColor = if (isEInk) contentColor else accentOnFill
         if (mode == AlarmDialMode.Hour) {
             // 外圈：12, 1..11
             DIAL_OUTER_HOURS.forEachIndexed { sector, hour ->
@@ -460,7 +495,7 @@ private fun MinimalistClockDial(
                         text = hour.toString(),
                         fontSize = 15.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (selected) accentOnFill else contentColor.copy(alpha = 0.88f)
+                        color = if (selected) selectedLabelColor else if (isEInk) contentColor else contentColor.copy(alpha = 0.88f)
                     )
                 }
             }
@@ -481,7 +516,7 @@ private fun MinimalistClockDial(
                         text = String.format(Locale.US, "%02d", hour),
                         fontSize = 12.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                        color = if (selected) accentOnFill else contentColor.copy(alpha = 0.56f)
+                        color = if (selected) selectedLabelColor else if (isEInk) secondaryColor else contentColor.copy(alpha = 0.56f)
                     )
                 }
             }
@@ -502,7 +537,7 @@ private fun MinimalistClockDial(
                         text = String.format(Locale.US, "%02d", minute),
                         fontSize = 14.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (selected) accentOnFill else contentColor.copy(alpha = 0.86f)
+                        color = if (selected) selectedLabelColor else if (isEInk) contentColor else contentColor.copy(alpha = 0.86f)
                     )
                 }
             }

@@ -147,9 +147,11 @@ import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.WebDavBackupManager
+import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LightOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -158,7 +160,12 @@ import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
+fun BulletNotesScreen(
+    viewModel: NoteViewModel,
+    onSelectThemeMode: (AppThemeMode) -> Unit
+) {
+    val isEInkTheme = LocalIsEInkTheme.current
+    val topIconAlpha = if (isEInkTheme) 0.88f else 0.35f
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -598,13 +605,13 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                         .fillMaxWidth()
                         .border(
-                            width = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant,
+                            width = if (isEInkTheme) 1.5.dp else 1.dp,
+                            color = if (isEInkTheme) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant,
                             shape = RoundedCornerShape(12.dp)
                         ),
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shadowElevation = 2.dp,
+                    shadowElevation = if (isEInkTheme) 0.dp else 2.dp,
                     tonalElevation = 0.dp
                 ) {
                     Row(
@@ -651,7 +658,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isSearchMode) {
-                        val indicatorColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                        val indicatorColor = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
                         Surface(
                             modifier = Modifier
                                 .width(44.dp)
@@ -860,7 +867,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                     Icon(
                                         Icons.Outlined.Search,
                                         contentDescription = "搜索笔记",
-                                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
                                     )
                                 }
                             }
@@ -956,7 +963,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                         Icon(
                             Icons.Outlined.Delete,
                             contentDescription = "回收站",
-                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
                         )
                     }
                 }
@@ -1084,7 +1091,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
                                             translationY =
                                                 dragAnchorTop + draggingOffset - currentTop
 
-                                            shadowElevation = 12.dp.toPx()
+                                            shadowElevation = if (isEInkTheme) 0f else 12.dp.toPx()
                                         }
                                     },
                                 note = note,
@@ -1497,7 +1504,7 @@ fun BulletNotesScreen(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
             backupFiles = backupFiles,
             backupFolderName = backupFolderName,
             memoryCurveConfig = memoryCurveConfig,
-            onToggleTheme = onToggleTheme,
+            onSelectThemeMode = onSelectThemeMode,
             onStartLanServer = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(
@@ -1918,7 +1925,12 @@ fun BulletNoteRow(
     }
 
     val density = LocalDensity.current
-    val bulletColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+    val isEInkTheme = LocalIsEInkTheme.current
+    val bulletColor = if (isEInkTheme) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+    }
     val imeInsets = WindowInsets.ime
     val firstLineHeightDp = with(density) { firstLineHeightPx.toDp() }
     val bulletVerticalOffset = if (firstLineHeightPx > 0f) {
@@ -2160,9 +2172,21 @@ fun BulletNoteRow(
             .clip(RoundedCornerShape(6.dp))
             .background(
                 when {
+                    isEInkTheme -> Color.Transparent
                     isEditing -> MaterialTheme.colorScheme.surface
                     isLongPressReady -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
                     else -> Color.Transparent
+                }
+            )
+            .then(
+                if (isEInkTheme && (isEditing || isLongPressReady)) {
+                    Modifier.border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outline,
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                } else {
+                    Modifier
                 }
             )
             .padding(horizontal = 6.dp, vertical = 6.dp)
@@ -2621,7 +2645,11 @@ fun BulletNoteRow(
                     it > System.currentTimeMillis()
                 }
                 if (activeAlarmMillis != null) {
-                    val mutedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                    val mutedColor = if (isEInkTheme) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                    }
                     Row(
                         modifier = Modifier
                             .padding(start = 6.dp)
@@ -2664,7 +2692,11 @@ fun BulletNoteRow(
                 it > System.currentTimeMillis()
             }
             if (expandedActiveAlarmMillis != null) {
-                val mutedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                val mutedColor = if (isEInkTheme) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2924,6 +2956,7 @@ private fun KeywordHintCard(
         }.getOrDefault(hintNote.dateString)
     }
 
+    val isEInkHint = LocalIsEInkTheme.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2931,7 +2964,7 @@ private fun KeywordHintCard(
             .background(MaterialTheme.colorScheme.surface)
             .border(
                 width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant,
+                color = if (isEInkHint) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant,
                 shape = RoundedCornerShape(8.dp)
             )
             // 吸收卡片空白区域点击，防止误触外层关闭主编辑器的逻辑。
@@ -2971,7 +3004,11 @@ private fun KeywordHintCard(
         // 卡片顶栏：“提示” + 淡化日期 + 多条翻页符号（仅 >1 条显示）+ 关闭按钮
         // 右侧留 10.dp 内边距 + 28.dp 关闭热区，使 × 中心位于卡片右边距 24.dp 处，
         // 与下方原地编辑栏（48.dp IconButton，中心距右边 24.dp）及上方主编辑栏收起符号完全垂直对齐。
-        val headerMutedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+        val headerMutedColor = if (isEInkHint) {
+            MaterialTheme.colorScheme.onSurface
+        } else {
+            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3053,7 +3090,10 @@ private fun KeywordHintCard(
                 .fillMaxWidth()
                 .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
                 .height(0.5.dp)
-                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+                .background(
+                    if (isEInkHint) MaterialTheme.colorScheme.outlineVariant
+                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)
+                )
         )
 
         // 卡片内单条笔记区：左侧符号 + 右侧正文（与主界面操作逻辑保持一致）
@@ -3074,7 +3114,10 @@ private fun KeywordHintCard(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                NoteBulletGlyph(bulletType = hintNote.bulletType, color = bulletColor)
+                NoteBulletGlyph(
+                    bulletType = hintNote.bulletType,
+                    color = if (isEInkHint) MaterialTheme.colorScheme.onSurface else bulletColor
+                )
             }
 
             Spacer(modifier = Modifier.width(8.dp))
@@ -3084,10 +3127,21 @@ private fun KeywordHintCard(
                     .weight(1f)
                     .clip(RoundedCornerShape(6.dp))
                     .background(
-                        if (!isEditingHint && isHintLongPressReady) {
+                        if (!isEditingHint && isHintLongPressReady && !isEInkHint) {
                             MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
                         } else {
                             Color.Transparent
+                        }
+                    )
+                    .then(
+                        if (!isEditingHint && isHintLongPressReady && isEInkHint) {
+                            Modifier.border(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.outline,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                        } else {
+                            Modifier
                         }
                     )
                     .then(
@@ -3354,9 +3408,18 @@ private fun TodayStarFoldToggleRow(
 private fun AddNoteHintRow(
     onClick: () -> Unit
 ) {
+    val isEInk = LocalIsEInkTheme.current
     val hintBaseColor = MaterialTheme.colorScheme.onSurface
-    val hintBackgroundColor = hintBaseColor.copy(alpha = 0.06f)
-    val hintIconColor = hintBaseColor.copy(alpha = 0.35f)
+    val hintBackgroundColor = if (isEInk) {
+        MaterialTheme.colorScheme.surface
+    } else {
+        hintBaseColor.copy(alpha = 0.06f)
+    }
+    val hintIconColor = if (isEInk) {
+        hintBaseColor
+    } else {
+        hintBaseColor.copy(alpha = 0.35f)
+    }
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
 
     Row(
@@ -3372,6 +3435,17 @@ private fun AddNoteHintRow(
                 .weight(1f)
                 .clip(RoundedCornerShape(6.dp))
                 .background(hintBackgroundColor)
+                .then(
+                    if (isEInk) {
+                        Modifier.border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center
         ) {

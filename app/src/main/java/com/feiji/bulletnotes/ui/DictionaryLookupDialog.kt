@@ -109,6 +109,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import com.feiji.bulletnotes.data.MdxDictionaryEngine
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -191,6 +192,7 @@ fun DictionaryLookupDialog(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val isDark = LocalIsDarkTheme.current
+    val isEInk = LocalIsEInkTheme.current
 
     LaunchedEffect(Unit) {
         MdxDictionaryManager.ensureLoaded(context)
@@ -428,7 +430,7 @@ fun DictionaryLookupDialog(
                     WindowManager.LayoutParams.MATCH_PARENT
                 )
                 win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-                win.setDimAmount(0.36f)
+                win.setDimAmount(if (isEInk) 0.18f else 0.36f)
             }
         }
 
@@ -619,7 +621,11 @@ fun DictionaryLookupDialog(
                     .padding(top = topPaddingDp)
                     .fillMaxWidth(0.94f)
                     .height(animatedCardHeightDp)
-                    .border(1.dp, hairlineBorder, RoundedCornerShape(16.dp))
+                    .border(
+                        width = if (isEInk) 1.5.dp else 1.dp,
+                        color = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder,
+                        shape = RoundedCornerShape(16.dp)
+                    )
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -667,7 +673,7 @@ fun DictionaryLookupDialog(
                         Spacer(modifier = Modifier.width(6.dp))
 
                         // 可直接点击编辑的无边框单词输入框（聚焦时显示底线）
-                        val underlineColor = contentColor.copy(alpha = 0.65f)
+                        val underlineColor = if (isEInk) contentColor else contentColor.copy(alpha = 0.65f)
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -741,7 +747,11 @@ fun DictionaryLookupDialog(
                             Text(
                                 text = activeResult.dictionaryTitle,
                                 fontSize = 12.sp,
-                                color = if (canCycle) contentColor.copy(alpha = 0.85f) else mutedText,
+                                color = if (canCycle) {
+                                    if (isEInk) contentColor else contentColor.copy(alpha = 0.85f)
+                                } else {
+                                    mutedText
+                                },
                                 textDecoration = if (canCycle) TextDecoration.Underline else TextDecoration.None,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -765,7 +775,7 @@ fun DictionaryLookupDialog(
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "关闭",
-                                tint = contentColor.copy(alpha = 0.72f),
+                                tint = if (isEInk) contentColor else contentColor.copy(alpha = 0.72f),
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -854,7 +864,11 @@ fun DictionaryLookupDialog(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(headerSurfaceColor)
-                                            .border(1.dp, hairlineBorder, RoundedCornerShape(10.dp))
+                                            .border(
+                                                width = if (isEInk) 1.5.dp else 1.dp,
+                                                color = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
                                             .clickable { libraryPicker.launch(arrayOf("*/*")) }
                                             .padding(horizontal = 16.dp, vertical = 9.dp)
                                     ) {
@@ -966,6 +980,7 @@ fun DictionaryLookupDialog(
                                 val documentHtml = remember(
                                     activeResult,
                                     isDark,
+                                    isEInk,
                                     bgHex,
                                     fgHex,
                                     initialScroll,
@@ -977,6 +992,7 @@ fun DictionaryLookupDialog(
                                         rawUserCss = activeResult.cssText,
                                         hasCustomCss = activeResult.hasCustomCss,
                                         isDark = isDark,
+                                        isEInk = isEInk,
                                         bgHex = bgHex,
                                         fgHex = fgHex,
                                         mutedHex = mutedHex,
@@ -1254,6 +1270,7 @@ private fun buildIsolatedMdxDocument(
     rawUserCss: String,
     hasCustomCss: Boolean,
     isDark: Boolean,
+    isEInk: Boolean,
     bgHex: String,
     fgHex: String,
     mutedHex: String,
@@ -1266,7 +1283,13 @@ private fun buildIsolatedMdxDocument(
     val cleanBody = sanitizeMdxHtml(rawBodyHtml)
     val cleanUserCss = sanitizeMdxCss(rawUserCss)
     val useDarkInvert = isDark && hasCustomCss
-    val linkColor = if (useDarkInvert) "#1F5FAD" else if (isDark) "#8AB4F8" else "#1F5FAD"
+    val linkColor = when {
+        isEInk -> "#000000"
+        useDarkInvert -> "#2B5B84"
+        isDark -> "#7DA6CE"
+        else -> "#2B5B84"
+    }
+    val linkDecoration = if (isEInk) "underline" else "none"
     val shadowBg = if (useDarkInvert) "#FFFFFF" else bgHex
     val shadowFg = if (useDarkInvert) "#1A1A1A" else fgHex
     val shadowMuted = if (useDarkInvert) "#666666" else mutedHex
@@ -1283,7 +1306,7 @@ private fun buildIsolatedMdxDocument(
             word-wrap: break-word;
             overflow-wrap: break-word;
         }
-        a { color: $linkColor; text-decoration: none; }
+        a { color: $linkColor; text-decoration: $linkDecoration; }
         table { max-width: 100%; border-collapse: collapse; }
         hr { border: 0; border-top: 1px solid $shadowBorder; margin: 8px 0; }
         img { max-width: 100%; height: auto; }
@@ -1300,6 +1323,7 @@ private fun buildIsolatedMdxDocument(
         }
         ${if (useDarkInvert) "img { filter: invert(1) hue-rotate(180deg) !important; }" else ""}
         ${if (isDark && !hasCustomCss) ":host, body, div, p, span, li, td, th { background-color: transparent !important; color: $fgHex !important; border-color: $borderHex !important; } a { color: $linkColor !important; }" else ""}
+        ${if (isEInk) ":host, body, div, p, span, li, td, th, table, pre, code, blockquote, section, article, header, footer { background-color: #FFFFFF !important; background-image: none !important; color: #000000 !important; border-color: #555555 !important; box-shadow: none !important; text-shadow: none !important; } a { color: #000000 !important; text-decoration: underline !important; }" else ""}
     """.trimIndent()
 
     val bodyJson = JSONObject.quote(cleanBody)

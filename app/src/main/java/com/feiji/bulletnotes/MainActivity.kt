@@ -27,6 +27,7 @@ import com.feiji.bulletnotes.ui.DictionaryLookupDialog
 import com.feiji.bulletnotes.ui.DictionaryVolumeKeyDispatcher
 import com.feiji.bulletnotes.ui.MinimalTextToolbarHost
 import com.feiji.bulletnotes.ui.NoteViewModel
+import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.FeiJiTheme
 import com.feiji.bulletnotes.ui.theme.ThemePreferences
 import java.time.LocalDate
@@ -40,19 +41,19 @@ class MainActivity : ComponentActivity() {
         setContent {
             // Compose 专用函数必须在 Composable 上下文中先求值，再用于 rememberSaveable 初始化。
             val systemDarkTheme = isSystemInDarkTheme()
-            var darkTheme by rememberSaveable {
-                mutableStateOf(ThemePreferences.resolveDarkTheme(this@MainActivity, systemDarkTheme))
+            var themeMode by rememberSaveable {
+                mutableStateOf(ThemePreferences.resolveThemeMode(this@MainActivity, systemDarkTheme))
             }
             var lookupWord by remember { mutableStateOf<String?>(null) }
-            FeiJiTheme(darkTheme = darkTheme) {
+            FeiJiTheme(themeMode = themeMode) {
                 MinimalTextToolbarHost(
                     onTranslateRequest = { word -> lookupWord = word }
                 ) {
                     BackupSetupPrompt(
                         viewModel = viewModel,
-                        onToggleTheme = {
-                            darkTheme = !darkTheme
-                            ThemePreferences.saveDarkTheme(this@MainActivity, darkTheme)
+                        onSelectThemeMode = { selectedMode ->
+                            themeMode = selectedMode
+                            ThemePreferences.saveThemeMode(this@MainActivity, selectedMode)
                         }
                     )
                 }
@@ -112,7 +113,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun BackupSetupPrompt(viewModel: NoteViewModel, onToggleTheme: () -> Unit) {
+private fun BackupSetupPrompt(
+    viewModel: NoteViewModel,
+    onSelectThemeMode: (AppThemeMode) -> Unit
+) {
     val needsSetup by viewModel.needsBackupSetup.collectAsState()
     val folderInvalidated by viewModel.backupFolderInvalidated.collectAsState()
     val todayBackupPrompt: com.feiji.bulletnotes.data.BackupManager.BackupFile? by viewModel.todayBackupPrompt.collectAsState()
@@ -123,7 +127,7 @@ private fun BackupSetupPrompt(viewModel: NoteViewModel, onToggleTheme: () -> Uni
             }
         }
     }
-    BulletNotesScreen(viewModel = viewModel, onToggleTheme = onToggleTheme)
+    BulletNotesScreen(viewModel = viewModel, onSelectThemeMode = onSelectThemeMode)
     if (needsSetup) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissBackupSetup() },

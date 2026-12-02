@@ -49,6 +49,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import com.feiji.bulletnotes.data.MdxDictionaryEngine
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.math.roundToInt
 
@@ -349,10 +350,15 @@ private fun MinimalToolbarPopupBar(
         }
     }
 
+    val isEInk = LocalIsEInkTheme.current
     val containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
-    val borderColor = MaterialTheme.colorScheme.outlineVariant
+    val borderColor = if (isEInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant
     val textColor = MaterialTheme.colorScheme.onSurface
-    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    val dividerColor = if (isEInk) {
+        MaterialTheme.colorScheme.outlineVariant
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    }
 
     Popup(
         popupPositionProvider = positionProvider,
@@ -366,9 +372,13 @@ private fun MinimalToolbarPopupBar(
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = containerColor,
-            shadowElevation = 6.dp,
+            shadowElevation = if (isEInk) 0.dp else 6.dp,
             tonalElevation = 0.dp,
-            modifier = Modifier.border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            modifier = Modifier.border(
+                width = if (isEInk) 1.5.dp else 1.dp,
+                color = borderColor,
+                shape = RoundedCornerShape(10.dp)
+            )
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

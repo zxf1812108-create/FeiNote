@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -16,31 +18,66 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
+/**
+ * 应用颜色模式（仅本机持久保存，不跨设备同步）：
+ * - LIGHT：手机液晶/OLED 日间护眼（微暖纸白）；
+ * - DARK：手机液晶/OLED 暗光护眼（暖炭灰）；
+ * - EINK：墨水屏专用（全界面纯白底色、零杂色、零阴影、清晰黑线）。
+ */
+enum class AppThemeMode(val storageKey: String) {
+    LIGHT("light"),
+    DARK("dark"),
+    EINK("eink");
+
+    companion object {
+        fun fromStorageKey(raw: String?): AppThemeMode? = when (raw) {
+            "light" -> LIGHT
+            "dark" -> DARK
+            "eink" -> EINK
+            else -> null
+        }
+    }
+}
+
+val LocalThemeMode = staticCompositionLocalOf { AppThemeMode.LIGHT }
 val LocalIsDarkTheme = staticCompositionLocalOf { false }
+val LocalIsEInkTheme = staticCompositionLocalOf { false }
 
 /**
- * 持久化用户的深浅色主题偏好：
- * - 首次未手动切换时自动跟随系统深色模式；
- * - 手动切换后持久保存，重启应用与闹钟响铃页均保持一致。
+ * 持久化本机颜色模式偏好（不参与跨设备同步）：
+ * - 首次未手动切换时自动跟随系统深浅色；
+ * - 兼容旧版布尔值 `dark_theme_override`，老用户升级无缝保留习惯。
  */
 object ThemePreferences {
     private const val PREFS_NAME = "feiji_theme_prefs"
     private const val KEY_DARK_THEME = "dark_theme_override"
+    private const val KEY_THEME_MODE = "theme_mode_override"
 
-    fun resolveDarkTheme(context: Context, systemDark: Boolean): Boolean {
+    fun resolveThemeMode(context: Context, systemDark: Boolean): AppThemeMode {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val stored = AppThemeMode.fromStorageKey(prefs.getString(KEY_THEME_MODE, null))
+        if (stored != null) return stored
         return if (prefs.contains(KEY_DARK_THEME)) {
-            prefs.getBoolean(KEY_DARK_THEME, systemDark)
+            if (prefs.getBoolean(KEY_DARK_THEME, systemDark)) AppThemeMode.DARK else AppThemeMode.LIGHT
         } else {
-            systemDark
+            if (systemDark) AppThemeMode.DARK else AppThemeMode.LIGHT
         }
     }
 
-    fun saveDarkTheme(context: Context, darkTheme: Boolean) {
+    fun saveThemeMode(context: Context, mode: AppThemeMode) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_DARK_THEME, darkTheme)
+            .putString(KEY_THEME_MODE, mode.storageKey)
+            .putBoolean(KEY_DARK_THEME, mode == AppThemeMode.DARK)
             .apply()
+    }
+
+    fun resolveDarkTheme(context: Context, systemDark: Boolean): Boolean {
+        return resolveThemeMode(context, systemDark) == AppThemeMode.DARK
+    }
+
+    fun saveDarkTheme(context: Context, darkTheme: Boolean) {
+        saveThemeMode(context, if (darkTheme) AppThemeMode.DARK else AppThemeMode.LIGHT)
     }
 }
 
@@ -80,15 +117,15 @@ private val DarkColorScheme = darkColorScheme(
 
 private val LightColorScheme = lightColorScheme(
     primary = LightContent,
-    onPrimary = LightBackground,
+    onPrimary = LightSurface,
     primaryContainer = LightPrimaryContainer,
     onPrimaryContainer = LightContent,
     secondary = LightContentSecondary,
-    onSecondary = LightBackground,
+    onSecondary = LightSurface,
     secondaryContainer = LightSurfaceVariant,
     onSecondaryContainer = LightContent,
     tertiary = LightContentSecondary,
-    onTertiary = LightBackground,
+    onTertiary = LightSurface,
     background = LightBackground,
     onBackground = LightContent,
     surface = LightSurface,
@@ -104,12 +141,46 @@ private val LightColorScheme = lightColorScheme(
     outline = LightOutline,
     outlineVariant = LightOutlineVariant,
     error = LightError,
-    onError = Color(0xFFFFFFFF),
+    onError = LightSurfaceContainerLowest,
     errorContainer = LightErrorContainer,
     onErrorContainer = LightError,
     inverseSurface = LightContent,
     inverseOnSurface = LightBackground,
     inversePrimary = LightBackground
+)
+
+private val EInkColorScheme = lightColorScheme(
+    primary = EInkContent,
+    onPrimary = EInkBackground,
+    primaryContainer = EInkBackground,
+    onPrimaryContainer = EInkContent,
+    secondary = EInkContentSecondary,
+    onSecondary = EInkBackground,
+    secondaryContainer = EInkBackground,
+    onSecondaryContainer = EInkContent,
+    tertiary = EInkContentSecondary,
+    onTertiary = EInkBackground,
+    background = EInkBackground,
+    onBackground = EInkContent,
+    surface = EInkSurface,
+    onSurface = EInkContent,
+    surfaceVariant = EInkSurface,
+    onSurfaceVariant = EInkContentSecondary,
+    surfaceTint = Color.Transparent,
+    surfaceContainerLowest = EInkBackground,
+    surfaceContainerLow = EInkBackground,
+    surfaceContainer = EInkBackground,
+    surfaceContainerHigh = EInkBackground,
+    surfaceContainerHighest = EInkBackground,
+    outline = EInkOutline,
+    outlineVariant = EInkOutlineVariant,
+    error = EInkError,
+    onError = EInkBackground,
+    errorContainer = EInkBackground,
+    onErrorContainer = EInkError,
+    inverseSurface = EInkContent,
+    inverseOnSurface = EInkBackground,
+    inversePrimary = EInkBackground
 )
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -118,12 +189,19 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FeiJiTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = if (isSystemInDarkTheme()) AppThemeMode.DARK else AppThemeMode.LIGHT,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val isDark = themeMode == AppThemeMode.DARK
+    val isEInk = themeMode == AppThemeMode.EINK
+    val colorScheme = when (themeMode) {
+        AppThemeMode.LIGHT -> LightColorScheme
+        AppThemeMode.DARK -> DarkColorScheme
+        AppThemeMode.EINK -> EInkColorScheme
+    }
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
@@ -131,14 +209,20 @@ fun FeiJiTheme(
             if (window != null) {
                 window.decorView.setBackgroundColor(colorScheme.background.toArgb())
                 WindowCompat.getInsetsController(window, view).apply {
-                    isAppearanceLightStatusBars = !darkTheme
-                    isAppearanceLightNavigationBars = !darkTheme
+                    isAppearanceLightStatusBars = !isDark
+                    isAppearanceLightNavigationBars = !isDark
                 }
             }
         }
     }
 
-    CompositionLocalProvider(LocalIsDarkTheme provides darkTheme) {
+    val currentRipple = LocalRippleConfiguration.current
+    CompositionLocalProvider(
+        LocalThemeMode provides themeMode,
+        LocalIsDarkTheme provides isDark,
+        LocalIsEInkTheme provides isEInk,
+        LocalRippleConfiguration provides if (isEInk) null else currentRipple
+    ) {
         MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
     }
 }

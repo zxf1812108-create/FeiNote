@@ -78,7 +78,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.feiji.bulletnotes.data.MarkdownParser
 import com.feiji.bulletnotes.data.NoteImageStore
+import com.feiji.bulletnotes.ui.theme.DarkLinkColor
+import com.feiji.bulletnotes.ui.theme.EInkBackground
+import com.feiji.bulletnotes.ui.theme.EInkContent
+import com.feiji.bulletnotes.ui.theme.EInkLinkColor
+import com.feiji.bulletnotes.ui.theme.LightLinkColor
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 
 internal data class MarkdownRenderPalette(
     val textColor: Color,
@@ -96,23 +102,39 @@ internal data class MarkdownRenderPalette(
 @Composable
 internal fun rememberMarkdownPalette(): MarkdownRenderPalette {
     val isDark = LocalIsDarkTheme.current
+    val isEInk = LocalIsEInkTheme.current
     val onSurface = MaterialTheme.colorScheme.onSurface
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     val outlineVariant = MaterialTheme.colorScheme.outlineVariant
     val primary = MaterialTheme.colorScheme.primary
-    return remember(isDark, onSurface, onSurfaceVariant, outlineVariant, primary) {
-        MarkdownRenderPalette(
-            textColor = onSurface,
-            mutedColor = onSurfaceVariant,
-            inlineCodeBg = onSurface.copy(alpha = if (isDark) 0.12f else 0.065f),
-            codeBlockBg = onSurface.copy(alpha = if (isDark) 0.07f else 0.038f),
-            codeBlockBorder = outlineVariant,
-            quoteBarColor = onSurface.copy(alpha = if (isDark) 0.28f else 0.22f),
-            quoteTextColor = onSurface.copy(alpha = 0.78f),
-            linkColor = if (isDark) Color(0xFF8AB4F8) else Color(0xFF1F5FAD),
-            bulletColor = onSurface.copy(alpha = 0.55f),
-            ruleColor = outlineVariant
-        )
+    return remember(isDark, isEInk, onSurface, onSurfaceVariant, outlineVariant, primary) {
+        if (isEInk) {
+            MarkdownRenderPalette(
+                textColor = EInkContent,
+                mutedColor = onSurfaceVariant,
+                inlineCodeBg = EInkBackground,
+                codeBlockBg = EInkBackground,
+                codeBlockBorder = EInkContent,
+                quoteBarColor = EInkContent,
+                quoteTextColor = EInkContent,
+                linkColor = EInkLinkColor,
+                bulletColor = onSurfaceVariant,
+                ruleColor = EInkContent
+            )
+        } else {
+            MarkdownRenderPalette(
+                textColor = onSurface,
+                mutedColor = onSurfaceVariant,
+                inlineCodeBg = onSurface.copy(alpha = if (isDark) 0.12f else 0.065f),
+                codeBlockBg = onSurface.copy(alpha = if (isDark) 0.07f else 0.038f),
+                codeBlockBorder = outlineVariant,
+                quoteBarColor = onSurface.copy(alpha = if (isDark) 0.28f else 0.22f),
+                quoteTextColor = onSurface.copy(alpha = 0.78f),
+                linkColor = if (isDark) DarkLinkColor else LightLinkColor,
+                bulletColor = onSurface.copy(alpha = 0.55f),
+                ruleColor = outlineVariant
+            )
+        }
     }
 }
 

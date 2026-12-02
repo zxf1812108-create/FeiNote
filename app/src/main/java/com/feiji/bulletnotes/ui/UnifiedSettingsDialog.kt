@@ -95,9 +95,13 @@ import com.feiji.bulletnotes.data.MemoryCurveConfig
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.WebDavBackupManager
+import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
+import com.feiji.bulletnotes.ui.theme.EInkOnlineDot
 import com.feiji.bulletnotes.ui.theme.LightOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
+import com.feiji.bulletnotes.ui.theme.LocalThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -124,7 +128,7 @@ fun UnifiedSettingsDialog(
     backupFiles: List<BackupManager.BackupFile>,
     backupFolderName: String?,
     memoryCurveConfig: MemoryCurveConfig,
-    onToggleTheme: () -> Unit,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
     onStartLanServer: () -> Unit,
     onStopLanServer: () -> Unit,
     onRefreshLanPin: () -> Unit,
@@ -142,12 +146,18 @@ fun UnifiedSettingsDialog(
     onDismiss: () -> Unit
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.LAN) }
+    val currentThemeMode = LocalThemeMode.current
     val isDarkTheme = LocalIsDarkTheme.current
+    val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
     val dialogSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    val onlineGreen = if (isDarkTheme) DarkOnlineGreen else LightOnlineGreen
+    val onlineGreen = when {
+        isEInkTheme -> EInkOnlineDot
+        isDarkTheme -> DarkOnlineGreen
+        else -> LightOnlineGreen
+    }
 
     LaunchedEffect(activeTab) {
         if (activeTab == SettingsTab.RESTORE) {
@@ -171,8 +181,8 @@ fun UnifiedSettingsDialog(
                 modifier = Modifier
                     .fillMaxSize()
                     .border(
-                        width = 1.dp,
-                        color = hairlineBorder,
+                        width = if (isEInkTheme) 1.5.dp else 1.dp,
+                        color = if (isEInkTheme) MaterialTheme.colorScheme.outline else hairlineBorder,
                         shape = RoundedCornerShape(18.dp)
                     ),
                 shape = RoundedCornerShape(18.dp),
@@ -184,7 +194,7 @@ fun UnifiedSettingsDialog(
                     .fillMaxSize()
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                // 顶部标题栏：标题 + 浅色/深色主题即时切换 + 关闭
+                // 顶部标题栏：标题 + 浅色/深色/墨水屏主题即时切换 + 关闭
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -197,7 +207,7 @@ fun UnifiedSettingsDialog(
                         modifier = Modifier.weight(1f)
                     )
 
-                    // 浅色 / 深色极简切换控件
+                    // 浅色 / 深色 / 墨水屏 极简三段切换控件
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -208,21 +218,22 @@ fun UnifiedSettingsDialog(
                     ) {
                         ThemeSwitchSegment(
                             label = "浅色",
-                            selected = !isDarkTheme,
-                            onClick = {
-                                if (isDarkTheme) onToggleTheme()
-                            }
+                            selected = currentThemeMode == AppThemeMode.LIGHT,
+                            onClick = { onSelectThemeMode(AppThemeMode.LIGHT) }
                         )
                         ThemeSwitchSegment(
                             label = "深色",
-                            selected = isDarkTheme,
-                            onClick = {
-                                if (!isDarkTheme) onToggleTheme()
-                            }
+                            selected = currentThemeMode == AppThemeMode.DARK,
+                            onClick = { onSelectThemeMode(AppThemeMode.DARK) }
+                        )
+                        ThemeSwitchSegment(
+                            label = "墨水屏",
+                            selected = currentThemeMode == AppThemeMode.EINK,
+                            onClick = { onSelectThemeMode(AppThemeMode.EINK) }
                         )
                     }
 
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
 
                     IconButton(
                         onClick = onDismiss,
@@ -231,7 +242,7 @@ fun UnifiedSettingsDialog(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "关闭",
-                            tint = contentColor.copy(alpha = 0.7f),
+                            tint = if (isEInkTheme) contentColor else contentColor.copy(alpha = 0.7f),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -239,7 +250,7 @@ fun UnifiedSettingsDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // 顶部四段极简标签栏
+                // 顶部极简标签栏
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -257,8 +268,22 @@ fun UnifiedSettingsDialog(
                                 .height(34.dp)
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(
-                                    if (selected) MaterialTheme.colorScheme.surfaceContainerHighest
-                                    else Color.Transparent
+                                    when {
+                                        !selected -> Color.Transparent
+                                        isEInkTheme -> MaterialTheme.colorScheme.surface
+                                        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                    }
+                                )
+                                .then(
+                                    if (selected && isEInkTheme) {
+                                        Modifier.border(
+                                            width = 1.2.dp,
+                                            color = MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(7.dp)
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
                                 )
                                 .clickable { activeTab = tab },
                             contentAlignment = Alignment.Center
@@ -280,7 +305,11 @@ fun UnifiedSettingsDialog(
                                     fontSize = 12.sp,
                                     maxLines = 1,
                                     softWrap = false,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontWeight = when {
+                                        selected && isEInkTheme -> FontWeight.Bold
+                                        selected -> FontWeight.SemiBold
+                                        else -> FontWeight.Normal
+                                    },
                                     color = if (selected) contentColor else mutedText
                                 )
                             }
@@ -347,17 +376,32 @@ private fun ThemeSwitchSegment(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
             .background(
-                if (selected) MaterialTheme.colorScheme.surfaceContainerHighest
-                else Color.Transparent
+                when {
+                    !selected -> Color.Transparent
+                    isEInkTheme -> MaterialTheme.colorScheme.surface
+                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                }
+            )
+            .then(
+                if (selected && isEInkTheme) {
+                    Modifier.border(
+                        width = 1.2.dp,
+                        color = MaterialTheme.colorScheme.outline,
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                } else {
+                    Modifier
+                }
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+            .padding(horizontal = 7.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -365,7 +409,11 @@ private fun ThemeSwitchSegment(
             fontSize = 11.5.sp,
             maxLines = 1,
             softWrap = false,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = when {
+                selected && isEInkTheme -> FontWeight.Bold
+                selected -> FontWeight.SemiBold
+                else -> FontWeight.Normal
+            },
             color = if (selected) contentColor else mutedColor
         )
     }
@@ -537,6 +585,7 @@ private fun LanConnectTabContent(
         Spacer(modifier = Modifier.height(10.dp))
 
         // 单个开关按钮：点击切换开启直连 / 停止直连
+        val isEInkTheme = LocalIsEInkTheme.current
         val isRunning = lanServerState.running
         Box(
             modifier = Modifier
@@ -544,18 +593,26 @@ private fun LanConnectTabContent(
                 .height(42.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(
-                    if (isRunning) Color.Transparent
-                    else MaterialTheme.colorScheme.primary
+                    when {
+                        isRunning -> Color.Transparent
+                        isEInkTheme -> MaterialTheme.colorScheme.surface
+                        else -> MaterialTheme.colorScheme.primary
+                    }
                 )
                 .then(
-                    if (isRunning) {
-                        Modifier.border(
+                    when {
+                        isRunning -> Modifier.border(
                             width = 1.dp,
-                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
+                            color = if (isEInkTheme) MaterialTheme.colorScheme.outline
+                            else MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
                             shape = RoundedCornerShape(10.dp)
                         )
-                    } else {
-                        Modifier
+                        isEInkTheme -> Modifier.border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        else -> Modifier
                     }
                 )
                 .clickable {
@@ -566,8 +623,12 @@ private fun LanConnectTabContent(
             Text(
                 text = if (isRunning) "停止直连" else "开启直连",
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimary
+                fontWeight = if (isEInkTheme) FontWeight.Bold else FontWeight.SemiBold,
+                color = when {
+                    isRunning -> MaterialTheme.colorScheme.error
+                    isEInkTheme -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onPrimary
+                }
             )
         }
     }
@@ -833,12 +894,24 @@ private fun SyncSettingsTabContent(
         HorizontalDivider(color = hairlineBorder)
         Spacer(modifier = Modifier.height(10.dp))
 
+        val isEInkSync = LocalIsEInkTheme.current
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(42.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.primary)
+                .background(if (isEInkSync) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
+                .then(
+                    if (isEInkSync) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
                 .clickable {
                     if (isServerUrlUnsafe) {
                         serverUrlInvalidError = true
@@ -862,8 +935,8 @@ private fun SyncSettingsTabContent(
             Text(
                 text = "保存同步设置",
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onPrimary
+                fontWeight = if (isEInkSync) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (isEInkSync) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
             )
         }
     }
@@ -1197,12 +1270,24 @@ private fun MemoryCurveTabContent(
                 )
             }
 
+            val isEInkCurve = LocalIsEInkTheme.current
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(42.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primary)
+                    .background(if (isEInkCurve) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
+                    .then(
+                        if (isEInkCurve) {
+                            Modifier.border(
+                                width = 1.5.dp,
+                                color = MaterialTheme.colorScheme.outline,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
                     .clickable {
                         onSave(draftConfig)
                         Toast.makeText(context, "记忆曲线参数已保存", Toast.LENGTH_SHORT).show()
@@ -1212,8 +1297,8 @@ private fun MemoryCurveTabContent(
                 Text(
                     text = "保存参数",
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onPrimary
+                    fontWeight = if (isEInkCurve) FontWeight.Bold else FontWeight.SemiBold,
+                    color = if (isEInkCurve) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
                 )
             }
         }
@@ -1433,8 +1518,9 @@ private fun DictionarySettingsTabContent() {
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+    val isEInkDict = LocalIsEInkTheme.current
     val cardBg = MaterialTheme.colorScheme.surface
-    val buttonBg = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f)
+    val buttonBg = if (isEInkDict) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f)
     val dragHighlightBg = MaterialTheme.colorScheme.surfaceContainerHigh
 
     LaunchedEffect(Unit) {

@@ -73,6 +73,7 @@ import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.NoteVideoStore
 import com.feiji.bulletnotes.data.WifiAutoSyncManager
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 
 /**
  * 极简线性「插入视频」图标：统一采用 24x24 坐标系与闹钟、图片、收起图标保持完全一致的尺寸、线宽与视觉重心。
@@ -187,8 +188,9 @@ fun VideoAttachmentCard(
         }
     }
 
+    val isEInk = LocalIsEInkTheme.current
     val borderColor = MaterialTheme.colorScheme.outlineVariant
-    val placeholderBg = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    val placeholderBg = if (isEInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
     val durationLabel = remember(attachment.durationMs) {
         NoteVideoStore.formatDuration(attachment.durationMs)
     }
@@ -198,7 +200,7 @@ fun VideoAttachmentCard(
             .then(sizeModifier)
             .clip(RoundedCornerShape(8.dp))
             .background(placeholderBg)
-            .border(0.5.dp, borderColor, RoundedCornerShape(8.dp))
+            .border(if (isEInk) 1.dp else 0.5.dp, borderColor, RoundedCornerShape(8.dp))
             .then(
                 if (onClick != null) {
                     Modifier
@@ -352,13 +354,21 @@ fun VideoCompressionProgressBanner(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isEInk = LocalIsEInkTheme.current
     val clamped = progress.coerceIn(0, 100)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+            .background(
+                if (isEInk) MaterialTheme.colorScheme.surface
+                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)
+            )
+            .border(
+                width = if (isEInk) 1.dp else 0.5.dp,
+                color = if (isEInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant,
+                shape = RoundedCornerShape(8.dp)
+            )
             .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         Row(
@@ -391,10 +401,16 @@ fun VideoCompressionProgressBanner(
         Spacer(modifier = Modifier.height(6.dp))
         LinearProgressIndicator(
             progress = { clamped / 100f },
+            color = MaterialTheme.colorScheme.primary,
+            trackColor = if (isEInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(3.dp)
+                .height(if (isEInk) 4.dp else 3.dp)
                 .clip(RoundedCornerShape(2.dp))
+                .then(
+                    if (isEInk) Modifier.border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp))
+                    else Modifier
+                )
         )
     }
 }

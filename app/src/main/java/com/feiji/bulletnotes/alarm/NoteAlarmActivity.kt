@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.feiji.bulletnotes.MainActivity
 import com.feiji.bulletnotes.ui.theme.FeiJiTheme
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import com.feiji.bulletnotes.ui.theme.ThemePreferences
 import java.time.Instant
 import java.time.ZoneId
@@ -71,8 +72,8 @@ class NoteAlarmActivity : ComponentActivity() {
 
         setContent {
             val systemDark = isSystemInDarkTheme()
-            val darkTheme = remember(systemDark) {
-                ThemePreferences.resolveDarkTheme(this@NoteAlarmActivity, systemDark)
+            val themeMode = remember(systemDark) {
+                ThemePreferences.resolveThemeMode(this@NoteAlarmActivity, systemDark)
             }
             val liveInfo by NoteAlarmService.ringingAlarm.collectAsState()
             var seenActiveService by remember { mutableStateOf(liveInfo != null) }
@@ -86,7 +87,7 @@ class NoteAlarmActivity : ComponentActivity() {
             }
 
             val displayInfo = liveInfo ?: initialInfoState.value
-            FeiJiTheme(darkTheme = darkTheme) {
+            FeiJiTheme(themeMode = themeMode) {
                 NoteAlarmRingingScreen(
                     info = displayInfo,
                     onDismissAlarm = {
@@ -300,20 +301,32 @@ private fun NoteAlarmRingingScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                val isEInk = LocalIsEInkTheme.current
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.primary)
+                        .background(if (isEInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
+                        .then(
+                            if (isEInk) {
+                                Modifier.border(
+                                    width = 1.5.dp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
                         .clickable(onClick = onDismissAlarm),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "关闭闹钟",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onPrimary
+                        fontWeight = if (isEInk) FontWeight.Bold else FontWeight.SemiBold,
+                        color = if (isEInk) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
                     )
                 }
 

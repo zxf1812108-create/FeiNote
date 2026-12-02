@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import java.time.LocalDate
 import java.time.YearMonth
 
@@ -53,6 +54,14 @@ fun DatePickerHelper(
     var showYearPicker by remember { mutableStateOf(false) }
     var showMonthPicker by remember { mutableStateOf(false) }
 
+    val isEInk = LocalIsEInkTheme.current
+    val dialogBorderWidth = if (isEInk) 1.5.dp else 1.dp
+    val dialogBorderColor = if (isEInk) {
+        MaterialTheme.colorScheme.outline
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+
     val noteYears = remember(noteDates) { noteDates.map { it.year }.toSet() }
     val noteYearMonths = remember(noteDates) { noteDates.map { YearMonth.from(it) }.toSet() }
 
@@ -61,8 +70,8 @@ fun DatePickerHelper(
             modifier = Modifier
                 .width(320.dp)
                 .border(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant,
+                    width = dialogBorderWidth,
+                    color = dialogBorderColor,
                     shape = RoundedCornerShape(18.dp)
                 ),
             shape = RoundedCornerShape(18.dp),
@@ -165,17 +174,24 @@ fun DatePickerHelper(
                                             modifier = Modifier
                                                 .size(30.dp)
                                                 .then(
-                                                    if (isSelected) Modifier
-                                                        .clip(CircleShape)
-                                                        .background(MaterialTheme.colorScheme.primary)
-                                                    else Modifier
-                                                )
-                                                .then(
-                                                    if (isToday && !isSelected) Modifier.border(
-                                                        width = 1.dp,
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                        shape = CircleShape
-                                                    ) else Modifier
+                                                    when {
+                                                        isSelected && isEInk -> Modifier
+                                                            .clip(CircleShape)
+                                                            .border(
+                                                                width = 1.8.dp,
+                                                                color = MaterialTheme.colorScheme.outline,
+                                                                shape = CircleShape
+                                                            )
+                                                        isSelected -> Modifier
+                                                            .clip(CircleShape)
+                                                            .background(MaterialTheme.colorScheme.primary)
+                                                        isToday -> Modifier.border(
+                                                            width = 1.dp,
+                                                            color = if (isEInk) MaterialTheme.colorScheme.outlineVariant else MaterialTheme.colorScheme.primary,
+                                                            shape = CircleShape
+                                                        )
+                                                        else -> Modifier
+                                                    }
                                                 ),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -183,7 +199,7 @@ fun DatePickerHelper(
                                                 text = date.dayOfMonth.toString(),
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                                                color = if (isSelected && !isEInk) MaterialTheme.colorScheme.onPrimary
                                                 else MaterialTheme.colorScheme.onSurface
                                             )
                                         }
@@ -239,8 +255,8 @@ fun DatePickerHelper(
                 modifier = Modifier
                     .width(280.dp)
                     .border(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant,
+                        width = dialogBorderWidth,
+                        color = dialogBorderColor,
                         shape = RoundedCornerShape(18.dp)
                     ),
                 shape = RoundedCornerShape(18.dp),
@@ -281,13 +297,20 @@ fun DatePickerHelper(
                                             .height(42.dp)
                                             .clip(RoundedCornerShape(10.dp))
                                             .then(
-                                                if (isSelected) Modifier.background(MaterialTheme.colorScheme.primaryContainer)
-                                                else Modifier
+                                                when {
+                                                    isSelected && isEInk -> Modifier.border(
+                                                        width = 1.8.dp,
+                                                        color = MaterialTheme.colorScheme.outline,
+                                                        shape = RoundedCornerShape(10.dp)
+                                                    )
+                                                    isSelected -> Modifier.background(MaterialTheme.colorScheme.primaryContainer)
+                                                    else -> Modifier
+                                                }
                                             )
                                             .then(
-                                                if (isCurrent) Modifier.border(
+                                                if (isCurrent && !(isSelected && isEInk)) Modifier.border(
                                                     width = 1.dp,
-                                                    color = MaterialTheme.colorScheme.primary,
+                                                    color = if (isEInk) MaterialTheme.colorScheme.outlineVariant else MaterialTheme.colorScheme.primary,
                                                     shape = RoundedCornerShape(10.dp)
                                                 ) else Modifier
                                             )
@@ -349,8 +372,8 @@ fun DatePickerHelper(
                 modifier = Modifier
                     .width(280.dp)
                     .border(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant,
+                        width = dialogBorderWidth,
+                        color = dialogBorderColor,
                         shape = RoundedCornerShape(18.dp)
                     ),
                 shape = RoundedCornerShape(18.dp),
@@ -389,13 +412,20 @@ fun DatePickerHelper(
                                             .height(44.dp)
                                             .clip(RoundedCornerShape(10.dp))
                                             .then(
-                                                if (isSelected) Modifier.background(MaterialTheme.colorScheme.primaryContainer)
-                                                else Modifier
+                                                when {
+                                                    isSelected && isEInk -> Modifier.border(
+                                                        width = 1.8.dp,
+                                                        color = MaterialTheme.colorScheme.outline,
+                                                        shape = RoundedCornerShape(10.dp)
+                                                    )
+                                                    isSelected -> Modifier.background(MaterialTheme.colorScheme.primaryContainer)
+                                                    else -> Modifier
+                                                }
                                             )
                                             .then(
-                                                if (isCurrent) Modifier.border(
+                                                if (isCurrent && !(isSelected && isEInk)) Modifier.border(
                                                     width = 1.dp,
-                                                    color = MaterialTheme.colorScheme.primary,
+                                                    color = if (isEInk) MaterialTheme.colorScheme.outlineVariant else MaterialTheme.colorScheme.primary,
                                                     shape = RoundedCornerShape(10.dp)
                                                 ) else Modifier
                                             )

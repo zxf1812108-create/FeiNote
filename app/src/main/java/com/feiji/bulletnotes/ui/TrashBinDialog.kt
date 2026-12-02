@@ -52,6 +52,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.NoteImageStore
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 
 private const val TRASH_RETENTION_DAYS_MS = 3L * 24L * 60L * 60L * 1000L
 
@@ -69,10 +70,12 @@ fun TrashBinDialog(
 ) {
     var showEmptyConfirm by remember { mutableStateOf(false) }
 
+    val isEInk = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val dialogSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+    val outerBorderColor = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -83,8 +86,8 @@ fun TrashBinDialog(
                 .fillMaxWidth(0.92f)
                 .fillMaxHeight(0.84f)
                 .border(
-                    width = 1.dp,
-                    color = hairlineBorder,
+                    width = if (isEInk) 1.5.dp else 1.dp,
+                    color = outerBorderColor,
                     shape = RoundedCornerShape(18.dp)
                 ),
             shape = RoundedCornerShape(18.dp),
@@ -135,7 +138,7 @@ fun TrashBinDialog(
                                 text = "清空",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = contentColor.copy(alpha = 0.72f)
+                                color = if (isEInk) contentColor else contentColor.copy(alpha = 0.72f)
                             )
                         }
                         Spacer(modifier = Modifier.width(6.dp))
@@ -148,7 +151,7 @@ fun TrashBinDialog(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "关闭",
-                            tint = contentColor.copy(alpha = 0.7f),
+                            tint = if (isEInk) contentColor else contentColor.copy(alpha = 0.7f),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -232,7 +235,7 @@ fun TrashBinDialog(
                                 Spacer(modifier = Modifier.width(8.dp))
 
                                 // 恢复按钮
-                                val restoreTint = contentColor.copy(alpha = 0.75f)
+                                val restoreTint = if (isEInk) contentColor else contentColor.copy(alpha = 0.75f)
                                 IconButton(
                                     onClick = { onRestore(note.id) },
                                     modifier = Modifier
@@ -281,7 +284,7 @@ fun TrashBinDialog(
             onDismissRequest = { showEmptyConfirm = false },
             containerColor = dialogSurfaceColor,
             titleContentColor = contentColor,
-            textContentColor = contentColor.copy(alpha = 0.82f),
+            textContentColor = if (isEInk) contentColor else contentColor.copy(alpha = 0.82f),
             title = {
                 Text(
                     text = "清空回收站",

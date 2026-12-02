@@ -81,6 +81,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.delay
 
 private const val ATTACHMENT_DRAG_LONG_PRESS_MS = 260L
@@ -118,6 +119,7 @@ fun EditableAttachmentGrid(
         return
     }
 
+    val isEInk = LocalIsEInkTheme.current
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val scrollState = rememberScrollState()
@@ -248,15 +250,18 @@ fun EditableAttachmentGrid(
                                     if (isDragging) {
                                         translationX = dragOffset.x
                                         translationY = dragOffset.y
-                                        shadowElevation = 10.dp.toPx()
+                                        shadowElevation = if (isEInk) 0f else 10.dp.toPx()
                                     }
                                     scaleX = scale
                                     scaleY = scale
                                 }
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                                .background(
+                                    if (isEInk) MaterialTheme.colorScheme.surface
+                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)
+                                )
                                 .border(
-                                    width = if (isDragging) 1.5.dp else 0.5.dp,
+                                    width = if (isDragging) (if (isEInk) 2.dp else 1.5.dp) else (if (isEInk) 1.dp else 0.5.dp),
                                     color = borderColor,
                                     shape = RoundedCornerShape(6.dp)
                                 )
@@ -477,6 +482,7 @@ fun BrowseAttachmentGrid(
         return
     }
 
+    val isEInk = LocalIsEInkTheme.current
     val columns = if (attachments.size == 4) 2 else 3
     val gap = 6.dp
 
@@ -498,9 +504,12 @@ fun BrowseAttachmentGrid(
                             modifier = Modifier
                                 .size(tileSize)
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                                .background(
+                                    if (isEInk) MaterialTheme.colorScheme.surface
+                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)
+                                )
                                 .border(
-                                    width = 0.5.dp,
+                                    width = if (isEInk) 1.dp else 0.5.dp,
                                     color = MaterialTheme.colorScheme.outlineVariant,
                                     shape = RoundedCornerShape(6.dp)
                                 )
@@ -544,9 +553,10 @@ private fun SingleBrowseAttachmentTile(
         loadFinished = true
     }
 
+    val isEInk = LocalIsEInkTheme.current
     val currentBitmap = bitmap
     val borderColor = MaterialTheme.colorScheme.outlineVariant
-    val placeholderBg = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)
+    val placeholderBg = if (isEInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     if (currentBitmap != null && !currentBitmap.isRecycled) {
@@ -567,7 +577,7 @@ private fun SingleBrowseAttachmentTile(
                 .then(sizeModifier)
                 .clip(RoundedCornerShape(8.dp))
                 .background(placeholderBg)
-                .border(0.5.dp, borderColor, RoundedCornerShape(8.dp))
+                .border(if (isEInk) 1.dp else 0.5.dp, borderColor, RoundedCornerShape(8.dp))
         ) {
             Image(
                 bitmap = currentBitmap.asImageBitmap(),
@@ -583,7 +593,7 @@ private fun SingleBrowseAttachmentTile(
                 .height(56.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(placeholderBg)
-                .border(0.5.dp, borderColor, RoundedCornerShape(8.dp))
+                .border(if (isEInk) 1.dp else 0.5.dp, borderColor, RoundedCornerShape(8.dp))
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)

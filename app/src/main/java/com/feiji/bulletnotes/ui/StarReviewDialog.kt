@@ -26,6 +26,7 @@ import com.feiji.bulletnotes.data.MemoryCurveConfig
 import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
+import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import java.time.LocalDate
 
 /**
@@ -73,16 +74,18 @@ fun StarReviewDialog(
         }
     }
 
+    val isEInk = LocalIsEInkTheme.current
     val mutedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     val borderColor = MaterialTheme.colorScheme.outlineVariant
+    val outerBorderColor = if (isEInk) MaterialTheme.colorScheme.outline else borderColor
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             modifier = Modifier
                 .width(248.dp)
                 .border(
-                    width = 1.dp,
-                    color = borderColor,
+                    width = if (isEInk) 1.5.dp else 1.dp,
+                    color = outerBorderColor,
                     shape = RoundedCornerShape(16.dp)
                 ),
             shape = RoundedCornerShape(16.dp),
