@@ -13,6 +13,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -20,23 +21,44 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.lifecycleScope
 import com.feiji.bulletnotes.alarm.NoteAlarmScheduler
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.ui.BulletNotesScreen
 import com.feiji.bulletnotes.ui.DictionaryLookupDialog
 import com.feiji.bulletnotes.ui.DictionaryVolumeKeyDispatcher
+import com.feiji.bulletnotes.ui.MdxWebViewPool
 import com.feiji.bulletnotes.ui.MinimalTextToolbarHost
 import com.feiji.bulletnotes.ui.NoteViewModel
 import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.FeiJiTheme
 import com.feiji.bulletnotes.ui.theme.ThemePreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private const val KEY_CONFIG_CHANGE_RECREATE = "weather_config_change_recreate"
+    }
+
     private val viewModel: NoteViewModel by viewModels()
+    private var weatherOpenEventId by mutableIntStateOf(0)
+    private var shouldNotifyWeatherOpen = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val restoredFromConfigChange =
+            savedInstanceState?.getBoolean(KEY_CONFIG_CHANGE_RECREATE, false) == true
+        shouldNotifyWeatherOpen = !restoredFromConfigChange
         MdxDictionaryManager.ensureLoaded(this)
+        // 首屏渲染完成后再在后台低优先级预热首选词典与复用的隐藏 WebView，不阻塞冷启动
+        lifecycleScope.launch(Dispatchers.IO) {
+            delay(500L)
+            MdxDictionaryManager.warmUpPrimaryDictionary(applicationContext)
+        }
+        MdxWebViewPool.scheduleIdleWarmUp(this)
         handleAlarmOpenIntent(intent)
         setContent {
             // Compose 专用函数必须在 Composable 上下文中先求值，再用于 rememberSaveable 初始化。
@@ -51,6 +73,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     BackupSetupPrompt(
                         viewModel = viewModel,
+                        weatherOpenEventId = weatherOpenEventId,
                         onSelectThemeMode = { selectedMode ->
                             themeMode = selectedMode
                             ThemePreferences.saveThemeMode(this@MainActivity, selectedMode)
@@ -83,6 +106,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (shouldNotifyWeatherOpen) {
+            shouldNotifyWeatherOpen = false
+            weatherOpenEventId += 1
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.triggerSilentWebDavBackup()
@@ -92,6 +123,18 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         viewModel.onAppForegroundChanged(false)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            shouldNotifyWeatherOpen = true
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_CONFIG_CHANGE_RECREATE, isChangingConfigurations)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -115,6 +158,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BackupSetupPrompt(
     viewModel: NoteViewModel,
+    weatherOpenEventId: Int,
     onSelectThemeMode: (AppThemeMode) -> Unit
 ) {
     val needsSetup by viewModel.needsBackupSetup.collectAsState()
@@ -127,7 +171,11 @@ private fun BackupSetupPrompt(
             }
         }
     }
-    BulletNotesScreen(viewModel = viewModel, onSelectThemeMode = onSelectThemeMode)
+    BulletNotesScreen(
+        viewModel = viewModel,
+        onSelectThemeMode = onSelectThemeMode,
+        weatherOpenEventId = weatherOpenEventId
+    )
     if (needsSetup) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissBackupSetup() },

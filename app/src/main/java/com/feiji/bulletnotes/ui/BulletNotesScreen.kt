@@ -162,7 +162,8 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun BulletNotesScreen(
     viewModel: NoteViewModel,
-    onSelectThemeMode: (AppThemeMode) -> Unit
+    onSelectThemeMode: (AppThemeMode) -> Unit,
+    weatherOpenEventId: Int = 0
 ) {
     val isEInkTheme = LocalIsEInkTheme.current
     val topIconAlpha = if (isEInkTheme) 0.88f else 0.35f
@@ -899,7 +900,10 @@ fun BulletNotesScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
-                        Spacer(modifier = Modifier.weight(1f))
+                        ToolbarMorningWeatherSlot(
+                            openEventId = weatherOpenEventId,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
 
                     // 仅当开启 WebDAV 且 21:00 后仍未成功完成今日备份时，在垃圾箱旁显示感叹号提示。

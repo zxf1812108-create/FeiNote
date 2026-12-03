@@ -6,9 +6,14 @@ import android.provider.OpenableColumns
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -59,6 +64,8 @@ object MdxDictionaryManager {
     private val gson = Gson()
     private val engineLock = Any()
     private val engineCache = HashMap<String, MdxDictionaryEngine>()
+    private val cssCacheLock = Any()
+    private val cssContentCache = HashMap<String, String>()
 
     private val _dictionaries = MutableStateFlow<List<DictionaryEntry>>(emptyList())
     val dictionaries: StateFlow<List<DictionaryEntry>> = _dictionaries.asStateFlow()
@@ -215,6 +222,7 @@ object MdxDictionaryManager {
                 val target = currentList.firstOrNull { it.id == resolvedTargetId }
                 if (target != null) {
                     target.cssStoredName?.let { oldCss ->
+                        invalidateCssCache(oldCss)
                         runCatching { File(dir, oldCss).delete() }
                     }
                     val updated = currentList.map {
@@ -232,6 +240,7 @@ object MdxDictionaryManager {
             // 设为全局默认 CSS（供所有未单独绑定 CSS 的词典使用）
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs.getString(KEY_DEFAULT_CSS_FILE, null)?.let { oldDefault ->
+                invalidateCssCache(oldDefault)
                 runCatching { File(dir, oldDefault).delete() }
             }
             prefs.edit()
@@ -300,7 +309,10 @@ object MdxDictionaryManager {
         val dir = getDictDir(appCtx)
         val updated = _dictionaries.value.map { entry ->
             if (entry.id == dictionaryId) {
-                entry.cssStoredName?.let { runCatching { File(dir, it).delete() } }
+                entry.cssStoredName?.let {
+                    invalidateCssCache(it)
+                    runCatching { File(dir, it).delete() }
+                }
                 entry.copy(cssFileName = null, cssStoredName = null)
             } else {
                 entry
@@ -315,6 +327,7 @@ object MdxDictionaryManager {
         val dir = getDictDir(appCtx)
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.getString(KEY_DEFAULT_CSS_FILE, null)?.let { old ->
+            invalidateCssCache(old)
             runCatching { File(dir, old).delete() }
         }
         prefs.edit()
@@ -370,7 +383,10 @@ object MdxDictionaryManager {
             engineCache.remove(dictionaryId)?.close()
         }
         runCatching { File(dir, target.mdxStoredName).delete() }
-        target.cssStoredName?.let { runCatching { File(dir, it).delete() } }
+        target.cssStoredName?.let {
+            invalidateCssCache(it)
+            runCatching { File(dir, it).delete() }
+        }
         val updated = _dictionaries.value.filterNot { it.id == dictionaryId }
         if (_preferredDictionaryId.value == dictionaryId) {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -397,9 +413,70 @@ object MdxDictionaryManager {
         }
     }
 
-    suspend fun lookupAcrossDictionaries(
+    private fun invalidateCssCache(storedName: String) {
+        synchronized(cssCacheLock) {
+            cssContentCache.remove(storedName)
+        }
+    }
+
+    private fun readCssCached(dir: File, storedName: String?): String? {
+        if (storedName.isNullOrBlank()) return null
+        synchronized(cssCacheLock) {
+            cssContentCache[storedName]?.let { return it }
+        }
+        val file = File(dir, storedName)
+        if (!file.exists()) return null
+        val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        synchronized(cssCacheLock) {
+            cssContentCache[storedName] = text
+        }
+        return text
+    }
+
+    /**
+     * 后台轻量预热首选词典句柄与 CSS 内存缓存，避免首次点查词时冷打开 MDX 造成等待。
+     */
+    suspend fun warmUpPrimaryDictionary(context: Context) = withContext(Dispatchers.IO) {
+        ensureLoaded(context)
+        val appCtx = context.applicationContext
+        val orderedDicts = resolveOrderedEnabledDictionaries()
+        val primary = orderedDicts.firstOrNull() ?: return@withContext
+        val dir = getDictDir(appCtx)
+        getOrOpenEngine(dir, primary)
+        readCssCached(dir, primary.cssStoredName)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        readCssCached(dir, prefs.getString(KEY_DEFAULT_CSS_FILE, null))
+    }
+
+    private fun lookupSingleDictionary(
+        dir: File,
+        entry: DictionaryEntry,
+        trimmedQuery: String,
+        defaultCssContent: String
+    ): DictionaryLookupResult? {
+        val engine = getOrOpenEngine(dir, entry) ?: return null
+        val match = runCatching { engine.lookup(trimmedQuery) }.getOrNull() ?: return null
+        val cssText = readCssCached(dir, entry.cssStoredName) ?: defaultCssContent
+        return DictionaryLookupResult(
+            dictionaryId = entry.id,
+            dictionaryTitle = entry.displayFileName,
+            queriedWord = match.queriedWord,
+            matchedWord = match.matchedWord,
+            html = match.html,
+            cssText = cssText,
+            hasCustomCss = cssText.isNotBlank()
+        )
+    }
+
+    /**
+     * 渐进式多词典查词（体感提速核心）：
+     * 1. 先查首选/主词典，命中后立即通过 onPartialResults 回调渲染，不等待其它词典；
+     * 2. 其余词典并发在后台查询，每命中一本立即按优先级顺序增量刷新切换列表。
+     */
+    suspend fun lookupAcrossDictionariesProgressive(
         context: Context,
-        query: String
+        query: String,
+        onPartialResults: suspend (List<DictionaryLookupResult>) -> Unit
     ): List<DictionaryLookupResult> = withContext(Dispatchers.IO) {
         ensureLoaded(context)
         val trimmed = MdxDictionaryEngine.cleanBasicQuery(query)
@@ -408,39 +485,52 @@ object MdxDictionaryManager {
         val appCtx = context.applicationContext
         val dir = getDictDir(appCtx)
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val defaultCssStored = prefs.getString(KEY_DEFAULT_CSS_FILE, null)
-        val defaultCssContent = defaultCssStored
-            ?.let { File(dir, it) }
-            ?.takeIf { it.exists() }
-            ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrDefault("") }
-            .orEmpty()
+        val defaultCssContent = readCssCached(dir, prefs.getString(KEY_DEFAULT_CSS_FILE, null)).orEmpty()
 
         val orderedDicts = resolveOrderedEnabledDictionaries()
-        val results = ArrayList<DictionaryLookupResult>(orderedDicts.size)
+        if (orderedDicts.isEmpty()) return@withContext emptyList()
 
-        for (entry in orderedDicts) {
-            val engine = getOrOpenEngine(dir, entry) ?: continue
-            val match = runCatching { engine.lookup(trimmed) }.getOrNull() ?: continue
-            val customCss = entry.cssStoredName
-                ?.let { File(dir, it) }
-                ?.takeIf { it.exists() }
-                ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
-            val cssText = customCss ?: defaultCssContent
+        val slots = arrayOfNulls<DictionaryLookupResult>(orderedDicts.size)
 
-            results.add(
-                DictionaryLookupResult(
-                    dictionaryId = entry.id,
-                    dictionaryTitle = entry.displayFileName,
-                    queriedWord = match.queriedWord,
-                    matchedWord = match.matchedWord,
-                    html = match.html,
-                    cssText = cssText,
-                    hasCustomCss = cssText.isNotBlank()
-                )
-            )
+        // 第一阶段：优先查主词典，命中即刻推送展示
+        val firstHit = lookupSingleDictionary(dir, orderedDicts[0], trimmed, defaultCssContent)
+        if (firstHit != null) {
+            slots[0] = firstHit
+            onPartialResults(listOf(firstHit))
         }
-        results
+
+        if (orderedDicts.size == 1) {
+            return@withContext if (firstHit != null) listOf(firstHit) else emptyList()
+        }
+
+        // 第二阶段：其余词典并发后台查询，按用户配置优先级有序聚合并增量回调
+        val emitMutex = Mutex()
+        coroutineScope {
+            (1 until orderedDicts.size).map { idx ->
+                async(Dispatchers.IO) {
+                    val hit = lookupSingleDictionary(dir, orderedDicts[idx], trimmed, defaultCssContent)
+                    if (hit != null) {
+                        val snapshot = emitMutex.withLock {
+                            slots[idx] = hit
+                            slots.filterNotNull()
+                        }
+                        onPartialResults(snapshot)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        slots.filterNotNull()
     }
+
+    suspend fun lookupAcrossDictionaries(
+        context: Context,
+        query: String
+    ): List<DictionaryLookupResult> = lookupAcrossDictionariesProgressive(
+        context = context,
+        query = query,
+        onPartialResults = {}
+    )
 
     /**
      * 跨所有已启用词典按优先级前缀联想，去重后返回候选词列表。

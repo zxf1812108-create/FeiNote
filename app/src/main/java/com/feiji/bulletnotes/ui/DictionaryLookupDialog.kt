@@ -2,11 +2,14 @@ package com.feiji.bulletnotes.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
@@ -72,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -110,10 +114,10 @@ import com.feiji.bulletnotes.data.MdxDictionaryEngine
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
@@ -123,6 +127,79 @@ import org.json.JSONObject
 object DictionaryVolumeKeyDispatcher {
     @Volatile
     var onVolumePage: ((Int) -> Boolean)? = null
+}
+
+/**
+ * 单例预热 WebView 复用池（基于 MutableContextWrapper，零 Activity 内存泄漏）：
+ * - 应用空闲时可预先创建 1 个配置好的离线沙盒 WebView；
+ * - 查词弹窗打开时直接复用，彻底消除每次冷创建 WebView 的主线程卡顿（墨水屏/中低端机提升尤甚）。
+ */
+object MdxWebViewPool {
+    private var cachedWebView: WebView? = null
+    private var warmUpScheduled = false
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredWebView(context: Context): WebView {
+        val wrapper = MutableContextWrapper(context.applicationContext)
+        return WebView(wrapper).apply {
+            setBackgroundColor(AndroidColor.TRANSPARENT)
+            overScrollMode = WebView.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            settings.apply {
+                javaScriptEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                blockNetworkLoads = true
+                loadsImagesAutomatically = true
+                builtInZoomControls = false
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = false
+                defaultTextEncodingName = "UTF-8"
+            }
+        }
+    }
+
+    fun scheduleIdleWarmUp(context: Context) {
+        if (cachedWebView != null || warmUpScheduled) return
+        warmUpScheduled = true
+        val appCtx = context.applicationContext
+        val mainLooper = Looper.getMainLooper()
+        if (Looper.myLooper() == mainLooper) {
+            Looper.myQueue().addIdleHandler {
+                if (cachedWebView == null) {
+                    runCatching { cachedWebView = createConfiguredWebView(appCtx) }
+                }
+                false
+            }
+        }
+    }
+
+    fun acquire(context: Context): WebView {
+        val wv = cachedWebView?.also { cachedWebView = null } ?: createConfiguredWebView(context)
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        (wv.context as? MutableContextWrapper)?.baseContext = context
+        return wv
+    }
+
+    fun release(webView: WebView, appContext: Context) {
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        runCatching {
+            webView.removeJavascriptInterface("AndroidBridge")
+            webView.setOnTouchListener(null)
+            webView.webViewClient = WebViewClient()
+            webView.stopLoading()
+            webView.tag = null
+            webView.loadUrl("about:blank")
+        }
+        (webView.context as? MutableContextWrapper)?.baseContext = appContext.applicationContext
+        if (cachedWebView == null) {
+            cachedWebView = webView
+        } else {
+            runCatching { webView.destroy() }
+        }
+    }
 }
 
 private data class LookupHistoryItem(
@@ -342,7 +419,7 @@ fun DictionaryLookupDialog(
         }
     }
 
-    // 150ms 防抖实时查词与前缀联想（打字期间绝不自动失焦或收起键盘）
+    // 渐进式查词：首选词典命中即先渲染，其余词典后台异步补入；前缀联想解耦不抢主查词锁
     LaunchedEffect(inputValue.text, enabledDicts, lookupVersion) {
         val raw = inputValue.text
         val query = MdxDictionaryEngine.cleanBasicQuery(raw)
@@ -359,23 +436,52 @@ fun DictionaryLookupDialog(
         }
         activeQuery = query
         isLoading = true
+        suggestions = emptyList()
 
-        val (found, cands) = coroutineScope {
-            val lookupDef = async { MdxDictionaryManager.lookupAcrossDictionaries(context, query) }
-            val suggestDef = async { MdxDictionaryManager.suggestAcrossDictionaries(context, query, limit = 16) }
-            lookupDef.await() to suggestDef.await()
-        }
-
-        results = found
-        suggestions = cands
         val restoreDictId = pendingRestoreDictId
         pendingRestoreDictId = null
-        selectedResultIndex = if (restoreDictId != null) {
-            found.indexOfFirst { it.dictionaryId == restoreDictId }.takeIf { it >= 0 } ?: 0
-        } else {
-            0
+        var firstRendered = false
+
+        val finalFound = MdxDictionaryManager.lookupAcrossDictionariesProgressive(
+            context = context,
+            query = query,
+            onPartialResults = { partial ->
+                withContext(Dispatchers.Main.immediate) {
+                    val prevSelectedId = results.getOrNull(selectedResultIndex)?.dictionaryId
+                    results = partial
+                    selectedResultIndex = when {
+                        restoreDictId != null -> {
+                            partial.indexOfFirst { it.dictionaryId == restoreDictId }
+                                .takeIf { it >= 0 } ?: 0
+                        }
+                        firstRendered && prevSelectedId != null -> {
+                            partial.indexOfFirst { it.dictionaryId == prevSelectedId }
+                                .takeIf { it >= 0 } ?: 0
+                        }
+                        else -> 0
+                    }
+                    firstRendered = true
+                    isLoading = false
+                }
+            }
+        )
+
+        val prevSelectedId = results.getOrNull(selectedResultIndex)?.dictionaryId
+        results = finalFound
+        selectedResultIndex = when {
+            restoreDictId != null -> {
+                finalFound.indexOfFirst { it.dictionaryId == restoreDictId }.takeIf { it >= 0 } ?: 0
+            }
+            firstRendered && prevSelectedId != null -> {
+                finalFound.indexOfFirst { it.dictionaryId == prevSelectedId }.takeIf { it >= 0 } ?: 0
+            }
+            else -> 0
         }
         isLoading = false
+
+        // 精确查词完成后再异步加载相关候选词条，彻底避免前缀联想抢锁拖慢弹窗首帧
+        val cands = MdxDictionaryManager.suggestAcrossDictionaries(context, query, limit = 16)
+        suggestions = cands
     }
 
     val libraryPicker = rememberLauncherForActivityResult(
@@ -396,11 +502,40 @@ fun DictionaryLookupDialog(
         }
     }
 
+    // 外强内弱的轮廓线阶梯 + 三主题差异化强化（浅色暖纸 / 深色暖炭 / 墨水屏纯白）
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
-    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
-    val cardSurfaceColor = MaterialTheme.colorScheme.surface
-    val headerSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val cardSurfaceColor = when {
+        isEInk -> Color(0xFFFFFFFF)
+        isDark -> Color(0xFF242422)
+        else -> Color(0xFFFAF9F5)
+    }
+    val headerSurfaceColor = when {
+        isEInk -> Color(0xFFFFFFFF)
+        isDark -> Color(0xFF2B2B28)
+        else -> Color(0xFFF0EEE8)
+    }
+    val outerBorderColor = when {
+        isEInk -> Color(0xFF262626)
+        isDark -> Color(0xFF787874)
+        else -> Color(0xFFC8C6BE)
+    }
+    val innerDividerColor = when {
+        isEInk -> Color(0xFFBDBDBD)
+        isDark -> Color(0xFF4A4A46)
+        else -> Color(0xFFDDDCD5)
+    }
+    val outerRingColor = if (isDark && !isEInk) Color.White.copy(alpha = 0.10f) else Color.Transparent
+    val cardShadowElevation = when {
+        isEInk -> 0.dp
+        isDark -> 16.dp
+        else -> 12.dp
+    }
+    val cardShadowColor = when {
+        isEInk -> Color.Transparent
+        isDark -> Color.Black.copy(alpha = 0.75f)
+        else -> Color.Black.copy(alpha = 0.16f)
+    }
 
     val activeResult = results.getOrNull(selectedResultIndex)
     val relatedWords = remember(suggestions, activeResult, activeQuery) {
@@ -421,7 +556,7 @@ fun DictionaryLookupDialog(
             dismissOnClickOutside = true
         )
     ) {
-        // 确保弹窗窗口占满全屏且支持 adjustResize，方便精确获取 IME 高度并防止外部点击穿透正文
+        // 确保弹窗窗口占满全屏且支持 adjustResize；墨水屏彻底关闭暗色遮罩，避免灰阶抖动
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         SideEffect {
             dialogWindow?.let { win ->
@@ -430,7 +565,13 @@ fun DictionaryLookupDialog(
                     WindowManager.LayoutParams.MATCH_PARENT
                 )
                 win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-                win.setDimAmount(if (isEInk) 0.18f else 0.36f)
+                win.setDimAmount(
+                    when {
+                        isEInk -> 0f
+                        isDark -> 0.22f
+                        else -> 0.12f
+                    }
+                )
             }
         }
 
@@ -615,27 +756,58 @@ fun DictionaryLookupDialog(
             )
             val topPaddingDp = with(density) { topMarginPx.toDp() }
 
-            Surface(
+            val cardShape = RoundedCornerShape(16.dp)
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = topPaddingDp)
-                    .fillMaxWidth(0.94f)
+                    .padding(top = topPaddingDp, start = 12.dp, end = 12.dp)
+                    .fillMaxWidth()
                     .height(animatedCardHeightDp)
-                    .border(
-                        width = if (isEInk) 1.5.dp else 1.dp,
-                        color = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder,
-                        shape = RoundedCornerShape(16.dp)
+                    .then(
+                        if (outerRingColor != Color.Transparent) {
+                            Modifier
+                                .border(
+                                    width = 1.dp,
+                                    color = outerRingColor,
+                                    shape = RoundedCornerShape(17.dp)
+                                )
+                                .padding(1.dp)
+                        } else {
+                            Modifier
+                        }
                     )
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { /* 拦截卡片内点击，防止误触外部关闭 */ }
-                    ),
-                shape = RoundedCornerShape(16.dp),
-                color = cardSurfaceColor,
-                shadowElevation = 0.dp,
-                tonalElevation = 0.dp
             ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (cardShadowElevation > 0.dp) {
+                                Modifier.shadow(
+                                    elevation = cardShadowElevation,
+                                    shape = cardShape,
+                                    clip = false,
+                                    ambientColor = cardShadowColor,
+                                    spotColor = cardShadowColor
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .border(
+                            width = 1.5.dp,
+                            color = outerBorderColor,
+                            shape = cardShape
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { /* 拦截卡片内点击，防止误触外部关闭 */ }
+                        ),
+                    shape = cardShape,
+                    color = cardSurfaceColor,
+                    shadowElevation = 0.dp,
+                    tonalElevation = 0.dp
+                ) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     // 1. 顶部标题栏：左(返回箭头/词典图标 + 无边框单词输入框) | 右(当前词典名[多本带下划线可循环切换] + ×)
                     Row(
@@ -781,7 +953,7 @@ fun DictionaryLookupDialog(
                         }
                     }
 
-                    HorizontalDivider(thickness = 0.5.dp, color = hairlineBorder)
+                    HorizontalDivider(thickness = 1.dp, color = innerDividerColor)
 
                     // 2. 命中释义顶部的相关候选词单行横向条
                     if (activeResult != null && relatedWords.isNotEmpty()) {
@@ -813,8 +985,8 @@ fun DictionaryLookupDialog(
                                 }
                             }
                             HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = hairlineBorder.copy(alpha = 0.65f)
+                                thickness = 1.dp,
+                                color = innerDividerColor
                             )
                         }
                     }
@@ -866,7 +1038,7 @@ fun DictionaryLookupDialog(
                                             .background(headerSurfaceColor)
                                             .border(
                                                 width = if (isEInk) 1.5.dp else 1.dp,
-                                                color = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder,
+                                                color = if (isEInk) outerBorderColor else innerDividerColor,
                                                 shape = RoundedCornerShape(10.dp)
                                             )
                                             .clickable { libraryPicker.launch(arrayOf("*/*")) }
@@ -925,8 +1097,8 @@ fun DictionaryLookupDialog(
                                                 )
                                             }
                                             HorizontalDivider(
-                                                thickness = 0.5.dp,
-                                                color = hairlineBorder.copy(alpha = 0.55f)
+                                                thickness = 1.dp,
+                                                color = innerDividerColor
                                             )
                                         }
                                     }
@@ -973,7 +1145,7 @@ fun DictionaryLookupDialog(
                                 val bgHex = colorToCssHex(cardSurfaceColor)
                                 val fgHex = colorToCssHex(contentColor)
                                 val mutedHex = colorToCssHex(mutedText)
-                                val borderHex = colorToCssHex(hairlineBorder)
+                                val borderHex = colorToCssHex(innerDividerColor)
                                 val initialScroll = pendingRestoreScrollY
                                 val initialAnchor = pendingAnchor
 
@@ -983,6 +1155,7 @@ fun DictionaryLookupDialog(
                                     isEInk,
                                     bgHex,
                                     fgHex,
+                                    borderHex,
                                     initialScroll,
                                     initialAnchor,
                                     currentContentToken
@@ -1027,6 +1200,7 @@ fun DictionaryLookupDialog(
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -1047,28 +1221,12 @@ private fun MdxPagedShadowWebView(
     val latestOnTapWhileEditing by rememberUpdatedState(onTapWhileEditing)
     val latestOnContentHeight by rememberUpdatedState(onContentHeightMeasured)
 
+    val appContext = LocalContext.current.applicationContext
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            WebView(ctx).apply {
-                setBackgroundColor(AndroidColor.TRANSPARENT)
-                overScrollMode = WebView.OVER_SCROLL_NEVER
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-
-                settings.apply {
-                    // 严格离线沙盒：完全屏蔽网络与本地文件访问，仅运行我们内置的 Shadow DOM 与视觉行翻页控制器
-                    javaScriptEnabled = true
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    blockNetworkLoads = true
-                    loadsImagesAutomatically = true
-                    builtInZoomControls = false
-                    displayZoomControls = false
-                    useWideViewPort = true
-                    loadWithOverviewMode = false
-                    defaultTextEncodingName = "UTF-8"
-                }
+            MdxWebViewPool.acquire(ctx).apply {
+                setBackgroundColor(backgroundArgb)
 
                 // 原生触摸层按下瞬间立即锁存“编辑/键盘态”冷却，彻底消除手指触碰 WebView 抢走焦点导致收键盘与翻页竞态的问题
                 setOnTouchListener { _, event ->
@@ -1080,6 +1238,7 @@ private fun MdxPagedShadowWebView(
                     false
                 }
 
+                removeJavascriptInterface("AndroidBridge")
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface
@@ -1155,9 +1314,7 @@ private fun MdxPagedShadowWebView(
             if (controller.webView === webView) {
                 controller.webView = null
             }
-            webView.removeJavascriptInterface("AndroidBridge")
-            webView.stopLoading()
-            webView.destroy()
+            MdxWebViewPool.release(webView, appContext)
         }
     )
 }

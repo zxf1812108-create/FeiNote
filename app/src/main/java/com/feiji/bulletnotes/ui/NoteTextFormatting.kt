@@ -93,7 +93,7 @@ fun rememberNoteFormatPalette(): NoteFormatPalette {
                 quoteTextColor = onSurface.copy(alpha = 0.78f),
                 codeBlockBg = onSurface.copy(alpha = if (isDark) 0.07f else 0.04f),
                 codeBlockBorder = outlineVariant,
-                ruleColor = outlineVariant,
+                ruleColor = onSurface.copy(alpha = if (isDark) 0.38f else 0.34f),
                 isEInk = false
             )
         }
@@ -1726,7 +1726,7 @@ fun Modifier.drawNoteDecorations(
         }
 
         // 3. 水平分隔线（--- / *** / ___）
-        val ruleStrokePx = if (palette.isEInk) 1.2.dp.toPx() else 1.dp.toPx()
+        val ruleStrokePx = if (palette.isEInk) 1.8.dp.toPx() else 1.5.dp.toPx()
         for (hr in formatted.horizontalRules) {
             if (hr.transOffset >= visibleEndOffset) continue
             val off = hr.transOffset.coerceIn(0, visibleEndOffset - 1)
@@ -1736,7 +1736,8 @@ fun Modifier.drawNoteDecorations(
                 color = palette.ruleColor,
                 start = Offset(0f, midY),
                 end = Offset(size.width, midY),
-                strokeWidth = ruleStrokePx
+                strokeWidth = ruleStrokePx,
+                cap = StrokeCap.Round
             )
         }
     }

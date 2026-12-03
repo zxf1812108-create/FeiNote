@@ -89,6 +89,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.feiji.bulletnotes.data.BackupManager
+import com.feiji.bulletnotes.data.DailyWeatherManager
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.data.MemoryCurveConfig
@@ -357,6 +358,15 @@ fun UnifiedSettingsDialog(
                         SettingsTab.DICTIONARY -> DictionarySettingsTabContent()
                     }
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = DailyWeatherManager.ATTRIBUTION_TEXT,
+                    fontSize = 10.5.sp,
+                    color = mutedText.copy(alpha = if (isEInkTheme) 1f else 0.72f),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
         }

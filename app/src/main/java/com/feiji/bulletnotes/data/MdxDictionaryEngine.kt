@@ -95,9 +95,14 @@ class MdxDictionaryEngine private constructor(
         strength = Collator.PRIMARY
     }
 
+    private class LookupCacheEntry(val match: LookupMatch?)
+
     private val totalKeyDecompSize: Long = keyBlocks.sumOf { it.decompSize }
-    private val hasCjkHeadwords: Boolean = containsCjk(title) || keyBlocks.any {
+    private val hasCjkHeadwords: Boolean = keyBlocks.any {
         containsCjk(it.firstWord) || containsCjk(it.lastWord)
+    } || (keyBlocks.size <= 4 && containsCjk(title))
+    private val hasLatinHeadwords: Boolean = keyBlocks.any {
+        containsLatin(it.firstWord) || containsLatin(it.lastWord)
     }
     private val sortOrderInfo: Pair<BlockSortOrder, List<Int>> = detectSortOrder(keyBlocks, zhCollator)
     private val primarySortOrder: BlockSortOrder = sortOrderInfo.first
@@ -106,10 +111,29 @@ class MdxDictionaryEngine private constructor(
     @Volatile
     private var fullKeyIndex: FullKeyIndex? = null
 
-    // 最近访问的少量词头块缓存，避免连续查词重复解压
-    private val keyBlockCache = object : LinkedHashMap<Int, List<KeyEntry>>(16, 0.75f, true) {
+    // 多级 LRU 缓存 1：最近访问的词头块缓存（容量 32），避免连续查词重复解压
+    private val keyBlockCache = object : LinkedHashMap<Int, List<KeyEntry>>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<KeyEntry>>?): Boolean {
-            return size > 16
+            return size > 32
+        }
+    }
+
+    // 多级 LRU 缓存 2：最近解压的释义记录块缓存（最多 16 块且总字节 <= 8MB），大幅加速同块跳转与历史返回
+    private var recordBlockCacheBytes: Long = 0L
+    private val recordBlockCache = object : LinkedHashMap<Int, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ByteArray>?): Boolean {
+            if (eldest != null && (size > 16 || recordBlockCacheBytes > 8L * 1024L * 1024L)) {
+                recordBlockCacheBytes -= eldest.value.size.toLong()
+                return true
+            }
+            return false
+        }
+    }
+
+    // 多级 LRU 缓存 3：查词结果缓存（含未命中，最多 128 条），重复查词或历史返回 0ms 秒出
+    private val lookupCache = object : LinkedHashMap<String, LookupCacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LookupCacheEntry>?): Boolean {
+            return size > 128
         }
     }
 
@@ -118,30 +142,120 @@ class MdxDictionaryEngine private constructor(
             runCatching { raf?.close() }
             raf = null
             keyBlockCache.clear()
+            recordBlockCache.clear()
+            recordBlockCacheBytes = 0L
+            lookupCache.clear()
             fullKeyIndex = null
         }
+    }
+
+    private fun isScriptCompatibleWithFallback(isCjkQuery: Boolean, isLatinQuery: Boolean): Boolean {
+        // 跨语种保护：纯中文词不触发纯英文词典全库解压，纯英文词不触发纯中文词典全库解压
+        if (isCjkQuery && !hasCjkHeadwords && keyBlocks.size > 8) return false
+        if (isLatinQuery && !isCjkQuery && hasCjkHeadwords && !hasLatinHeadwords && keyBlocks.size > 8) {
+            return false
+        }
+        return true
     }
 
     fun lookup(rawQuery: String): LookupMatch? {
         val cleaned = cleanBasicQuery(rawQuery)
         if (cleaned.isEmpty()) return null
 
+        val cacheKey = cleaned.lowercase(Locale.ROOT)
+        synchronized(lock) {
+            lookupCache[cacheKey]?.let { return it.match }
+        }
+
+        val resolved = performLookup(cleaned)
+        synchronized(lock) {
+            lookupCache[cacheKey] = LookupCacheEntry(resolved)
+        }
+        return resolved
+    }
+
+    private fun performLookup(cleaned: String): LookupMatch? {
         val candidates = buildLookupCandidates(cleaned)
-        for (candidate in candidates) {
-            val resolved = lookupExactWithRedirect(candidate, maxHops = 5)
-            if (resolved != null) {
-                return LookupMatch(
-                    queriedWord = cleaned,
-                    matchedWord = resolved.first,
-                    html = resolved.second
-                )
+        if (candidates.isEmpty()) return null
+
+        val isCjkQuery = containsCjk(cleaned)
+        val isLatinQuery = containsLatin(cleaned)
+
+        // 1. 优先高速通道：先查原始词形（不立即触发全库兜底，避免未命中时过早拖慢）
+        val primary = candidates[0]
+        val primaryHits = lookupFastOnly(primary)
+        if (primaryHits.isNotEmpty()) {
+            resolveHitsToMatch(cleaned, primary, primaryHits)?.let { return it }
+        }
+
+        // 2. 变形词合并块扫描：将剩余候选词的目标块去重合并，同一块仅解压一次并按候选优先级取结果
+        if (candidates.size > 1) {
+            val secondaryCandidates = candidates.subList(1, candidates.size)
+            val merged = lookupSecondaryCandidatesMerged(secondaryCandidates)
+            if (merged != null) {
+                resolveHitsToMatch(cleaned, merged.first, merged.second)?.let { return it }
             }
         }
+
+        // 3. 跨语种快速剪枝 + 兜底全量索引（仅当语种兼容且确实需要兜底时触发，且一次覆盖全部候选词）
+        val shouldBuildFallback = (primarySortOrder == BlockSortOrder.UNKNOWN ||
+            isCjkQuery ||
+            keyBlocks.size <= 32) && isScriptCompatibleWithFallback(isCjkQuery, isLatinQuery)
+
+        if (shouldBuildFallback && fullKeyIndex == null) {
+            if (totalKeyDecompSize <= 96L * 1024 * 1024) {
+                val idx = ensureFullKeyIndex() ?: return null
+                for (candidate in candidates) {
+                    val hits = lookupFromFullIndex(idx, candidate)
+                    if (hits.isNotEmpty()) {
+                        resolveHitsToMatch(cleaned, candidate, hits)?.let { return it }
+                    }
+                }
+            } else {
+                for (candidate in candidates) {
+                    val normalized = Normalizer.normalize(candidate, Normalizer.Form.NFC)
+                    val targetStripped = stripForKey(normalized)
+                    val targetCjkBase = if (containsCjk(normalized)) extractCjkBaseKey(normalized) else ""
+                    val hits = scanAllBlocksStreaming(normalized, targetStripped, targetCjkBase)
+                    if (hits.isNotEmpty()) {
+                        resolveHitsToMatch(cleaned, candidate, hits)?.let { return it }
+                    }
+                }
+            }
+        }
+
         return null
+    }
+
+    private fun resolveHitsToMatch(
+        cleanedQuery: String,
+        candidate: String,
+        hits: List<Pair<String, String>>,
+        maxHops: Int = 5
+    ): LookupMatch? {
+        if (hits.isEmpty()) return null
+        val primaryWord = hits.first().first
+        val resolvedHtmls = LinkedHashSet<String>()
+        for ((_, rawHtml) in hits) {
+            val resolvedList = resolveRedirectIfNeeded(rawHtml, candidate, maxHops)
+            for (item in resolvedList) {
+                if (item.isNotBlank()) {
+                    resolvedHtmls.add(item)
+                }
+            }
+        }
+        if (resolvedHtmls.isEmpty()) return null
+        val combinedHtml = resolvedHtmls.joinToString("\n<hr class=\"mdx-multi-sep\"/>\n")
+        return LookupMatch(
+            queriedWord = cleanedQuery,
+            matchedWord = primaryWord,
+            html = combinedHtml
+        )
     }
 
     /**
      * 前缀联想搜索：
+     * - 跨语种查询直接跳过不匹配的词典，避免触发全库解压；
      * - 若已建立全量词头索引（中文/非标准排序词典），直接 O(log N) 二分检索；
      * - 否则按检测到的真实排序规则（GBK 字节序 / 拼音序 / UTF-8 / Unicode）定位起始块并扫描。
      */
@@ -149,12 +263,18 @@ class MdxDictionaryEngine private constructor(
         val cleaned = cleanBasicQuery(rawPrefix)
         if (cleaned.isEmpty() || keyBlocks.isEmpty() || limit <= 0) return emptyList()
 
+        val isCjkPrefix = containsCjk(cleaned)
+        val isLatinPrefix = containsLatin(cleaned)
+        if (!isScriptCompatibleWithFallback(isCjkPrefix, isLatinPrefix)) {
+            return emptyList()
+        }
+
         val prefixLower = cleaned.lowercase(Locale.ROOT)
         val prefixStripped = stripForKey(cleaned)
 
         // 若已构建全量索引，或当前为非单调排序/中文词典且索引体量适中，直接二分全量词头
         val existingIdx = fullKeyIndex ?: if (
-            (primarySortOrder == BlockSortOrder.UNKNOWN || containsCjk(cleaned)) &&
+            (primarySortOrder == BlockSortOrder.UNKNOWN || isCjkPrefix) &&
             totalKeyDecompSize <= 96L * 1024 * 1024
         ) {
             ensureFullKeyIndex()
@@ -382,61 +502,171 @@ class MdxDictionaryEngine private constructor(
         return currentList.filterNot { it.startsWith("@@@LINK=", ignoreCase = true) }
     }
 
-    private fun lookupAllMatchingEntries(word: String): List<Pair<String, String>> {
-        if (keyBlocks.isEmpty()) return emptyList()
+    private data class PreparedCandidate(
+        val rawCandidate: String,
+        val normalizedWord: String,
+        val targetLower: String,
+        val targetStripped: String,
+        val targetCjkBase: String
+    )
+
+    private fun prepareCandidate(word: String): PreparedCandidate {
         val normalizedWord = Normalizer.normalize(word, Normalizer.Form.NFC)
         val targetLower = normalizedWord.lowercase(Locale.ROOT)
         val targetStripped = stripForKey(normalizedWord)
         val isCjkQuery = containsCjk(normalizedWord)
         val targetCjkBase = if (isCjkQuery) extractCjkBaseKey(normalizedWord) else ""
+        return PreparedCandidate(
+            rawCandidate = word,
+            normalizedWord = normalizedWord,
+            targetLower = targetLower,
+            targetStripped = targetStripped,
+            targetCjkBase = targetCjkBase
+        )
+    }
 
-        // 1. 若已存在全量索引，直接 O(1) 定位词头块（依次尝试精确/忽略大小写 -> 去标点空白 -> 中文同形词/编号词头）
-        fullKeyIndex?.let { idx ->
-            val directBlocks = idx.lowerToBlocks[targetLower]
-            if (directBlocks != null) {
-                val found = extractMatchesFromBlocks(directBlocks.map { keyBlocks[it] }, normalizedWord, targetStripped, targetCjkBase)
+    private fun lookupFromFullIndex(idx: FullKeyIndex, word: String): List<Pair<String, String>> {
+        val p = prepareCandidate(word)
+        val directBlocks = idx.lowerToBlocks[p.targetLower]
+        if (directBlocks != null) {
+            val found = extractMatchesFromBlocks(directBlocks.map { keyBlocks[it] }, p.normalizedWord, p.targetStripped, p.targetCjkBase)
+            if (found.isNotEmpty()) return found
+        }
+        if (p.targetStripped.isNotEmpty()) {
+            val strippedBlocks = idx.strippedToBlocks[p.targetStripped]
+            if (strippedBlocks != null) {
+                val found = extractMatchesFromBlocks(strippedBlocks.map { keyBlocks[it] }, p.normalizedWord, p.targetStripped, p.targetCjkBase)
                 if (found.isNotEmpty()) return found
             }
-            if (targetStripped.isNotEmpty()) {
-                val strippedBlocks = idx.strippedToBlocks[targetStripped]
-                if (strippedBlocks != null) {
-                    val found = extractMatchesFromBlocks(strippedBlocks.map { keyBlocks[it] }, normalizedWord, targetStripped, targetCjkBase)
-                    if (found.isNotEmpty()) return found
-                }
+        }
+        if (p.targetCjkBase.isNotEmpty()) {
+            val baseBlocks = idx.cjkBaseToBlocks[p.targetCjkBase]
+            if (baseBlocks != null) {
+                val found = extractMatchesFromBlocks(baseBlocks.map { keyBlocks[it] }, p.normalizedWord, p.targetStripped, p.targetCjkBase)
+                if (found.isNotEmpty()) return found
             }
-            if (targetCjkBase.isNotEmpty()) {
-                val baseBlocks = idx.cjkBaseToBlocks[targetCjkBase]
-                if (baseBlocks != null) {
-                    val found = extractMatchesFromBlocks(baseBlocks.map { keyBlocks[it] }, normalizedWord, targetStripped, targetCjkBase)
-                    if (found.isNotEmpty()) return found
-                }
+        }
+        return emptyList()
+    }
+
+    /**
+     * 仅走全量索引（若已存在）或快速多排序通道，不触发全库解压兜底。
+     */
+    private fun lookupFastOnly(word: String): List<Pair<String, String>> {
+        if (keyBlocks.isEmpty()) return emptyList()
+        fullKeyIndex?.let { idx ->
+            return lookupFromFullIndex(idx, word)
+        }
+        val p = prepareCandidate(word)
+        val candidateBlocks = findCandidateKeyBlocks(p.normalizedWord, p.targetLower, p.targetStripped)
+        return extractMatchesFromBlocks(candidateBlocks, p.normalizedWord, p.targetStripped, p.targetCjkBase)
+    }
+
+    /**
+     * 变形词合并块扫描：
+     * 一次性收集所有变形候选词对应的目标词头块并去重，每块仅解压扫描一次，
+     * 同时匹配全部候选词并按候选顺序返回优先级最高的命中结果。
+     */
+    private fun lookupSecondaryCandidatesMerged(
+        candidates: List<String>
+    ): Pair<String, List<Pair<String, String>>>? {
+        if (keyBlocks.isEmpty() || candidates.isEmpty()) return null
+        fullKeyIndex?.let { idx ->
+            for (cand in candidates) {
+                val hits = lookupFromFullIndex(idx, cand)
+                if (hits.isNotEmpty()) return cand to hits
             }
-            return emptyList()
+            return null
         }
 
-        // 2. 快速多排序通道（Unicode / stripKey / 原编码字节序[GBK等] / UTF-8字节序 / 中文拼音序）
-        val candidateBlocks = findCandidateKeyBlocks(normalizedWord, targetLower, targetStripped)
-        val fastHits = extractMatchesFromBlocks(candidateBlocks, normalizedWord, targetStripped, targetCjkBase)
+        val prepared = candidates.map { prepareCandidate(it) }
+        val blockToCandidateIndices = LinkedHashMap<Int, MutableList<Int>>()
+        for (cIdx in prepared.indices) {
+            val p = prepared[cIdx]
+            val blocks = findCandidateKeyBlocks(p.normalizedWord, p.targetLower, p.targetStripped)
+            for (b in blocks) {
+                blockToCandidateIndices.getOrPut(b.index) { ArrayList(2) }.add(cIdx)
+            }
+        }
+        if (blockToCandidateIndices.isEmpty()) return null
+
+        // 每个候选词保留 (blockIndex, entryIndex, matchedWord, matchTier)
+        val hitsByCandidate = Array(prepared.size) { ArrayList<Triple<Int, Int, Pair<KeyEntry, Int>>>() }
+
+        for ((blockIdx, candIndices) in blockToCandidateIndices) {
+            val block = keyBlocks[blockIdx]
+            val entries = runCatching { readKeyBlockEntries(block) }.getOrNull() ?: continue
+            for (i in entries.indices) {
+                val entry = entries[i]
+                val w = entry.word
+                if (w.isEmpty()) continue
+                for (cIdx in candIndices) {
+                    val p = prepared[cIdx]
+                    val matchTier = when {
+                        w == p.normalizedWord -> 0
+                        w.equals(p.normalizedWord, ignoreCase = true) -> 1
+                        p.targetStripped.isNotEmpty() && (stripKey || containsCjk(p.normalizedWord)) && stripForKey(w) == p.targetStripped -> 2
+                        p.targetCjkBase.isNotEmpty() && extractCjkBaseKey(w) == p.targetCjkBase -> 3
+                        else -> -1
+                    }
+                    if (matchTier >= 0) {
+                        val bucket = hitsByCandidate[cIdx]
+                        if (bucket.size < 12) {
+                            bucket.add(Triple(blockIdx, i, entry to matchTier))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 按候选优先级取出首个命中并读取释义记录（避免给低优先级候选做多余的记录解压）
+        for (cIdx in prepared.indices) {
+            val rawHits = hitsByCandidate[cIdx]
+            if (rawHits.isEmpty()) continue
+            val bestTier = rawHits.minOf { it.third.second }
+            val resolved = ArrayList<Pair<String, String>>(6)
+            for ((blockIdx, entryIdx, pair) in rawHits) {
+                if (pair.second != bestTier) continue
+                val entries = runCatching { readKeyBlockEntries(keyBlocks[blockIdx]) }.getOrNull() ?: continue
+                val nextOffset = resolveEntryEndRecordOffset(blockIdx, entries, entryIdx)
+                val html = runCatching { readRecordSlice(pair.first.recordOffset, nextOffset) }.getOrDefault("")
+                if (html.isNotBlank()) {
+                    resolved.add(pair.first.word to html)
+                    if (resolved.size >= 6) break
+                }
+            }
+            if (resolved.isNotEmpty()) {
+                return prepared[cIdx].rawCandidate to resolved
+            }
+        }
+        return null
+    }
+
+    private fun lookupAllMatchingEntries(word: String): List<Pair<String, String>> {
+        if (keyBlocks.isEmpty()) return emptyList()
+        fullKeyIndex?.let { idx ->
+            return lookupFromFullIndex(idx, word)
+        }
+
+        val p = prepareCandidate(word)
+        // 快速多排序通道（Unicode / stripKey / 原编码字节序[GBK等] / UTF-8字节序 / 中文拼音序）
+        val candidateBlocks = findCandidateKeyBlocks(p.normalizedWord, p.targetLower, p.targetStripped)
+        val fastHits = extractMatchesFromBlocks(candidateBlocks, p.normalizedWord, p.targetStripped, p.targetCjkBase)
         if (fastHits.isNotEmpty()) return fastHits
 
-        // 3. 兜底：若为中文查询或非单调排序词典（如部首/笔画/多音字拼音/多分区/带编号词头），
-        //    懒加载构建一次 O(1) 全量词头索引（超大词典则流式顺序扫描），确保任何中文单字与词语 100% 查得到！
-        val shouldBuildFallback = primarySortOrder == BlockSortOrder.UNKNOWN ||
+        // 兜底：跨语种剪枝，确保仅在语种兼容时才构建全量索引
+        val isCjkQuery = containsCjk(p.normalizedWord)
+        val isLatinQuery = containsLatin(p.normalizedWord)
+        val shouldBuildFallback = (primarySortOrder == BlockSortOrder.UNKNOWN ||
             isCjkQuery ||
-            keyBlocks.size <= 32
+            keyBlocks.size <= 32) && isScriptCompatibleWithFallback(isCjkQuery, isLatinQuery)
 
         if (shouldBuildFallback) {
             if (totalKeyDecompSize <= 96L * 1024 * 1024) {
                 val idx = ensureFullKeyIndex() ?: return emptyList()
-                val blockIds = idx.lowerToBlocks[targetLower]
-                    ?: targetStripped.takeIf { it.isNotEmpty() }?.let { idx.strippedToBlocks[it] }
-                    ?: targetCjkBase.takeIf { it.isNotEmpty() }?.let { idx.cjkBaseToBlocks[it] }
-                if (blockIds != null) {
-                    return extractMatchesFromBlocks(blockIds.map { keyBlocks[it] }, normalizedWord, targetStripped, targetCjkBase)
-                }
+                return lookupFromFullIndex(idx, word)
             } else {
-                // 超大词典兜底：逐块顺序扫描（流式不常驻内存）
-                return scanAllBlocksStreaming(normalizedWord, targetStripped, targetCjkBase)
+                return scanAllBlocksStreaming(p.normalizedWord, p.targetStripped, p.targetCjkBase)
             }
         }
         return emptyList()
@@ -778,10 +1008,17 @@ class MdxDictionaryEngine private constructor(
             var cursor = startOffset
             while (cursor < safeEnd && blockIdx in recordBlocks.indices) {
                 val rb = recordBlocks[blockIdx]
-                val compBytes = ByteArray(rb.compSize.toInt())
-                reader.seek(recordDataStartOffset + rb.compOffset)
-                reader.readFully(compBytes)
-                val decomp = decompressBlock(compBytes, rb.decompSize.toInt())
+                val decomp = recordBlockCache[blockIdx] ?: run {
+                    val compBytes = ByteArray(rb.compSize.toInt())
+                    reader.seek(recordDataStartOffset + rb.compOffset)
+                    reader.readFully(compBytes)
+                    val inflated = decompressBlock(compBytes, rb.decompSize.toInt())
+                    if (inflated.size <= 2 * 1024 * 1024) {
+                        recordBlockCacheBytes += inflated.size.toLong()
+                        recordBlockCache[blockIdx] = inflated
+                    }
+                    inflated
+                }
 
                 val localStart = (cursor - rb.decompOffset).toInt().coerceIn(0, decomp.size)
                 val needed = (safeEnd - cursor).toInt()
@@ -800,6 +1037,13 @@ class MdxDictionaryEngine private constructor(
                 rawText
             }
         }
+    }
+
+    private fun containsLatin(text: String): Boolean {
+        for (ch in text) {
+            if (ch in 'A'..'Z' || ch in 'a'..'z') return true
+        }
+        return false
     }
 
     companion object {
