@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -81,8 +81,25 @@ jobs:
       - name: Build Release APK
         run: gradle assembleRelease --no-daemon
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: FeiNote-v${{ steps.version.outputs.version_name }}
-          path: app/build/outputs/apk/release/*.apk
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${APP_VERSION_NAME}"
+          APK_PATH="app/build/outputs/apk/release/FeiNote-${TAG}.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            APK_PATH=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          fi
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: 未找到构建生成的 Release APK"
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "FeiNote ${TAG}" \
+              --generate-notes
+          fi
