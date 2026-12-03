@@ -49,6 +49,8 @@ object DailyWeatherManager {
     private const val KEY_CACHED_DATE = "cached_date"
     private const val KEY_DESCRIPTION = "description"
     private const val KEY_TEMPERATURE_C = "temperature_c"
+    private const val KEY_MIN_TEMP_C = "min_temp_c"
+    private const val KEY_MAX_TEMP_C = "max_temp_c"
     private const val KEY_LATITUDE = "latitude"
     private const val KEY_LONGITUDE = "longitude"
     private const val KEY_FETCHED_AT_MS = "fetched_at_ms"
@@ -66,12 +68,18 @@ object DailyWeatherManager {
         val date: String,
         val description: String,
         val temperatureC: Int,
+        val minTempC: Int,
+        val maxTempC: Int,
         val latitude: Double,
         val longitude: Double,
         val fetchedAtMs: Long
     ) {
         val displayText: String
-            get() = "$description ${temperatureC}°C"
+            get() = if (minTempC == maxTempC) {
+                "$description ${minTempC}°C"
+            } else {
+                "$description ${minTempC}~${maxTempC}°C"
+            }
     }
 
     /**
@@ -123,13 +131,19 @@ object DailyWeatherManager {
         }
 
         val description = prefs.getString(KEY_DESCRIPTION, null)?.trim().orEmpty()
-        if (description.isEmpty() || !prefs.contains(KEY_TEMPERATURE_C)) {
+        if (description.isEmpty() ||
+            !prefs.contains(KEY_TEMPERATURE_C) ||
+            !prefs.contains(KEY_MIN_TEMP_C) ||
+            !prefs.contains(KEY_MAX_TEMP_C)
+        ) {
             prefs.edit().clear().apply()
             return null
         }
 
         val tempC = prefs.getInt(KEY_TEMPERATURE_C, Int.MIN_VALUE)
-        if (tempC !in -90..70) {
+        val minTempC = prefs.getInt(KEY_MIN_TEMP_C, Int.MIN_VALUE)
+        val maxTempC = prefs.getInt(KEY_MAX_TEMP_C, Int.MIN_VALUE)
+        if (tempC !in -90..70 || minTempC !in -90..70 || maxTempC !in -90..70 || minTempC > maxTempC) {
             prefs.edit().clear().apply()
             return null
         }
@@ -146,6 +160,8 @@ object DailyWeatherManager {
             date = cachedDate,
             description = description,
             temperatureC = tempC,
+            minTempC = minTempC,
+            maxTempC = maxTempC,
             latitude = lat,
             longitude = lon,
             fetchedAtMs = fetchedAt
@@ -205,6 +221,8 @@ object DailyWeatherManager {
             .putString(KEY_CACHED_DATE, weather.date)
             .putString(KEY_DESCRIPTION, weather.description)
             .putInt(KEY_TEMPERATURE_C, weather.temperatureC)
+            .putInt(KEY_MIN_TEMP_C, weather.minTempC)
+            .putInt(KEY_MAX_TEMP_C, weather.maxTempC)
             .putString(KEY_LATITUDE, String.format(Locale.US, "%.4f", weather.latitude))
             .putString(KEY_LONGITUDE, String.format(Locale.US, "%.4f", weather.longitude))
             .putLong(KEY_FETCHED_AT_MS, weather.fetchedAtMs)
@@ -353,6 +371,8 @@ object DailyWeatherManager {
         val endpoint = "https://api.open-meteo.com/v1/forecast" +
             "?latitude=$latStr&longitude=$lonStr" +
             "&current=temperature_2m,weather_code" +
+            "&daily=temperature_2m_min,temperature_2m_max" +
+            "&forecast_days=1" +
             "&timezone=auto"
 
         var connection: HttpURLConnection? = null
@@ -386,6 +406,22 @@ object DailyWeatherManager {
             val roundedTemp = rawTemp.roundToInt()
             if (roundedTemp !in -90..70) return null
 
+            val daily = root.optJSONObject("daily") ?: return null
+            val minArr = daily.optJSONArray("temperature_2m_min") ?: return null
+            val maxArr = daily.optJSONArray("temperature_2m_max") ?: return null
+            if (minArr.length() == 0 || maxArr.length() == 0) return null
+
+            val rawMin = minArr.optDouble(0, Double.NaN)
+            val rawMax = maxArr.optDouble(0, Double.NaN)
+            if (rawMin.isNaN() || rawMin.isInfinite() || rawMax.isNaN() || rawMax.isInfinite()) {
+                return null
+            }
+            val parsedMin = rawMin.roundToInt()
+            val parsedMax = rawMax.roundToInt()
+            if (parsedMin !in -90..70 || parsedMax !in -90..70) return null
+            val lowTemp = minOf(parsedMin, parsedMax)
+            val highTemp = maxOf(parsedMin, parsedMax)
+
             val weatherCode = current.optInt("weather_code", -1)
             val description = mapWmoWeatherCodeToChinese(weatherCode) ?: return null
 
@@ -393,6 +429,8 @@ object DailyWeatherManager {
                 date = today.toString(),
                 description = description,
                 temperatureC = roundedTemp,
+                minTempC = lowTemp,
+                maxTempC = highTemp,
                 latitude = latitude,
                 longitude = longitude,
                 fetchedAtMs = System.currentTimeMillis()
