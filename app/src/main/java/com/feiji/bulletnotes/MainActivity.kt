@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,9 +20,12 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.feiji.bulletnotes.alarm.NoteAlarmScheduler
+import com.feiji.bulletnotes.data.AppLockManager
 import com.feiji.bulletnotes.data.MdxDictionaryManager
+import com.feiji.bulletnotes.ui.AppLockScreen
 import com.feiji.bulletnotes.ui.BulletNotesScreen
 import com.feiji.bulletnotes.ui.DictionaryLookupDialog
 import com.feiji.bulletnotes.ui.DictionaryVolumeKeyDispatcher
@@ -38,7 +40,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     companion object {
         private const val KEY_CONFIG_CHANGE_RECREATE = "weather_config_change_recreate"
     }
@@ -46,12 +48,23 @@ class MainActivity : ComponentActivity() {
     private val viewModel: NoteViewModel by viewModels()
     private var weatherOpenEventId by mutableIntStateOf(0)
     private var shouldNotifyWeatherOpen = false
+    private var isAppLocked by mutableStateOf(false)
+    private var lockErrorMessage by mutableStateOf<String?>(null)
+    private var suppressAutoUnlockPromptOnce = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLockManager.syncWindowSecureFlag(this)
         val restoredFromConfigChange =
             savedInstanceState?.getBoolean(KEY_CONFIG_CHANGE_RECREATE, false) == true
         shouldNotifyWeatherOpen = !restoredFromConfigChange
+        isAppLocked = if (restoredFromConfigChange) {
+            AppLockManager.isAppLockEnabled(this) &&
+                AppLockManager.canAuthenticate(this) &&
+                !AppLockManager.isSessionUnlocked()
+        } else {
+            AppLockManager.shouldRequireUnlock(this)
+        }
         MdxDictionaryManager.ensureLoaded(this)
         // 首屏渲染完成后再在后台低优先级预热首选词典与复用的隐藏 WebView，不阻塞冷启动
         lifecycleScope.launch(Dispatchers.IO) {
@@ -68,23 +81,33 @@ class MainActivity : ComponentActivity() {
             }
             var lookupWord by remember { mutableStateOf<String?>(null) }
             FeiJiTheme(themeMode = themeMode) {
-                MinimalTextToolbarHost(
-                    onTranslateRequest = { word -> lookupWord = word }
-                ) {
-                    BackupSetupPrompt(
-                        viewModel = viewModel,
-                        weatherOpenEventId = weatherOpenEventId,
-                        onSelectThemeMode = { selectedMode ->
-                            themeMode = selectedMode
-                            ThemePreferences.saveThemeMode(this@MainActivity, selectedMode)
+                if (isAppLocked) {
+                    AppLockScreen(
+                        errorMessage = lockErrorMessage,
+                        onRequestUnlock = {
+                            suppressAutoUnlockPromptOnce = false
+                            requestBiometricUnlock()
                         }
                     )
-                }
-                lookupWord?.let { word ->
-                    DictionaryLookupDialog(
-                        initialQuery = word,
-                        onDismiss = { lookupWord = null }
-                    )
+                } else {
+                    MinimalTextToolbarHost(
+                        onTranslateRequest = { word -> lookupWord = word }
+                    ) {
+                        BackupSetupPrompt(
+                            viewModel = viewModel,
+                            weatherOpenEventId = weatherOpenEventId,
+                            onSelectThemeMode = { selectedMode ->
+                                themeMode = selectedMode
+                                ThemePreferences.saveThemeMode(this@MainActivity, selectedMode)
+                            }
+                        )
+                    }
+                    lookupWord?.let { word ->
+                        DictionaryLookupDialog(
+                            initialQuery = word,
+                            onDismiss = { lookupWord = null }
+                        )
+                    }
                 }
             }
         }
@@ -106,6 +129,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestBiometricUnlock() {
+        if (!isAppLocked || AppLockManager.isPromptActive()) return
+        lockErrorMessage = null
+        AppLockManager.authenticate(
+            activity = this,
+            title = "解锁飞记",
+            subtitle = "请使用指纹或系统锁屏密码验证",
+            onSuccess = {
+                AppLockManager.markUnlocked()
+                isAppLocked = false
+                lockErrorMessage = null
+                suppressAutoUnlockPromptOnce = false
+                viewModel.triggerSilentWebDavBackup()
+                viewModel.onAppForegroundChanged(true)
+            },
+            onError = { errMsg ->
+                suppressAutoUnlockPromptOnce = true
+                lockErrorMessage = errMsg
+            }
+        )
+    }
+
     override fun onStart() {
         super.onStart()
         if (shouldNotifyWeatherOpen) {
@@ -116,6 +161,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppLockManager.syncWindowSecureFlag(this)
+        val requiresUnlock = AppLockManager.shouldRequireUnlock(this)
+        isAppLocked = requiresUnlock
+        if (requiresUnlock) {
+            if (!suppressAutoUnlockPromptOnce) {
+                requestBiometricUnlock()
+            }
+            return
+        }
+        suppressAutoUnlockPromptOnce = false
+        lockErrorMessage = null
         viewModel.triggerSilentWebDavBackup()
         viewModel.onAppForegroundChanged(true)
     }
@@ -129,6 +185,16 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         if (!isChangingConfigurations) {
             shouldNotifyWeatherOpen = true
+            AppLockManager.onAppBackgrounded(this)
+            if (!AppLockManager.isPromptActive()) {
+                suppressAutoUnlockPromptOnce = false
+                if (AppLockManager.isAppLockEnabled(this) &&
+                    AppLockManager.canAuthenticate(this) &&
+                    !AppLockManager.isSessionUnlocked()
+                ) {
+                    isAppLocked = true
+                }
+            }
         }
     }
 
@@ -139,7 +205,7 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val handler = DictionaryVolumeKeyDispatcher.onVolumePage
-        if (handler != null && (
+        if (!isAppLocked && handler != null && (
                 event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
                 event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
             )

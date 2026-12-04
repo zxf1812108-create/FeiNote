@@ -8,6 +8,7 @@ import androidx.room.TypeConverter
 import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 class Converters {
     @TypeConverter
@@ -31,6 +32,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 
     companion object {
+        const val DATABASE_NAME = "feiji_bullet_notes.db"
+
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE notes ADD COLUMN deletedAt INTEGER")
@@ -78,13 +81,28 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "feiji_bullet_notes.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
-                INSTANCE = instance
-                instance
+                INSTANCE ?: run {
+                    val appContext = context.applicationContext
+                    DatabaseKeyManager.ensureNativeLibraryLoaded()
+                    val rawKeyAscii = DatabaseKeyManager.getOrCreateRawKeyPassphrase(appContext, DATABASE_NAME)
+                    val factoryKey = rawKeyAscii.copyOf()
+                    try {
+                        DatabaseKeyManager.migratePlaintextDatabaseIfNeeded(appContext, DATABASE_NAME, rawKeyAscii)
+                    } finally {
+                        rawKeyAscii.fill(0)
+                    }
+                    val openHelperFactory = SupportOpenHelperFactory(factoryKey)
+                    val instance = Room.databaseBuilder(
+                        appContext,
+                        AppDatabase::class.java,
+                        DATABASE_NAME
+                    )
+                        .openHelperFactory(openHelperFactory)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .build()
+                    INSTANCE = instance
+                    instance
+                }
             }
         }
     }

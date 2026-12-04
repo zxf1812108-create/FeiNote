@@ -3,9 +3,11 @@ package com.feiji.bulletnotes.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -88,8 +90,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.feiji.bulletnotes.data.AppLockManager
 import com.feiji.bulletnotes.data.BackupManager
 import com.feiji.bulletnotes.data.DailyWeatherManager
+import com.feiji.bulletnotes.data.LanWebDavServer
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.data.MemoryCurveConfig
@@ -125,6 +129,7 @@ private enum class SettingsTab(val label: String) {
 @Composable
 fun UnifiedSettingsDialog(
     lanServerState: LanWebServer.LanServerState,
+    lanDiskState: LanWebDavServer.LanDiskState,
     webDavConfig: WebDavBackupManager.WebDavConfig,
     backupFiles: List<BackupManager.BackupFile>,
     backupFolderName: String?,
@@ -133,6 +138,9 @@ fun UnifiedSettingsDialog(
     onStartLanServer: () -> Unit,
     onStopLanServer: () -> Unit,
     onRefreshLanPin: () -> Unit,
+    onStartLanDisk: () -> Unit,
+    onStopLanDisk: () -> Unit,
+    onRefreshLanDiskPin: () -> Unit,
     onSaveWebDavSettings: (
         serverUrl: String,
         username: String,
@@ -293,7 +301,7 @@ fun UnifiedSettingsDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                if (tab == SettingsTab.LAN && lanServerState.running) {
+                                if (tab == SettingsTab.LAN && (lanServerState.running || lanDiskState.running)) {
                                     Box(
                                         modifier = Modifier
                                             .size(5.dp)
@@ -331,10 +339,15 @@ fun UnifiedSettingsDialog(
                     when (activeTab) {
                         SettingsTab.LAN -> LanConnectTabContent(
                             lanServerState = lanServerState,
+                            lanDiskState = lanDiskState,
+                            backupFolderName = backupFolderName,
                             onlineGreen = onlineGreen,
                             onStart = onStartLanServer,
                             onStop = onStopLanServer,
-                            onRefreshPin = onRefreshLanPin
+                            onRefreshPin = onRefreshLanPin,
+                            onStartDisk = onStartLanDisk,
+                            onStopDisk = onStopLanDisk,
+                            onRefreshDiskPin = onRefreshLanDiskPin
                         )
 
                         SettingsTab.SYNC -> SyncSettingsTabContent(
@@ -429,13 +442,135 @@ private fun ThemeSwitchSegment(
     }
 }
 
+private enum class LanSubMode(val label: String) {
+    EDITOR("电脑写作"),
+    DISK("网络磁盘")
+}
+
 @Composable
 private fun LanConnectTabContent(
+    lanServerState: LanWebServer.LanServerState,
+    lanDiskState: LanWebDavServer.LanDiskState,
+    backupFolderName: String?,
+    onlineGreen: Color,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onRefreshPin: () -> Unit,
+    onStartDisk: () -> Unit,
+    onStopDisk: () -> Unit,
+    onRefreshDiskPin: () -> Unit
+) {
+    val context = LocalContext.current
+    val isEInkTheme = LocalIsEInkTheme.current
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+    var subMode by remember {
+        mutableStateOf(
+            if (lanDiskState.running && !lanServerState.running) LanSubMode.DISK else LanSubMode.EDITOR
+        )
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 顶部二级分段切换：电脑写作 / 网络磁盘
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, hairlineBorder, RoundedCornerShape(9.dp))
+                .padding(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LanSubMode.entries.forEach { mode ->
+                val selected = subMode == mode
+                val modeRunning = if (mode == LanSubMode.EDITOR) lanServerState.running else lanDiskState.running
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(31.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            when {
+                                !selected -> Color.Transparent
+                                isEInkTheme -> MaterialTheme.colorScheme.surface
+                                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        )
+                        .then(
+                            if (selected && isEInkTheme) {
+                                Modifier.border(
+                                    width = 1.2.dp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    shape = RoundedCornerShape(7.dp)
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable { subMode = mode },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (modeRunning) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(onlineGreen)
+                            )
+                        }
+                        Text(
+                            text = mode.label,
+                            fontSize = 12.sp,
+                            fontWeight = when {
+                                selected && isEInkTheme -> FontWeight.Bold
+                                selected -> FontWeight.SemiBold
+                                else -> FontWeight.Normal
+                            },
+                            color = if (selected) contentColor else mutedText
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (subMode == LanSubMode.EDITOR) {
+            LanEditorSubTab(
+                lanServerState = lanServerState,
+                onlineGreen = onlineGreen,
+                onStart = onStart,
+                onStop = onStop,
+                onRefreshPin = onRefreshPin,
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            LanDiskSubTab(
+                lanDiskState = lanDiskState,
+                backupFolderName = backupFolderName,
+                onlineGreen = onlineGreen,
+                onStartDisk = onStartDisk,
+                onStopDisk = onStopDisk,
+                onRefreshDiskPin = onRefreshDiskPin,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun LanEditorSubTab(
     lanServerState: LanWebServer.LanServerState,
     onlineGreen: Color,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    onRefreshPin: () -> Unit
+    onRefreshPin: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface
@@ -466,7 +601,7 @@ private fun LanConnectTabContent(
         "--- ---"
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -594,7 +729,6 @@ private fun LanConnectTabContent(
         HorizontalDivider(color = hairlineBorder)
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 单个开关按钮：点击切换开启直连 / 停止直连
         val isEInkTheme = LocalIsEInkTheme.current
         val isRunning = lanServerState.running
         Box(
@@ -632,6 +766,302 @@ private fun LanConnectTabContent(
         ) {
             Text(
                 text = if (isRunning) "停止直连" else "开启直连",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isEInkTheme) FontWeight.Bold else FontWeight.SemiBold,
+                color = when {
+                    isRunning -> MaterialTheme.colorScheme.error
+                    isEInkTheme -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onPrimary
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun LanDiskSubTab(
+    lanDiskState: LanWebDavServer.LanDiskState,
+    backupFolderName: String?,
+    onlineGreen: Color,
+    onStartDisk: () -> Unit,
+    onStopDisk: () -> Unit,
+    onRefreshDiskPin: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val isEInkTheme = LocalIsEInkTheme.current
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+
+    var previewIps by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(lanDiskState.running, lanDiskState.port) {
+        if (!lanDiskState.running) {
+            previewIps = withContext(Dispatchers.IO) {
+                LanWebDavServer.previewLocalIps()
+            }
+        }
+    }
+
+    val effectiveIps = if (lanDiskState.running) lanDiskState.ips else previewIps
+    val primaryIp = effectiveIps.firstOrNull() ?: "127.0.0.1"
+    val pinToken = if (lanDiskState.running && lanDiskState.pin.isNotEmpty()) lanDiskState.pin else "<配对码>"
+    val windowsUncPath = "\\\\$primaryIp@${lanDiskState.port}\\dav\\$pinToken\\"
+    val webDavUrl = "http://$primaryIp:${lanDiskState.port}/dav/$pinToken/"
+
+    val mappedLabel = when {
+        lanDiskState.running && lanDiskState.mappedFolderLabel.isNotBlank() -> lanDiskState.mappedFolderLabel
+        !backupFolderName.isNullOrBlank() -> backupFolderName
+        else -> "应用私有媒体目录（图片 / 视频）"
+    }
+
+    val formattedPin = if (lanDiskState.running && lanDiskState.pin.length == 6) {
+        lanDiskState.pin.substring(0, 3) + " " + lanDiskState.pin.substring(3)
+    } else if (lanDiskState.running && lanDiskState.pin.isNotEmpty()) {
+        lanDiskState.pin
+    } else {
+        "--- ---"
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (lanDiskState.running) onlineGreen
+                            else mutedText.copy(alpha = 0.4f)
+                        )
+                )
+                Text(
+                    text = when {
+                        !lanDiskState.running -> "未开启 · 只读网络磁盘（WebDAV）"
+                        !lanDiskState.lastClientIp.isNullOrBlank() ->
+                            "网络磁盘运行中 · 最近访问 ${lanDiskState.lastClientIp}"
+                        else -> "网络磁盘运行中 · 等待电脑挂载"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (lanDiskState.running) contentColor else mutedText
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, hairlineBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "映射本地目录（只读防误删）",
+                        fontSize = 11.sp,
+                        color = mutedText
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = mappedLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = contentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Text(
+                text = "Windows 资源管理器地址（直接粘贴回车或映射驱动器）",
+                style = MaterialTheme.typography.labelSmall,
+                color = mutedText
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, hairlineBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = windowsUncPath,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = if (lanDiskState.running) contentColor else contentColor.copy(alpha = 0.72f),
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("FeiNote Disk UNC", windowsUncPath))
+                        Toast.makeText(context, "已复制 Windows 磁盘路径", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = lanDiskState.running,
+                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        "复制",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (lanDiskState.running) contentColor else mutedText
+                    )
+                }
+            }
+
+            Text(
+                text = "WebDAV / macOS 访达（⌘K）/ 浏览器地址",
+                style = MaterialTheme.typography.labelSmall,
+                color = mutedText
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, hairlineBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = webDavUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = if (lanDiskState.running) contentColor else contentColor.copy(alpha = 0.72f),
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("FeiNote Disk URL", webDavUrl))
+                        Toast.makeText(context, "已复制网络磁盘地址", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = lanDiskState.running,
+                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        "复制",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (lanDiskState.running) contentColor else mutedText
+                    )
+                }
+            }
+
+            if (effectiveIps.isEmpty()) {
+                Text(
+                    text = "未检测到 Wi-Fi/热点局域网 IP",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = mutedText
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, hairlineBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "访问配对码（已内嵌在上方地址，无需另输密码）",
+                        fontSize = 11.sp,
+                        color = mutedText
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = formattedPin,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (lanDiskState.running) contentColor else mutedText.copy(alpha = 0.55f)
+                    )
+                }
+                if (lanDiskState.running) {
+                    TextButton(
+                        onClick = {
+                            onRefreshDiskPin()
+                            Toast.makeText(context, "配对码已刷新，旧磁盘地址已失效", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text("换一个", style = MaterialTheme.typography.labelMedium, color = contentColor)
+                    }
+                }
+            }
+
+            Text(
+                text = "支持 Windows 映射网络驱动器、macOS 访达（选“客人”直连）及浏览器看图/拖拽进度播视频；仅限局域网，30 分钟无访问自动关闭",
+                style = MaterialTheme.typography.bodySmall,
+                lineHeight = 16.sp,
+                color = mutedText
+            )
+
+            lanDiskState.errorMessage?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        HorizontalDivider(color = hairlineBorder)
+        Spacer(modifier = Modifier.height(10.dp))
+
+        val isRunning = lanDiskState.running
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                    when {
+                        isRunning -> Color.Transparent
+                        isEInkTheme -> MaterialTheme.colorScheme.surface
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                )
+                .then(
+                    when {
+                        isRunning -> Modifier.border(
+                            width = 1.dp,
+                            color = if (isEInkTheme) MaterialTheme.colorScheme.outline
+                            else MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        isEInkTheme -> Modifier.border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        else -> Modifier
+                    }
+                )
+                .clickable {
+                    if (isRunning) onStopDisk() else onStartDisk()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = if (isRunning) "停止网络磁盘" else "开启网络磁盘",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (isEInkTheme) FontWeight.Bold else FontWeight.SemiBold,
                 color = when {
@@ -870,6 +1300,163 @@ private fun SyncSettingsTabContent(
                         color = MaterialTheme.colorScheme.error
                     )
                 }
+            }
+
+            HorizontalDivider(color = hairlineBorder)
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val isEInkLock = LocalIsEInkTheme.current
+                val canAuthDevice = remember(context) { AppLockManager.canAuthenticate(context) }
+                var appLockEnabled by remember { mutableStateOf(AppLockManager.isAppLockEnabled(context)) }
+                var gracePeriodMs by remember { mutableStateOf(AppLockManager.getGracePeriodMs(context)) }
+                val hostActivity = remember(context) { context.findFragmentActivity() }
+
+                val toggleAppLock: (Boolean) -> Unit = { targetEnabled ->
+                    if (targetEnabled && !AppLockManager.canAuthenticate(context)) {
+                        Toast.makeText(
+                            context,
+                            "当前设备未设置指纹或锁屏密码，已自动保持本地数据库透明硬件加密",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else if (hostActivity == null) {
+                        Toast.makeText(context, "当前窗口不支持系统验证", Toast.LENGTH_SHORT).show()
+                    } else {
+                        AppLockManager.authenticate(
+                            activity = hostActivity,
+                            title = if (targetEnabled) "开启应用安全锁" else "关闭应用安全锁",
+                            subtitle = if (targetEnabled) {
+                                "验证通过后开启，支持指纹与系统锁屏密码"
+                            } else {
+                                "验证通过后关闭应用安全锁"
+                            },
+                            onSuccess = {
+                                AppLockManager.setAppLockEnabled(context, targetEnabled)
+                                AppLockManager.syncWindowSecureFlag(hostActivity)
+                                appLockEnabled = targetEnabled
+                                Toast.makeText(
+                                    context,
+                                    if (targetEnabled) "已开启应用安全锁" else "已关闭应用安全锁",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            onError = { errMsg ->
+                                if (!errMsg.isNullOrBlank()) {
+                                    Toast.makeText(context, errMsg, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                    }
+                }
+
+                Text(
+                    text = "本地安全",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Text(
+                    text = "本地数据库已启用硬件密钥透明加密（SQLCipher Raw Key）",
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 16.sp,
+                    color = mutedText
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { toggleAppLock(!appLockEnabled) },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = appLockEnabled,
+                        onCheckedChange = { checked -> toggleAppLock(checked) },
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "应用安全锁（指纹 / 锁屏验证）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = contentColor
+                    )
+                }
+
+                if (appLockEnabled) {
+                    Text(
+                        text = "退后台免重验宽限时间",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = mutedText
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                            .padding(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AppLockManager.GRACE_PERIOD_OPTIONS.forEach { (label, optionMs) ->
+                            val selected = gracePeriodMs == optionMs
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        when {
+                                            !selected -> Color.Transparent
+                                            isEInkLock -> MaterialTheme.colorScheme.surface
+                                            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                        }
+                                    )
+                                    .then(
+                                        if (selected && isEInkLock) {
+                                            Modifier.border(
+                                                width = 1.2.dp,
+                                                color = MaterialTheme.colorScheme.outline,
+                                                shape = RoundedCornerShape(6.dp)
+                                            )
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .clickable {
+                                        gracePeriodMs = optionMs
+                                        AppLockManager.setGracePeriodMs(context, optionMs)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    fontWeight = when {
+                                        selected && isEInkLock -> FontWeight.Bold
+                                        selected -> FontWeight.SemiBold
+                                        else -> FontWeight.Normal
+                                    },
+                                    color = if (selected) contentColor else mutedText
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = if (canAuthDevice) {
+                        "默认关闭；开启后离开超过宽限时间需验证解锁，并自动隐藏锁屏闹钟正文与最近任务预览"
+                    } else {
+                        "当前设备未检测到指纹或系统锁屏密码，已自动保持本地数据库透明硬件加密"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 16.sp,
+                    color = mutedText
+                )
             }
 
             HorizontalDivider(color = hairlineBorder)
@@ -2134,5 +2721,12 @@ private fun DictTrashIcon(color: Color) {
         )
     }
 }
+
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
+}
+
 
 

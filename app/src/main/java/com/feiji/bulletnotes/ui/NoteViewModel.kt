@@ -12,6 +12,7 @@ import com.feiji.bulletnotes.data.BulletType
 import com.feiji.bulletnotes.data.KeywordHintEngine
 import com.feiji.bulletnotes.data.KeywordHintIndex
 import com.feiji.bulletnotes.data.LanServerService
+import com.feiji.bulletnotes.data.LanWebDavServer
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MarkdownParser
 import com.feiji.bulletnotes.data.MemoryCurveConfig
@@ -234,6 +235,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     // 局域网电脑/设备直连服务状态
     val lanServerState: StateFlow<LanWebServer.LanServerState> = LanWebServer.state
 
+    // 局域网网络磁盘（WebDAV）服务状态
+    val lanDiskState: StateFlow<LanWebDavServer.LanDiskState> = LanWebDavServer.state
+
     fun startLanServer() {
         val app = getApplication<Application>()
         LanServerService.startService(app)
@@ -247,6 +251,29 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshLanPin() {
         val app = getApplication<Application>()
         LanServerService.refreshPin(app)
+    }
+
+    fun startLanDisk() {
+        val app = getApplication<Application>()
+        LanServerService.startDiskService(app)
+        // 启动网络磁盘时后台补齐一次图片与视频镜像，确保授权文件夹内媒体最新可见
+        viewModelScope.launch(Dispatchers.IO) {
+            if (BackupManager.hasBackupFolder(app)) {
+                val allNotes = noteDao.getAllNotesForBackup()
+                BackupManager.syncImagesToBackupFolder(app, allNotes)
+                BackupManager.syncVideosToBackupFolder(app, allNotes)
+            }
+        }
+    }
+
+    fun stopLanDisk() {
+        val app = getApplication<Application>()
+        LanServerService.stopDiskService(app)
+    }
+
+    fun refreshLanDiskPin() {
+        val app = getApplication<Application>()
+        LanServerService.refreshDiskPin(app)
     }
 
     /**

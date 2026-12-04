@@ -1442,7 +1442,8 @@ object LanWebServer {
 }
 
 /**
- * 前台服务：确保锁屏或切到后台时，局域网直连服务持续稳定可用，并在通知栏提供一键停止入口。
+ * 前台服务：统一守护「局域网电脑直连写作」与「局域网网络磁盘（WebDAV）」服务，
+ * 确保锁屏或切到后台时持续稳定可用，并在通知栏提供一键停止入口。
  */
 class LanServerService : Service() {
     companion object {
@@ -1451,6 +1452,10 @@ class LanServerService : Service() {
         const val ACTION_START = "com.feiji.bulletnotes.action.LAN_START"
         const val ACTION_STOP = "com.feiji.bulletnotes.action.LAN_STOP"
         const val ACTION_REFRESH_PIN = "com.feiji.bulletnotes.action.LAN_REFRESH_PIN"
+        const val ACTION_START_DISK = "com.feiji.bulletnotes.action.LAN_DISK_START"
+        const val ACTION_STOP_DISK = "com.feiji.bulletnotes.action.LAN_DISK_STOP"
+        const val ACTION_REFRESH_DISK_PIN = "com.feiji.bulletnotes.action.LAN_DISK_REFRESH_PIN"
+        const val ACTION_STOP_ALL = "com.feiji.bulletnotes.action.LAN_STOP_ALL"
 
         fun startService(context: Context) {
             val intent = Intent(context, LanServerService::class.java).apply {
@@ -1460,19 +1465,51 @@ class LanServerService : Service() {
         }
 
         fun stopService(context: Context) {
+            LanWebServer.stop()
             val intent = Intent(context, LanServerService::class.java).apply {
                 action = ACTION_STOP
             }
-            runCatching { context.stopService(intent) }
-            LanWebServer.stop()
+            if (LanWebDavServer.state.value.running) {
+                runCatching { context.startService(intent) }
+            } else {
+                runCatching { context.stopService(intent) }
+            }
         }
 
         fun refreshPin(context: Context) {
             LanWebServer.refreshPin()
-            val state = LanWebServer.state.value
-            if (state.running) {
+            if (LanWebServer.state.value.running) {
                 val intent = Intent(context, LanServerService::class.java).apply {
                     action = ACTION_REFRESH_PIN
+                }
+                runCatching { context.startService(intent) }
+            }
+        }
+
+        fun startDiskService(context: Context) {
+            val intent = Intent(context, LanServerService::class.java).apply {
+                action = ACTION_START_DISK
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopDiskService(context: Context) {
+            LanWebDavServer.stop()
+            val intent = Intent(context, LanServerService::class.java).apply {
+                action = ACTION_STOP_DISK
+            }
+            if (LanWebServer.state.value.running) {
+                runCatching { context.startService(intent) }
+            } else {
+                runCatching { context.stopService(intent) }
+            }
+        }
+
+        fun refreshDiskPin(context: Context) {
+            LanWebDavServer.refreshPin()
+            if (LanWebDavServer.state.value.running) {
+                val intent = Intent(context, LanServerService::class.java).apply {
+                    action = ACTION_REFRESH_DISK_PIN
                 }
                 runCatching { context.startService(intent) }
             }
@@ -1484,33 +1521,52 @@ class LanServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureNotificationChannel()
+
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_STOP_ALL -> {
                 LanWebServer.stop()
+                LanWebDavServer.stop()
                 releaseWakeLock()
                 stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
             }
 
-            ACTION_REFRESH_PIN -> {
-                val state = LanWebServer.state.value
-                if (state.running) {
-                    val manager = getSystemService(NotificationManager::class.java)
-                    manager?.notify(NOTIFICATION_ID, buildNotification(state.primaryUrl, state.pin))
+            ACTION_STOP -> {
+                LanWebServer.stop()
+                return refreshOrStopSelf()
+            }
+
+            ACTION_STOP_DISK -> {
+                LanWebDavServer.stop()
+                return refreshOrStopSelf()
+            }
+
+            ACTION_REFRESH_PIN, ACTION_REFRESH_DISK_PIN -> {
+                return refreshOrStopSelf()
+            }
+
+            ACTION_START_DISK -> {
+                LanWebDavServer.start(applicationContext) {
+                    LanWebDavServer.stop()
+                    refreshOrStopSelf()
                 }
-                return START_NOT_STICKY
+                return enterForegroundOrStop()
+            }
+
+            else -> {
+                LanWebServer.start(applicationContext) {
+                    LanWebServer.stop()
+                    refreshOrStopSelf()
+                }
+                return enterForegroundOrStop()
             }
         }
+    }
 
-        ensureNotificationChannel()
-        // Android 8+ 要求 startForegroundService 后尽快调用 startForeground
-        val started = LanWebServer.start(applicationContext) {
-            stopForegroundCompat()
-            stopSelf()
-        }
-        val state = LanWebServer.state.value
-        val notification = buildNotification(state.primaryUrl, state.pin.ifEmpty { "------" })
+    private fun enterForegroundOrStop(): Int {
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -1521,7 +1577,9 @@ class LanServerService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        if (!started) {
+        val anyRunning = LanWebServer.state.value.running || LanWebDavServer.state.value.running
+        if (!anyRunning) {
+            releaseWakeLock()
             stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
@@ -1531,8 +1589,22 @@ class LanServerService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun refreshOrStopSelf(): Int {
+        val anyRunning = LanWebServer.state.value.running || LanWebDavServer.state.value.running
+        if (!anyRunning) {
+            releaseWakeLock()
+            stopForegroundCompat()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.notify(NOTIFICATION_ID, buildNotification())
+        return START_NOT_STICKY
+    }
+
     override fun onDestroy() {
         LanWebServer.stop()
+        LanWebDavServer.stop()
         releaseWakeLock()
         super.onDestroy()
     }
@@ -1572,17 +1644,33 @@ class LanServerService : Service() {
             val manager = getSystemService(NotificationManager::class.java) ?: return
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "局域网电脑直连",
+                "局域网电脑直连与网络磁盘",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "保持锁屏或后台时局域网直连写作可用"
+                description = "保持锁屏或后台时局域网直连写作与网络磁盘可用"
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(url: String, pin: String): Notification {
+    private fun buildNotification(): Notification {
+        val webState = LanWebServer.state.value
+        val diskState = LanWebDavServer.state.value
+        val title = when {
+            webState.running && diskState.running -> "飞记 · 电脑直连 & 网络磁盘运行中"
+            diskState.running -> "飞记 · 局域网网络磁盘运行中"
+            else -> "飞记 · 电脑直连运行中"
+        }
+        val text = when {
+            webState.running && diskState.running ->
+                "直连 ${webState.primaryUrl} · 磁盘端口 ${diskState.port}"
+            diskState.running ->
+                "只读共享 ${diskState.mappedFolderLabel} · 配对码：${diskState.pin.ifEmpty { "------" }}"
+            else ->
+                "${webState.primaryUrl}  配对码：${webState.pin.ifEmpty { "------" }}"
+        }
+
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -1594,7 +1682,7 @@ class LanServerService : Service() {
         )
 
         val stopIntent = Intent(this, LanServerService::class.java).apply {
-            action = ACTION_STOP
+            action = ACTION_STOP_ALL
         }
         val stopPending = PendingIntent.getService(
             this,
@@ -1605,12 +1693,12 @@ class LanServerService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("飞记 · 电脑直连运行中")
-            .setContentText("$url  配对码：$pin")
+            .setContentTitle(title)
+            .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
-            .addAction(0, "停止直连", stopPending)
+            .addAction(0, "停止服务", stopPending)
             .build()
     }
 }

@@ -203,6 +203,12 @@ object BackupManager {
         }
     }
 
+    /** 获取当前已授权的本地备份文件夹 Tree URI（未授权或权限失效时返回 null）。 */
+    fun getAuthorizedBackupTreeUri(context: Context): Uri? {
+        if (!hasBackupFolder(context)) return null
+        return runCatching { tree(context) }.getOrNull()
+    }
+
     private fun tree(context: Context): Uri = Uri.parse(
         prefs(context).getString(KEY_TREE, null) ?: error("尚未选择备份文件夹")
     )

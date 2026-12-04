@@ -9,3 +9,8 @@
 
 # Keep Argon2kt JNI bindings for R8 release builds
 -keep class com.lambdapioneer.argon2kt.** { *; }
+
+# Keep SQLCipher JNI bindings & native method signatures for R8 release builds
+-keep class net.zetetic.database.** { *; }
+-keep,includedescriptorclasses class net.zetetic.database.sqlcipher.** { *; }
+

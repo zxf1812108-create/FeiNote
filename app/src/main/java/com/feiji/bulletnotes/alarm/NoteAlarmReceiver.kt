@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
 import com.feiji.bulletnotes.data.AppDatabase
+import com.feiji.bulletnotes.data.AppLockManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -57,12 +58,18 @@ class NoteAlarmReceiver : BroadcastReceiver() {
                         updatedAt = System.currentTimeMillis()
                     )
                     NoteAlarmScheduler.removeTrackedNoteId(appContext, noteId)
+                    // 开启应用安全锁时隐藏锁屏通知与响铃页中的笔记正文，防止敏感信息外泄
+                    val displayContent = if (AppLockManager.isAppLockEnabled(appContext)) {
+                        "你有一条待查看的笔记提醒（解锁飞记查看内容）"
+                    } else {
+                        note.content
+                    }
                     NoteAlarmService.startRinging(
                         appContext,
                         RingingAlarmInfo(
                             noteId = note.id,
                             alarmTimeMillis = storedAlarm,
-                            noteContent = note.content,
+                            noteContent = displayContent,
                             noteDateString = note.dateString
                         )
                     )

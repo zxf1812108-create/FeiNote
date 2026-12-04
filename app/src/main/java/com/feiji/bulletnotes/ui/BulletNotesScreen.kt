@@ -213,6 +213,7 @@ fun BulletNotesScreen(
     val webDavConfig by viewModel.webDavConfig.collectAsState()
     val showWebDavAlert by viewModel.showWebDavAlert.collectAsState()
     val lanServerState by viewModel.lanServerState.collectAsState()
+    val lanDiskState by viewModel.lanDiskState.collectAsState()
     val pendingEncryptedRestore by viewModel.pendingEncryptedRestore.collectAsState()
     val changeBackupFolderLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -232,6 +233,11 @@ fun BulletNotesScreen(
     ) {
         // 无论是否授予通知权限，都启动局域网直连服务（授予时通知栏会显示停止按钮）
         viewModel.startLanServer()
+    }
+    val diskNotificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.startLanDisk()
     }
     val alarmNotificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -1504,6 +1510,7 @@ fun BulletNotesScreen(
     if (showSettingsDialog) {
         UnifiedSettingsDialog(
             lanServerState = lanServerState,
+            lanDiskState = lanDiskState,
             webDavConfig = webDavConfig,
             backupFiles = backupFiles,
             backupFolderName = backupFolderName,
@@ -1526,6 +1533,24 @@ fun BulletNotesScreen(
             },
             onRefreshLanPin = {
                 viewModel.refreshLanPin()
+            },
+            onStartLanDisk = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    diskNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    viewModel.startLanDisk()
+                }
+            },
+            onStopLanDisk = {
+                viewModel.stopLanDisk()
+            },
+            onRefreshLanDiskPin = {
+                viewModel.refreshLanDiskPin()
             },
             onSaveWebDavSettings = { serverUrl, username, password, encryptionPassword, wifiAutoSyncEnabled ->
                 viewModel.saveWebDavSettings(
