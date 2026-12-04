@@ -1,6 +1,7 @@
 package com.feiji.bulletnotes.data
 
 import android.content.Context
+import android.util.Log
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -32,6 +33,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 
     companion object {
+        private const val TAG = "FeiJiAppDatabase"
         const val DATABASE_NAME = "feiji_bullet_notes.db"
 
         private val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -83,25 +85,48 @@ abstract class AppDatabase : RoomDatabase() {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: run {
                     val appContext = context.applicationContext
-                    DatabaseKeyManager.ensureNativeLibraryLoaded()
-                    val rawKeyAscii = DatabaseKeyManager.getOrCreateRawKeyPassphrase(appContext, DATABASE_NAME)
-                    val factoryKey = rawKeyAscii.copyOf()
-                    try {
-                        DatabaseKeyManager.migratePlaintextDatabaseIfNeeded(appContext, DATABASE_NAME, rawKeyAscii)
-                    } finally {
-                        rawKeyAscii.fill(0)
-                    }
-                    val openHelperFactory = SupportOpenHelperFactory(factoryKey)
-                    val instance = Room.databaseBuilder(
+                    val builder = Room.databaseBuilder(
                         appContext,
                         AppDatabase::class.java,
                         DATABASE_NAME
-                    )
-                        .openHelperFactory(openHelperFactory)
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
-                        .build()
+                    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+
+                    val openHelperFactory = prepareEncryptedOpenHelperFactory(appContext)
+                    if (openHelperFactory != null) {
+                        builder.openHelperFactory(openHelperFactory)
+                        DatabaseKeyManager.markEncryptionActive(true)
+                    } else {
+                        DatabaseKeyManager.markEncryptionActive(false)
+                    }
+
+                    val instance = builder.build()
                     INSTANCE = instance
                     instance
+                }
+            }
+        }
+
+        private fun prepareEncryptedOpenHelperFactory(appContext: Context): SupportOpenHelperFactory? {
+            var factoryKey: ByteArray? = null
+            return try {
+                DatabaseKeyManager.ensureNativeLibraryLoaded()
+                val rawKeyAscii = DatabaseKeyManager.getOrCreateRawKeyPassphrase(appContext, DATABASE_NAME)
+                val keyForFactory = rawKeyAscii.copyOf()
+                factoryKey = keyForFactory
+                try {
+                    DatabaseKeyManager.migratePlaintextDatabaseIfNeeded(appContext, DATABASE_NAME, rawKeyAscii)
+                } finally {
+                    rawKeyAscii.fill(0)
+                }
+                SupportOpenHelperFactory(keyForFactory)
+            } catch (t: Throwable) {
+                factoryKey?.fill(0)
+                DatabaseKeyManager.cleanupMigrationTempArtifacts(appContext, DATABASE_NAME)
+                if (DatabaseKeyManager.canSafelyFallbackToPlaintext(appContext, DATABASE_NAME)) {
+                    Log.e(TAG, "SQLCipher init/migration failed while DB is still plaintext; falling back safely", t)
+                    null
+                } else {
+                    throw t
                 }
             }
         }

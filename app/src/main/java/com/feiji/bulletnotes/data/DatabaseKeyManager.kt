@@ -36,6 +36,13 @@ object DatabaseKeyManager {
     private val lock = Any()
     @Volatile
     private var nativeLoaded = false
+    @Volatile
+    var isEncryptionActive: Boolean = false
+        private set
+
+    fun markEncryptionActive(active: Boolean) {
+        isEncryptionActive = active
+    }
 
     fun ensureNativeLibraryLoaded() {
         if (nativeLoaded) return
@@ -48,14 +55,31 @@ object DatabaseKeyManager {
     }
 
     /**
+     * 仅当数据库尚未创建、为空或仍为完整明文 SQLite 文件时，才允许安全回退到普通 Room 打开；
+     * 一旦磁盘上已经是密文数据库，绝不回退明文打开，确保安全底线不被破坏。
+     */
+    fun canSafelyFallbackToPlaintext(context: Context, dbName: String): Boolean {
+        val dbFile = context.applicationContext.getDatabasePath(dbName)
+        if (!dbFile.exists() || dbFile.length() == 0L) return true
+        return isPlaintextSqliteFile(dbFile)
+    }
+
+    fun cleanupMigrationTempArtifacts(context: Context, dbName: String) {
+        val dbFile = context.applicationContext.getDatabasePath(dbName)
+        val tmpEncryptedFile = File(dbFile.parentFile, "$dbName.enc_tmp")
+        cleanupDbArtifacts(tmpEncryptedFile)
+    }
+
+    /**
      * 获取用于打开 SQLCipher 的 67 字节 ASCII Raw Key (`x'<64位小写hex>'`)。
-     * 调用方使用完毕后应由 SQLCipher（clearPassphrase=true）或调用方显式清零。
+     * 调用方使用完毕后应由调用方显式清零临时副本。
      */
     fun getOrCreateRawKeyPassphrase(context: Context, dbName: String): ByteArray = synchronized(lock) {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val stored = prefs.getString(KEY_WRAPPED_RAW_KEY, null)
         val dbFile = appContext.getDatabasePath(dbName)
+        val hasEncryptedDb = dbFile.exists() && dbFile.length() > 0L && !isPlaintextSqliteFile(dbFile)
 
         if (!stored.isNullOrBlank()) {
             val rawBytes = unwrapRawKey(stored)
@@ -67,7 +91,7 @@ object DatabaseKeyManager {
                 }
             }
             // 安全底线：若已存在非明文（加密）数据库文件，绝不静默重置密钥以免覆盖用户数据。
-            if (dbFile.exists() && dbFile.length() > 0L && !isPlaintextSqliteFile(dbFile)) {
+            if (hasEncryptedDb) {
                 throw IllegalStateException("Android Keystore 无法解封本地数据库密钥，请从加密备份恢复")
             }
             Log.w(TAG, "Stored DB key could not be unwrapped and no encrypted DB exists; regenerating key")
@@ -75,7 +99,7 @@ object DatabaseKeyManager {
 
         val freshRawKey = ByteArray(RAW_KEY_BYTES).also { SecureRandom().nextBytes(it) }
         return@synchronized try {
-            val wrapped = wrapRawKey(freshRawKey)
+            val wrapped = wrapRawKeyWithRecovery(freshRawKey, allowResetMasterKey = !hasEncryptedDb)
             val saved = prefs.edit().putString(KEY_WRAPPED_RAW_KEY, wrapped).commit()
             check(saved) { "无法持久化硬件封装的数据库密钥" }
             formatSqlCipherRawKeyAscii(freshRawKey)
@@ -96,6 +120,7 @@ object DatabaseKeyManager {
         ensureNativeLibraryLoaded()
         val appContext = context.applicationContext
         val dbFile = appContext.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
         val plainBackupFile = File(dbFile.parentFile, "$dbName.plain_bak")
         val tmpEncryptedFile = File(dbFile.parentFile, "$dbName.enc_tmp")
 
@@ -121,45 +146,36 @@ object DatabaseKeyManager {
         cleanupDbArtifacts(tmpEncryptedFile)
         cleanupDbArtifacts(plainBackupFile)
 
-        val rawKeySqlLiteral = rawKeyAscii.toString(Charsets.US_ASCII)
-        var exportedVersion = 0
+        // 1. 先打开旧明文库完成 WAL 合并（确保未 checkpoint 的记录全部落盘到主文件）并读取 user_version
+        val exportedVersion = preparePlaintextDatabaseForExport(dbFile)
 
-        // 1. 以空密钥打开旧明文库（同时自动合并未 checkpoint 的 WAL 日志），导出到临时加密库
-        val plainDb = SQLiteDatabase.openDatabase(
-            dbFile.absolutePath,
-            ByteArray(0),
-            null,
-            SQLiteDatabase.OPEN_READWRITE,
-            null,
-            null
-        )
+        // 2. 导出到独立临时加密库：
+        //    首选直接以 nativeKey 打开新密文库并 ATTACH 明文库（KEY ''），彻底规避 SQL 字符串转义与 SQLITE_DQS=0 限制；
+        //    若首选路径异常，自动回退到标准单引号语法（KEY 'x''<64hex>'''）的单参导出路径。
+        var primaryError: Throwable? = null
         try {
-            exportedVersion = plainDb.version
-            runCatching {
-                plainDb.rawQuery("PRAGMA wal_checkpoint(FULL);", null).use { cursor ->
-                    cursor.moveToFirst()
-                }
-            }
-            val escapedTmpPath = tmpEncryptedFile.absolutePath.replace("'", "''")
-            plainDb.execSQL("ATTACH DATABASE '$escapedTmpPath' AS encrypted KEY \"$rawKeySqlLiteral\";")
-            try {
-                plainDb.rawQuery("SELECT sqlcipher_export('encrypted');", null).use { cursor ->
-                    cursor.moveToFirst()
-                }
-                plainDb.execSQL("PRAGMA encrypted.user_version = $exportedVersion;")
-                runCatching {
-                    plainDb.rawQuery("PRAGMA encrypted.journal_mode = DELETE;", null).use { cursor ->
-                        cursor.moveToFirst()
-                    }
-                }
-            } finally {
-                runCatching { plainDb.execSQL("DETACH DATABASE encrypted;") }
-            }
-        } finally {
-            plainDb.close()
+            exportPlaintextIntoNewEncryptedDb(
+                plainDbFile = dbFile,
+                tmpEncryptedFile = tmpEncryptedFile,
+                rawKeyAscii = rawKeyAscii,
+                exportedVersion = exportedVersion
+            )
+        } catch (t: Throwable) {
+            primaryError = t
+            Log.w(TAG, "Primary 2-arg sqlcipher_export failed, retrying with single-quoted ATTACH path", t)
+            cleanupDbArtifacts(tmpEncryptedFile)
         }
 
-        // 2. 严格校验临时加密库：确认为密文、版本号一致且 quick_check 通过
+        if (primaryError != null) {
+            exportPlaintextViaSingleQuotedAttach(
+                plainDbFile = dbFile,
+                tmpEncryptedFile = tmpEncryptedFile,
+                rawKeyAscii = rawKeyAscii,
+                exportedVersion = exportedVersion
+            )
+        }
+
+        // 3. 严格校验临时加密库：确认为密文、版本号一致且 quick_check 通过
         if (!tmpEncryptedFile.exists() || tmpEncryptedFile.length() == 0L || isPlaintextSqliteFile(tmpEncryptedFile)) {
             cleanupDbArtifacts(tmpEncryptedFile)
             throw IllegalStateException("本地数据库加密迁移校验失败：输出文件无效")
@@ -196,7 +212,7 @@ object DatabaseKeyManager {
             throw IllegalStateException("本地数据库加密迁移完整性校验未通过")
         }
 
-        // 3. 两阶段原子替换（失败时立即回滚旧明文库，绝不丢数据）
+        // 4. 两阶段原子替换（失败时立即回滚旧明文库，绝不丢数据）
         if (!dbFile.renameTo(plainBackupFile)) {
             cleanupDbArtifacts(tmpEncryptedFile)
             throw IllegalStateException("无法暂存旧数据库文件以完成加密迁移")
@@ -215,6 +231,119 @@ object DatabaseKeyManager {
         deleteSidecarFiles(tmpEncryptedFile)
         cleanupDbArtifacts(plainBackupFile)
         Log.i(TAG, "Successfully migrated local Room database to SQLCipher raw-key encryption (v$exportedVersion)")
+    }
+
+    /**
+     * 以空密钥短暂打开旧明文库，确保旧 Room WAL 日志全部合并回主文件并切为 DELETE 模式，返回原 user_version。
+     */
+    private fun preparePlaintextDatabaseForExport(plainDbFile: File): Int {
+        val plainDb = SQLiteDatabase.openDatabase(
+            plainDbFile.absolutePath,
+            ByteArray(0),
+            null,
+            SQLiteDatabase.OPEN_READWRITE,
+            null,
+            null
+        )
+        return try {
+            runCatching {
+                plainDb.rawQuery("PRAGMA wal_checkpoint(TRUNCATE);", null).use { cursor ->
+                    cursor.moveToFirst()
+                }
+            }
+            runCatching {
+                plainDb.rawQuery("PRAGMA journal_mode = DELETE;", null).use { cursor ->
+                    cursor.moveToFirst()
+                }
+            }
+            plainDb.version
+        } finally {
+            plainDb.close()
+        }
+    }
+
+    /**
+     * 首选迁移路径：直接用原生 byte[] Raw Key（与 SupportOpenHelperFactory 完全同一链路）创建新加密库，
+     * 再 ATTACH 明文库（KEY ''）执行 sqlcipher_export('main', 'plaintext')，完全不经过 SQL 密钥引号解析。
+     */
+    private fun exportPlaintextIntoNewEncryptedDb(
+        plainDbFile: File,
+        tmpEncryptedFile: File,
+        rawKeyAscii: ByteArray,
+        exportedVersion: Int
+    ) {
+        val encKeyCopy = rawKeyAscii.copyOf()
+        val encDb = try {
+            SQLiteDatabase.openDatabase(
+                tmpEncryptedFile.absolutePath,
+                encKeyCopy,
+                null,
+                SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.CREATE_IF_NECESSARY,
+                null,
+                null
+            )
+        } finally {
+            encKeyCopy.fill(0)
+        }
+        try {
+            val escapedPlainPath = plainDbFile.absolutePath.replace("'", "''")
+            encDb.execSQL("ATTACH DATABASE '$escapedPlainPath' AS plaintext KEY '';")
+            try {
+                encDb.rawQuery("SELECT sqlcipher_export('main', 'plaintext');", null).use { cursor ->
+                    cursor.moveToFirst()
+                }
+                encDb.version = exportedVersion
+                runCatching {
+                    encDb.rawQuery("PRAGMA journal_mode = DELETE;", null).use { cursor ->
+                        cursor.moveToFirst()
+                    }
+                }
+            } finally {
+                runCatching { encDb.execSQL("DETACH DATABASE plaintext;") }
+            }
+        } finally {
+            encDb.close()
+        }
+    }
+
+    /**
+     * 兜底迁移路径：打开明文库并以标准 SQL 单引号（'x''<64hex>'''）ATTACH 加密目标库，兼容 SQLITE_DQS=0。
+     */
+    private fun exportPlaintextViaSingleQuotedAttach(
+        plainDbFile: File,
+        tmpEncryptedFile: File,
+        rawKeyAscii: ByteArray,
+        exportedVersion: Int
+    ) {
+        val rawKeySqlLiteral = rawKeyAscii.toString(Charsets.US_ASCII)
+        val escapedRawKeyLiteral = rawKeySqlLiteral.replace("'", "''")
+        val plainDb = SQLiteDatabase.openDatabase(
+            plainDbFile.absolutePath,
+            ByteArray(0),
+            null,
+            SQLiteDatabase.OPEN_READWRITE,
+            null,
+            null
+        )
+        try {
+            val escapedTmpPath = tmpEncryptedFile.absolutePath.replace("'", "''")
+            plainDb.execSQL("ATTACH DATABASE '$escapedTmpPath' AS encrypted KEY '$escapedRawKeyLiteral';")
+            try {
+                plainDb.rawQuery("SELECT sqlcipher_export('encrypted');", null).use { cursor ->
+                    cursor.moveToFirst()
+                }
+                plainDb.execSQL("PRAGMA encrypted.user_version = $exportedVersion;")
+                runCatching {
+                    plainDb.rawQuery("PRAGMA encrypted.journal_mode = DELETE;", null).use { cursor ->
+                        cursor.moveToFirst()
+                    }
+                }
+            } finally {
+                runCatching { plainDb.execSQL("DETACH DATABASE encrypted;") }
+            }
+        } finally {
+            plainDb.close()
+        }
     }
 
     fun isDatabaseEncrypted(context: Context, dbName: String): Boolean {
@@ -248,10 +377,29 @@ object DatabaseKeyManager {
         return out
     }
 
-    private fun getOrCreateMasterKey(): SecretKey {
+    private fun loadMasterKeyOrNull(): SecretKey? {
+        return try {
+            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (!keyStore.containsAlias(KEYSTORE_ALIAS)) return null
+            keyStore.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load AndroidKeyStore master key", e)
+            null
+        }
+    }
+
+    private fun getOrCreateMasterKey(forceRecreate: Boolean = false): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = (keyStore.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-        if (existing != null) return existing
+        if (forceRecreate) {
+            runCatching {
+                if (keyStore.containsAlias(KEYSTORE_ALIAS)) {
+                    keyStore.deleteEntry(KEYSTORE_ALIAS)
+                }
+            }
+        } else {
+            val existing = loadMasterKeyOrNull()
+            if (existing != null) return existing
+        }
 
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
@@ -266,8 +414,17 @@ object DatabaseKeyManager {
         return keyGenerator.generateKey()
     }
 
-    private fun wrapRawKey(rawKey: ByteArray): String {
-        val masterKey = getOrCreateMasterKey()
+    private fun wrapRawKeyWithRecovery(rawKey: ByteArray, allowResetMasterKey: Boolean): String {
+        return try {
+            wrapRawKey(rawKey, getOrCreateMasterKey(forceRecreate = false))
+        } catch (e: Exception) {
+            if (!allowResetMasterKey) throw e
+            Log.w(TAG, "Keystore wrap failed with existing alias; recreating master key once", e)
+            wrapRawKey(rawKey, getOrCreateMasterKey(forceRecreate = true))
+        }
+    }
+
+    private fun wrapRawKey(rawKey: ByteArray, masterKey: SecretKey): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, masterKey)
         cipher.updateAAD(KEY_WRAP_AAD)
@@ -286,9 +443,7 @@ object DatabaseKeyManager {
             if (sep <= 0 || sep >= payload.length - 1) return null
             val iv = Base64.decode(payload.substring(0, sep), Base64.NO_WRAP)
             val ciphertext = Base64.decode(payload.substring(sep + 1), Base64.NO_WRAP)
-            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-            val masterKey = (keyStore.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-                ?: return null
+            val masterKey = loadMasterKeyOrNull() ?: return null
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(KEY_WRAP_AAD)

@@ -1358,7 +1358,11 @@ private fun SyncSettingsTabContent(
                     color = contentColor
                 )
                 Text(
-                    text = "本地数据库已启用硬件密钥透明加密（SQLCipher Raw Key）",
+                    text = if (com.feiji.bulletnotes.data.DatabaseKeyManager.isEncryptionActive) {
+                        "本地数据库已启用硬件密钥透明加密（SQLCipher Raw Key）"
+                    } else {
+                        "本地数据库当前以兼容模式运行，下次重启将自动重试硬件密钥加密"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     lineHeight = 16.sp,
                     color = mutedText
