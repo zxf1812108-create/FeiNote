@@ -9,6 +9,9 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
+import com.lambdapioneer.argon2kt.Argon2Kt
+import com.lambdapioneer.argon2kt.Argon2Mode
+import com.lambdapioneer.argon2kt.Argon2Version
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -44,15 +47,21 @@ object BackupManager {
     private const val TEMP_RENAME_PREFIX = ".__feiji_tmp_"
 
     private const val BACKUP_SCHEMA_VERSION = 2
-    private const val ENC_VERSION = 1
+    private const val ENC_VERSION_V1 = 1
+    private const val ENC_VERSION = 2
     private const val ENC_ALG = "AES-256-GCM"
-    private const val ENC_KDF = "PBKDF2WithHmacSHA256"
-    private const val ENC_ITERATIONS = 100_000
+    private const val ENC_KDF_PBKDF2 = "PBKDF2WithHmacSHA256"
+    private const val ENC_KDF_ARGON2ID = "Argon2id"
+    private const val ENC_PBKDF2_ITERATIONS = 100_000
+    private const val ENC_ARGON2_ITERATIONS = 3
+    private const val ENC_ARGON2_MEMORY_KIB = 32_768 // 32 MiB：兼顾抗 GPU/ASIC 破解与低内存墨水屏稳定性
+    private const val ENC_ARGON2_PARALLELISM = 1
     private const val ENC_KEY_BITS = 256
     private const val ENC_SALT_BYTES = 16
     private const val ENC_IV_BYTES = 12
     private const val ENC_GCM_TAG_BITS = 128
 
+    private val argon2Kt by lazy { Argon2Kt() }
     private val gson = Gson()
     private val stringMapType = object : TypeToken<Map<String, String>>() {}.type
     private val nameDate = DateTimeFormatter.ofPattern("yyMMdd")
@@ -95,13 +104,15 @@ object BackupManager {
     private data class EncryptedBackupEnvelope(
         val feiji_encrypted: Boolean = true,
         val v: Int = ENC_VERSION,
-        val alg: String = ENC_ALG,
-        val kdf: String = ENC_KDF,
-        val iter: Int = ENC_ITERATIONS,
+        val alg: String? = ENC_ALG,
+        val kdf: String? = ENC_KDF_ARGON2ID,
+        val iter: Int = ENC_ARGON2_ITERATIONS,
+        val mem: Int? = ENC_ARGON2_MEMORY_KIB,
+        val par: Int? = ENC_ARGON2_PARALLELISM,
         val gzip: Boolean = true,
-        val salt: String,
-        val iv: String,
-        val data: String
+        val salt: String? = null,
+        val iv: String? = null,
+        val data: String? = null
     )
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -332,27 +343,138 @@ object BackupManager {
         }
     }
 
+    /**
+     * 崩溃安全的原子备份写入：
+     * 1. 先完整构建备份字节并写入临时文件，校验落盘字节长度与预期一致；
+     * 2. 通过两阶段重命名替换当日备份文件，替换失败自动回滚，绝不在写入中途截断旧备份；
+     * 3. 兼容少数不支持重命名的 OEM SAF 提供商，自动回退直接覆写并清理临时文件。
+     */
     suspend fun exportBackup(context: Context, noteDao: NoteDao): Boolean = withContext(Dispatchers.IO) {
         if (!hasBackupFolder(context)) return@withContext false
+        val root = tree(context)
+        val parent = DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
+        val resolver = context.contentResolver
+        var tempNewUri: Uri? = null
         try {
             val name = "飞记备份 ${LocalDate.now().format(nameDate)}.json"
-            val matches = children(context).filter { it.name == name || it.name == name.removeSuffix(".json") }
-            val destination = matches.firstOrNull()?.uri ?: run {
-                val root = tree(context)
-                val parent = DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
-                DocumentsContract.createDocument(context.contentResolver, parent, "application/json", name)
-                    ?: error("无法创建备份文件")
-            }
             val bytes = buildBackupBytes(context, noteDao)
-            context.contentResolver.openOutputStream(destination, "rwt")?.use { output ->
-                output.write(bytes)
-                output.flush()
-            } ?: error("无法覆盖备份文件")
+            val existingFiles = children(context)
+            val matches = existingFiles.filter { it.name == name || it.name == name.removeSuffix(".json") }
+
+            val stamp = System.currentTimeMillis()
+            val tempNewName = "${TEMP_RENAME_PREFIX}backup_$stamp.json"
+            val createdTmpUri = runCatching {
+                DocumentsContract.createDocument(resolver, parent, "application/json", tempNewName)
+            }.getOrNull()
+
+            var atomicSucceeded = false
+            if (createdTmpUri != null) {
+                tempNewUri = createdTmpUri
+                val wroteTmp = runCatching {
+                    val out = resolver.openOutputStream(createdTmpUri, "w")
+                        ?: resolver.openOutputStream(createdTmpUri, "rwt")
+                        ?: error("无法打开临时备份输出流")
+                    out.use { output ->
+                        output.write(bytes)
+                        output.flush()
+                    }
+                    true
+                }.getOrDefault(false)
+
+                val writtenSize = if (wroteTmp) queryDocumentSize(context, createdTmpUri) else -1L
+                val sizeVerified = wroteTmp && (writtenSize < 0L || writtenSize == bytes.size.toLong())
+
+                if (sizeVerified) {
+                    if (matches.isEmpty()) {
+                        val renamedNewUri = runCatching {
+                            DocumentsContract.renameDocument(resolver, createdTmpUri, name)
+                        }.getOrNull()
+                        val actualName = renamedNewUri?.let { queryDisplayName(context, it) }
+                        if (renamedNewUri != null && (actualName == null || actualName == name || actualName == name.removeSuffix(".json"))) {
+                            tempNewUri = null
+                            atomicSucceeded = true
+                        }
+                    } else {
+                        val primaryExisting = matches.first()
+                        val tempOldName = "${TEMP_RENAME_PREFIX}old_$stamp.json"
+                        val movedOldUri = runCatching {
+                            DocumentsContract.renameDocument(resolver, primaryExisting.uri, tempOldName)
+                        }.getOrNull()
+
+                        if (movedOldUri != null) {
+                            val renamedNewUri = runCatching {
+                                DocumentsContract.renameDocument(resolver, createdTmpUri, name)
+                            }.getOrNull()
+                            val actualName = renamedNewUri?.let { queryDisplayName(context, it) }
+                            if (renamedNewUri != null && (actualName == null || actualName == name || actualName == name.removeSuffix(".json"))) {
+                                tempNewUri = null
+                                atomicSucceeded = true
+                                deleteSafDocument(context, movedOldUri, parent)
+                                for (extra in matches.drop(1)) {
+                                    deleteSafDocument(context, extra.uri, parent)
+                                }
+                            } else {
+                                // 第二步重命名失败：立刻将旧备份恢复原名，避免丢失当日备份
+                                runCatching {
+                                    DocumentsContract.renameDocument(resolver, movedOldUri, primaryExisting.name)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!atomicSucceeded && tempNewUri != null) {
+                    deleteSafDocument(context, tempNewUri, parent)
+                    tempNewUri = null
+                }
+            }
+
+            if (!atomicSucceeded) {
+                // 回退方案：部分非标准 SAF 提供商不支持 renameDocument 时直接覆写
+                val refreshedMatches = children(context).filter { it.name == name || it.name == name.removeSuffix(".json") }
+                val destination = refreshedMatches.firstOrNull()?.uri
+                    ?: DocumentsContract.createDocument(resolver, parent, "application/json", name)
+                    ?: error("无法创建备份文件")
+                resolver.openOutputStream(destination, "rwt")?.use { output ->
+                    output.write(bytes)
+                    output.flush()
+                } ?: error("无法覆盖备份文件")
+            }
+
+            // 清理历史上因异常中断遗留的临时备份文件，绝不触碰正式备份或其他用户文件
+            for (file in existingFiles) {
+                if (file.name.startsWith("${TEMP_RENAME_PREFIX}backup_") ||
+                    file.name.startsWith("${TEMP_RENAME_PREFIX}old_")
+                ) {
+                    deleteSafDocument(context, file.uri, parent)
+                }
+            }
             true
         } catch (e: Exception) {
+            if (tempNewUri != null) {
+                deleteSafDocument(context, tempNewUri, parent)
+            }
             Log.e("FeiJiBackup", "Backup failed", e)
             false
         }
+    }
+
+    private fun queryDocumentSize(context: Context, uri: Uri): Long {
+        val queried = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
+        if (queried >= 0L) return queried
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        }.getOrDefault(-1L)
     }
 
     /**
@@ -1100,7 +1222,7 @@ object BackupManager {
                 if (password.isNullOrEmpty()) return null
                 val envelope = gson.fromJson(parsedRoot, EncryptedBackupEnvelope::class.java)
                     ?: return null
-                if (envelope.salt.isBlank() || envelope.iv.isBlank() || envelope.data.isBlank()) {
+                if (envelope.salt.isNullOrBlank() || envelope.iv.isNullOrBlank() || envelope.data.isNullOrBlank()) {
                     return null
                 }
                 decryptEnvelope(envelope, password)
@@ -1136,7 +1258,7 @@ object BackupManager {
         }
     }
 
-    /** 使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 对备份字节进行 GZIP 压缩后加密，输出标准 JSON 外壳。 */
+    /** 使用 Argon2id (v2) + AES-256-GCM (含标准头部 AAD) 对备份字节进行 GZIP 压缩后加密，输出标准 JSON 外壳。 */
     fun encryptBackupBytes(plainBytes: ByteArray, password: String): ByteArray {
         val compressed = ByteArrayOutputStream().use { bos ->
             GZIPOutputStream(bos).use { gzip ->
@@ -1148,21 +1270,53 @@ object BackupManager {
         val random = SecureRandom()
         val salt = ByteArray(ENC_SALT_BYTES).also { random.nextBytes(it) }
         val iv = ByteArray(ENC_IV_BYTES).also { random.nextBytes(it) }
-        val keyBytes = deriveAesKey(password, salt, ENC_ITERATIONS)
+        val saltB64 = Base64.encodeToString(salt, Base64.NO_WRAP)
+        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(ENC_GCM_TAG_BITS, iv))
-        val cipherBytes = cipher.doFinal(compressed)
+        val keyBytes = deriveArgon2idKey(
+            password = password,
+            salt = salt,
+            iterations = ENC_ARGON2_ITERATIONS,
+            memoryKiB = ENC_ARGON2_MEMORY_KIB,
+            parallelism = ENC_ARGON2_PARALLELISM
+        )
+        val aadBytes = buildV2AadBytes(
+            v = ENC_VERSION,
+            alg = ENC_ALG,
+            kdf = ENC_KDF_ARGON2ID,
+            iter = ENC_ARGON2_ITERATIONS,
+            mem = ENC_ARGON2_MEMORY_KIB,
+            par = ENC_ARGON2_PARALLELISM,
+            gzip = true,
+            saltB64 = saltB64,
+            ivB64 = ivB64
+        )
+
+        val cipherBytes = try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(ENC_GCM_TAG_BITS, iv))
+            cipher.updateAAD(aadBytes)
+            cipher.doFinal(compressed)
+        } finally {
+            keyBytes.fill(0)
+        }
 
         val envelope = EncryptedBackupEnvelope(
-            salt = Base64.encodeToString(salt, Base64.NO_WRAP),
-            iv = Base64.encodeToString(iv, Base64.NO_WRAP),
+            v = ENC_VERSION,
+            alg = ENC_ALG,
+            kdf = ENC_KDF_ARGON2ID,
+            iter = ENC_ARGON2_ITERATIONS,
+            mem = ENC_ARGON2_MEMORY_KIB,
+            par = ENC_ARGON2_PARALLELISM,
+            gzip = true,
+            salt = saltB64,
+            iv = ivB64,
             data = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
         )
         return gson.toJson(envelope).toByteArray(Charsets.UTF_8)
     }
 
-    /** 解密由 encryptBackupBytes 生成的加密外壳并返回原始明文字节，供同 Wi-Fi 图片增量同步使用。 */
+    /** 解密由 encryptBackupBytes 生成的加密外壳（兼容 v2 Argon2id 与 v1 PBKDF2）并返回原始明文字节。 */
     fun decryptRawBytes(bytes: ByteArray, password: String): ByteArray? {
         if (password.isEmpty()) return null
         return try {
@@ -1173,7 +1327,7 @@ object BackupManager {
             }
             val envelope = gson.fromJson(parsedRoot, EncryptedBackupEnvelope::class.java)
                 ?: return null
-            if (envelope.salt.isBlank() || envelope.iv.isBlank() || envelope.data.isBlank()) {
+            if (envelope.salt.isNullOrBlank() || envelope.iv.isNullOrBlank() || envelope.data.isNullOrBlank()) {
                 return null
             }
             decryptEnvelopeBytes(envelope, password)
@@ -1187,15 +1341,71 @@ object BackupManager {
     }
 
     private fun decryptEnvelopeBytes(envelope: EncryptedBackupEnvelope, password: String): ByteArray {
-        val salt = Base64.decode(envelope.salt, Base64.DEFAULT)
-        val iv = Base64.decode(envelope.iv, Base64.DEFAULT)
-        val cipherBytes = Base64.decode(envelope.data, Base64.DEFAULT)
-        val iterations = envelope.iter.coerceIn(1, 2_000_000)
+        val version = envelope.v
+        require(version in ENC_VERSION_V1..ENC_VERSION) { "不支持的加密备份版本：v$version" }
+        val alg = envelope.alg.orEmpty().ifBlank { ENC_ALG }
+        require(alg == ENC_ALG) { "不支持的加密算法：$alg" }
 
-        val keyBytes = deriveAesKey(password, salt, iterations)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(ENC_GCM_TAG_BITS, iv))
-        val decryptedBytes = cipher.doFinal(cipherBytes)
+        val saltB64 = envelope.salt.orEmpty().trim()
+        val ivB64 = envelope.iv.orEmpty().trim()
+        val dataB64 = envelope.data.orEmpty().trim()
+        val salt = Base64.decode(saltB64, Base64.DEFAULT)
+        val iv = Base64.decode(ivB64, Base64.DEFAULT)
+        val cipherBytes = Base64.decode(dataB64, Base64.DEFAULT)
+        require(salt.isNotEmpty() && iv.size == ENC_IV_BYTES && cipherBytes.size >= ENC_GCM_TAG_BITS / 8) {
+            "加密备份参数无效"
+        }
+
+        val kdfName = envelope.kdf.orEmpty().ifBlank { ENC_KDF_PBKDF2 }
+        val keyBytes: ByteArray
+        val aadBytes: ByteArray?
+
+        when {
+            kdfName.equals(ENC_KDF_ARGON2ID, ignoreCase = true) -> {
+                val iter = envelope.iter
+                val mem = envelope.mem ?: throw IllegalArgumentException("加密备份缺少 Argon2 内存参数")
+                val par = envelope.par ?: throw IllegalArgumentException("加密备份缺少 Argon2 并行参数")
+                require(iter in 1..64) { "Argon2 迭代参数超出安全范围" }
+                require(mem in 1024..262_144) { "Argon2 内存参数超出安全范围" }
+                require(par in 1..8) { "Argon2 并行参数超出安全范围" }
+                keyBytes = deriveArgon2idKey(password, salt, iter, mem, par)
+                aadBytes = if (version >= ENC_VERSION) {
+                    buildV2AadBytes(
+                        v = version,
+                        alg = alg,
+                        kdf = kdfName,
+                        iter = iter,
+                        mem = mem,
+                        par = par,
+                        gzip = envelope.gzip,
+                        saltB64 = saltB64,
+                        ivB64 = ivB64
+                    )
+                } else {
+                    null
+                }
+            }
+
+            kdfName.equals(ENC_KDF_PBKDF2, ignoreCase = true) -> {
+                val iterations = envelope.iter
+                require(iterations in 1..2_000_000) { "PBKDF2 迭代参数超出安全范围" }
+                keyBytes = derivePbkdf2Key(password, salt, iterations)
+                aadBytes = null
+            }
+
+            else -> throw IllegalArgumentException("不支持的密钥派生算法：$kdfName")
+        }
+
+        val decryptedBytes = try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(ENC_GCM_TAG_BITS, iv))
+            if (aadBytes != null) {
+                cipher.updateAAD(aadBytes)
+            }
+            cipher.doFinal(cipherBytes)
+        } finally {
+            keyBytes.fill(0)
+        }
 
         return if (envelope.gzip) {
             GZIPInputStream(ByteArrayInputStream(decryptedBytes)).use { it.readBytes() }
@@ -1204,22 +1414,69 @@ object BackupManager {
         }
     }
 
-    /** 供同 Wi-Fi 大视频流式分块同步派生单次连接会话密钥（PBKDF2-HMAC-SHA256，每连接仅派生一次）。 */
-    fun deriveWifiSessionKey(password: String, salt: ByteArray): ByteArray {
-        return deriveAesKey(password, salt, ENC_ITERATIONS)
+    private fun buildV2AadBytes(
+        v: Int,
+        alg: String,
+        kdf: String,
+        iter: Int,
+        mem: Int,
+        par: Int,
+        gzip: Boolean,
+        saltB64: String,
+        ivB64: String
+    ): ByteArray {
+        return "feiji:v$v|alg=$alg|kdf=$kdf|t=$iter|m=$mem|p=$par|gzip=$gzip|salt=$saltB64|iv=$ivB64"
+            .toByteArray(Charsets.UTF_8)
     }
 
-    private fun deriveAesKey(password: String, salt: ByteArray, iterations: Int): ByteArray {
+    private fun deriveArgon2idKey(
+        password: String,
+        salt: ByteArray,
+        iterations: Int,
+        memoryKiB: Int,
+        parallelism: Int
+    ): ByteArray {
+        val passwordBytes = password.toByteArray(Charsets.UTF_8)
         return try {
-            val factory = SecretKeyFactory.getInstance(ENC_KDF)
-            val spec = PBEKeySpec(password.toCharArray(), salt, iterations, ENC_KEY_BITS)
+            val result = argon2Kt.hash(
+                mode = Argon2Mode.ARGON2_ID,
+                password = passwordBytes,
+                salt = salt,
+                tCostInIterations = iterations,
+                mCostInKibibyte = memoryKiB,
+                parallelism = parallelism,
+                hashLengthInBytes = ENC_KEY_BITS / 8,
+                version = Argon2Version.V13
+            )
+            result.rawHashAsByteArray()
+        } finally {
+            passwordBytes.fill(0)
+        }
+    }
+
+    /** 供同 Wi-Fi 大视频流式分块同步派生单次连接会话密钥（PBKDF2-HMAC-SHA256，保持两端协议兼容）。 */
+    fun deriveWifiSessionKey(password: String, salt: ByteArray): ByteArray {
+        return derivePbkdf2Key(password, salt, ENC_PBKDF2_ITERATIONS)
+    }
+
+    private fun derivePbkdf2Key(password: String, salt: ByteArray, iterations: Int): ByteArray {
+        return try {
+            val factory = SecretKeyFactory.getInstance(ENC_KDF_PBKDF2)
+            val passwordChars = password.toCharArray()
+            val spec = PBEKeySpec(passwordChars, salt, iterations, ENC_KEY_BITS)
             try {
                 factory.generateSecret(spec).encoded
             } finally {
                 spec.clearPassword()
+                passwordChars.fill('\u0000')
             }
         } catch (_: NoSuchAlgorithmException) {
-            pbkdf2HmacSha256Fallback(password.toCharArray().concatToString().toByteArray(Charsets.UTF_8), salt, iterations, ENC_KEY_BITS / 8)
+            val passwordBytes = password.toByteArray(Charsets.UTF_8)
+            try {
+                pbkdf2HmacSha256Fallback(passwordBytes, salt, iterations, ENC_KEY_BITS / 8)
+            } finally {
+                passwordBytes.fill(0)
+            }
         }
     }
 
@@ -1299,7 +1556,7 @@ object BackupManager {
                 }
                 val envelope = gson.fromJson(parsedRoot, EncryptedBackupEnvelope::class.java)
                     ?: return@withContext RestoreResult.Failure("加密备份格式不正确")
-                if (envelope.salt.isBlank() || envelope.iv.isBlank() || envelope.data.isBlank()) {
+                if (envelope.salt.isNullOrBlank() || envelope.iv.isNullOrBlank() || envelope.data.isNullOrBlank()) {
                     return@withContext RestoreResult.Failure("加密备份内容不完整")
                 }
                 try {

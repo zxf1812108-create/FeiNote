@@ -6,3 +6,6 @@
 -keepattributes *Annotation*
 -keep class com.google.gson.reflect.TypeToken { *; }
 -keep class * extends com.google.gson.reflect.TypeToken
+
+# Keep Argon2kt JNI bindings for R8 release builds
+-keep class com.lambdapioneer.argon2kt.** { *; }

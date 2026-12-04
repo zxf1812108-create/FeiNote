@@ -810,6 +810,28 @@ private fun SyncSettingsTabContent(
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (encryptionPasswordInput.isNotEmpty()) {
+                    val pwd = encryptionPasswordInput
+                    val charClasses = listOf(
+                        pwd.any { it in 'a'..'z' },
+                        pwd.any { it in 'A'..'Z' },
+                        pwd.any { it.isDigit() },
+                        pwd.any { !it.isLetterOrDigit() || it.code > 127 }
+                    ).count { it }
+                    val (strengthHint, isWeak) = when {
+                        pwd.length < 8 || (pwd.length < 10 && charClasses <= 1) ->
+                            "密码强度：弱（建议至少 10 位以上并混合字符，Argon2id 加密）" to true
+                        (pwd.length >= 12 && charClasses >= 2) || pwd.length >= 16 ->
+                            "密码强度：强（Argon2id + AES-256-GCM 加密）" to false
+                        else ->
+                            "密码强度：中（建议 12 位以上以提升离线抗破解强度）" to false
+                    }
+                    Text(
+                        text = strengthHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isWeak) MaterialTheme.colorScheme.error else mutedText
+                    )
+                }
                 SmartOutlinedTextField(
                     value = confirmEncryptionPasswordInput,
                     onValueChange = {

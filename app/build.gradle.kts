@@ -112,5 +112,8 @@ dependencies {
     implementation(libs.androidx.media3.effect)
     implementation(libs.androidx.media3.common)
 
+    // Argon2id KDF (Native JNI, RFC 9106)
+    implementation(libs.argon2kt)
+
     debugImplementation(libs.androidx.ui.tooling)
 }
