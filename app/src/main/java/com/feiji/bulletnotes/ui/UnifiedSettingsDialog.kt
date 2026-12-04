@@ -443,8 +443,8 @@ private fun ThemeSwitchSegment(
 }
 
 private enum class LanSubMode(val label: String) {
-    EDITOR("电脑写作"),
-    DISK("网络磁盘")
+    DISK("网络磁盘"),
+    EDITOR("电脑写作")
 }
 
 @Composable
@@ -467,12 +467,12 @@ private fun LanConnectTabContent(
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
     var subMode by remember {
         mutableStateOf(
-            if (lanDiskState.running && !lanServerState.running) LanSubMode.DISK else LanSubMode.EDITOR
+            if (lanServerState.running && !lanDiskState.running) LanSubMode.EDITOR else LanSubMode.DISK
         )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部二级分段切换：电脑写作 / 网络磁盘
+        // 顶部二级分段切换：网络磁盘 / 电脑写作
         Row(
             modifier = Modifier
                 .fillMaxWidth()
