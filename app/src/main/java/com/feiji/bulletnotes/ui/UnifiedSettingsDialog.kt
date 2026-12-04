@@ -115,16 +115,25 @@ import kotlin.math.roundToInt
 
 private enum class SettingsTab(val label: String) {
     LAN("直连"),
+    SECURITY("安全"),
+    TOOLS("工具")
+}
+
+private enum class SecuritySubMode(val label: String) {
     SYNC("同步"),
-    RESTORE("备份"),
-    CURVE("曲线"),
+    BACKUP("备份"),
+    ENCRYPTION("加密")
+}
+
+private enum class ToolsSubMode(val label: String) {
+    MEMORY("记忆"),
     DICTIONARY("词典")
 }
 
 /**
  * 长按回收站弹出的统一「设置」弹窗：
- * - 顶部提供浅色/深色主题即时切换与关闭按钮；
- * - 内部通过 4 段极简标签平级整合「电脑直连（默认）」「同步设置」「备份恢复」「记忆曲线」，消除多层弹窗跳转。
+ * - 顶部提供浅色/深色/墨水屏主题即时切换与关闭按钮；
+ * - 内部通过 3 段清晰一级标签整合「直连（默认）」「安全（同步 / 备份 / 加密）」「工具（记忆 / 词典）」，消除功能交叉与多层弹窗跳转。
  */
 @Composable
 fun UnifiedSettingsDialog(
@@ -155,6 +164,8 @@ fun UnifiedSettingsDialog(
     onDismiss: () -> Unit
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.LAN) }
+    var securitySubMode by remember { mutableStateOf(SecuritySubMode.SYNC) }
+    var toolsSubMode by remember { mutableStateOf(ToolsSubMode.MEMORY) }
     val currentThemeMode = LocalThemeMode.current
     val isDarkTheme = LocalIsDarkTheme.current
     val isEInkTheme = LocalIsEInkTheme.current
@@ -168,8 +179,8 @@ fun UnifiedSettingsDialog(
         else -> LightOnlineGreen
     }
 
-    LaunchedEffect(activeTab) {
-        if (activeTab == SettingsTab.RESTORE) {
+    LaunchedEffect(activeTab, securitySubMode) {
+        if (activeTab == SettingsTab.SECURITY && securitySubMode == SecuritySubMode.BACKUP) {
             onRefreshBackups()
         }
     }
@@ -350,25 +361,24 @@ fun UnifiedSettingsDialog(
                             onRefreshDiskPin = onRefreshLanDiskPin
                         )
 
-                        SettingsTab.SYNC -> SyncSettingsTabContent(
+                        SettingsTab.SECURITY -> SecurityTabContent(
+                            subMode = securitySubMode,
+                            onSelectSubMode = { securitySubMode = it },
                             webDavConfig = webDavConfig,
-                            onSave = onSaveWebDavSettings
-                        )
-
-                        SettingsTab.RESTORE -> BackupRestoreTabContent(
                             backupFiles = backupFiles,
                             backupFolderName = backupFolderName,
-                            onRefresh = onRefreshBackups,
+                            onSaveWebDavSettings = onSaveWebDavSettings,
+                            onRefreshBackups = onRefreshBackups,
                             onChangeBackupFolder = onChangeBackupFolder,
                             onSelectBackup = onSelectBackupToRestore
                         )
 
-                        SettingsTab.CURVE -> MemoryCurveTabContent(
-                            initialConfig = memoryCurveConfig,
-                            onSave = onSaveMemoryCurveConfig
+                        SettingsTab.TOOLS -> ToolsTabContent(
+                            subMode = toolsSubMode,
+                            onSelectSubMode = { toolsSubMode = it },
+                            memoryCurveConfig = memoryCurveConfig,
+                            onSaveMemoryCurveConfig = onSaveMemoryCurveConfig
                         )
-
-                        SettingsTab.DICTIONARY -> DictionarySettingsTabContent()
                     }
                 }
 
@@ -1075,31 +1085,161 @@ private fun LanDiskSubTab(
 }
 
 @Composable
-private fun SyncSettingsTabContent(
+private fun SecurityTabContent(
+    subMode: SecuritySubMode,
+    onSelectSubMode: (SecuritySubMode) -> Unit,
     webDavConfig: WebDavBackupManager.WebDavConfig,
-    onSave: (
+    backupFiles: List<BackupManager.BackupFile>,
+    backupFolderName: String?,
+    onSaveWebDavSettings: (
         serverUrl: String,
         username: String,
         password: String,
         encryptionPassword: String,
         wifiAutoSyncEnabled: Boolean
+    ) -> Unit,
+    onRefreshBackups: () -> Unit,
+    onChangeBackupFolder: () -> Unit,
+    onSelectBackup: (BackupManager.BackupFile) -> Unit
+) {
+    val isEInkTheme = LocalIsEInkTheme.current
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 顶部二级分段切换：同步 / 备份 / 加密
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, hairlineBorder, RoundedCornerShape(9.dp))
+                .padding(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SecuritySubMode.entries.forEach { mode ->
+                val selected = subMode == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(31.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            when {
+                                !selected -> Color.Transparent
+                                isEInkTheme -> MaterialTheme.colorScheme.surface
+                                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        )
+                        .then(
+                            if (selected && isEInkTheme) {
+                                Modifier.border(
+                                    width = 1.2.dp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    shape = RoundedCornerShape(7.dp)
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable { onSelectSubMode(mode) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.label,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = when {
+                            selected && isEInkTheme -> FontWeight.Bold
+                            selected -> FontWeight.SemiBold
+                            else -> FontWeight.Normal
+                        },
+                        color = if (selected) contentColor else mutedText
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            when (subMode) {
+                SecuritySubMode.SYNC -> SecuritySyncSubTabContent(
+                    webDavConfig = webDavConfig,
+                    onOpenEncryptionSubTab = { onSelectSubMode(SecuritySubMode.ENCRYPTION) },
+                    onSaveSync = { serverUrl, username, password, wifiAutoSync ->
+                        onSaveWebDavSettings(
+                            serverUrl,
+                            username,
+                            password,
+                            webDavConfig.encryptionPassword,
+                            wifiAutoSync && webDavConfig.encryptionPassword.isNotEmpty()
+                        )
+                    }
+                )
+
+                SecuritySubMode.BACKUP -> BackupRestoreTabContent(
+                    backupFiles = backupFiles,
+                    backupFolderName = backupFolderName,
+                    hasEncryptionPassword = webDavConfig.encryptionPassword.isNotEmpty(),
+                    onOpenEncryptionSubTab = { onSelectSubMode(SecuritySubMode.ENCRYPTION) },
+                    onRefresh = onRefreshBackups,
+                    onChangeBackupFolder = onChangeBackupFolder,
+                    onSelectBackup = onSelectBackup
+                )
+
+                SecuritySubMode.ENCRYPTION -> SecurityEncryptionSubTabContent(
+                    webDavConfig = webDavConfig,
+                    onSaveEncryptionPassword = { finalEncryptionPassword ->
+                        onSaveWebDavSettings(
+                            webDavConfig.serverUrl,
+                            webDavConfig.username,
+                            webDavConfig.password,
+                            finalEncryptionPassword,
+                            webDavConfig.wifiAutoSyncEnabled && finalEncryptionPassword.isNotEmpty()
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecuritySyncSubTabContent(
+    webDavConfig: WebDavBackupManager.WebDavConfig,
+    onOpenEncryptionSubTab: () -> Unit,
+    onSaveSync: (
+        serverUrl: String,
+        username: String,
+        password: String,
+        wifiAutoSyncEnabled: Boolean
     ) -> Unit
 ) {
     val context = LocalContext.current
+    val hasSavedWebDavPassword = webDavConfig.password.isNotEmpty()
+    val hasSavedEncryptionPassword = webDavConfig.encryptionPassword.isNotEmpty()
+    val passwordKeyboardOptions = remember {
+        KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            autoCorrectEnabled = false
+        )
+    }
+
     var serverUrlInput by remember(webDavConfig) { mutableStateOf(webDavConfig.serverUrl) }
     var usernameInput by remember(webDavConfig) { mutableStateOf(webDavConfig.username) }
-    var passwordInput by remember(webDavConfig) { mutableStateOf(webDavConfig.password) }
-    var passwordVisible by remember { mutableStateOf(false) }
-    var encryptionPasswordInput by remember(webDavConfig) {
-        mutableStateOf(webDavConfig.encryptionPassword)
-    }
-    var encryptionPasswordVisible by remember { mutableStateOf(false) }
-    var confirmEncryptionPasswordInput by remember(webDavConfig) {
-        mutableStateOf(webDavConfig.encryptionPassword)
-    }
-    var confirmEncryptionPasswordVisible by remember { mutableStateOf(false) }
-    var encryptionPasswordMismatchError by remember { mutableStateOf(false) }
-    var serverUrlInvalidError by remember { mutableStateOf(false) }
+    // 出于安全考虑，已保存的应用密码绝不回填明文到输入框中；
+    // 仅在用户输入新密码的当下允许临时切换“显示/隐藏”核对，保存后立即清空界面输入态。
+    var passwordInput by remember(webDavConfig) { mutableStateOf("") }
+    var clearSavedWebDavPassword by remember(webDavConfig) { mutableStateOf(false) }
+    var passwordVisible by remember(webDavConfig) { mutableStateOf(false) }
+    var serverUrlInvalidError by remember(webDavConfig) { mutableStateOf(false) }
     var wifiAutoSyncInput by remember(webDavConfig) {
         mutableStateOf(webDavConfig.wifiAutoSyncEnabled)
     }
@@ -1107,10 +1247,6 @@ private fun SyncSettingsTabContent(
     val isServerUrlUnsafe = serverUrlInput.isNotBlank() &&
         !WebDavBackupManager.isAllowedServerUrl(serverUrlInput)
     val showServerUrlError = serverUrlInvalidError || isServerUrlUnsafe
-    val isEncryptionPasswordMismatch = encryptionPasswordInput.isNotEmpty() &&
-        encryptionPasswordInput != confirmEncryptionPasswordInput
-    val showMismatchError = encryptionPasswordMismatchError ||
-        (confirmEncryptionPasswordInput.isNotEmpty() && isEncryptionPasswordMismatch)
 
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1131,7 +1267,7 @@ private fun SyncSettingsTabContent(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "WebDAV 同步备份",
+                    text = "WebDAV 云端同步",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = contentColor
@@ -1167,8 +1303,24 @@ private fun SyncSettingsTabContent(
                 )
                 SmartOutlinedTextField(
                     value = passwordInput,
-                    onValueChange = { passwordInput = it },
-                    label = { Text("应用密码（留空则不上传）", style = MaterialTheme.typography.labelMedium) },
+                    onValueChange = {
+                        passwordInput = it
+                        if (it.isNotEmpty()) {
+                            clearSavedWebDavPassword = false
+                        } else {
+                            passwordVisible = false
+                        }
+                    },
+                    label = {
+                        Text(
+                            text = if (hasSavedWebDavPassword && !clearSavedWebDavPassword) {
+                                "新应用密码（已保存，留空保持不变）"
+                            } else {
+                                "应用密码（留空则不上传）"
+                            },
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    },
                     textStyle = fieldTextStyle,
                     shape = fieldShape,
                     singleLine = true,
@@ -1177,126 +1329,61 @@ private fun SyncSettingsTabContent(
                     } else {
                         PasswordVisualTransformation()
                     },
-                    trailingIcon = {
-                        TextButton(
-                            onClick = { passwordVisible = !passwordVisible },
-                            modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) {
-                            Text(
-                                text = if (passwordVisible) "隐藏" else "显示",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = contentColor
-                            )
+                    keyboardOptions = passwordKeyboardOptions,
+                    trailingIcon = when {
+                        passwordInput.isNotEmpty() -> {
+                            {
+                                TextButton(
+                                    onClick = { passwordVisible = !passwordVisible },
+                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = if (passwordVisible) "隐藏" else "显示",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = contentColor
+                                    )
+                                }
+                            }
                         }
+                        hasSavedWebDavPassword && !clearSavedWebDavPassword -> {
+                            {
+                                TextButton(
+                                    onClick = { clearSavedWebDavPassword = true },
+                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = "清除",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = mutedText
+                                    )
+                                }
+                            }
+                        }
+                        hasSavedWebDavPassword && clearSavedWebDavPassword -> {
+                            {
+                                TextButton(
+                                    onClick = { clearSavedWebDavPassword = false },
+                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = "撤销",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = contentColor
+                                    )
+                                }
+                            }
+                        }
+                        else -> null
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
-            }
-
-            HorizontalDivider(color = hairlineBorder)
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "加密备份",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = contentColor
-                )
-                SmartOutlinedTextField(
-                    value = encryptionPasswordInput,
-                    onValueChange = {
-                        encryptionPasswordInput = it
-                        if (it.isEmpty()) {
-                            confirmEncryptionPasswordInput = ""
-                            wifiAutoSyncInput = false
-                        }
-                        encryptionPasswordMismatchError = false
-                    },
-                    label = { Text("加密密码（留空则不加密）", style = MaterialTheme.typography.labelMedium) },
-                    textStyle = fieldTextStyle,
-                    shape = fieldShape,
-                    singleLine = true,
-                    visualTransformation = if (encryptionPasswordVisible) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        TextButton(
-                            onClick = { encryptionPasswordVisible = !encryptionPasswordVisible },
-                            modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) {
-                            Text(
-                                text = if (encryptionPasswordVisible) "隐藏" else "显示",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = contentColor
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (encryptionPasswordInput.isNotEmpty()) {
-                    val pwd = encryptionPasswordInput
-                    val charClasses = listOf(
-                        pwd.any { it in 'a'..'z' },
-                        pwd.any { it in 'A'..'Z' },
-                        pwd.any { it.isDigit() },
-                        pwd.any { !it.isLetterOrDigit() || it.code > 127 }
-                    ).count { it }
-                    val (strengthHint, isWeak) = when {
-                        pwd.length < 8 || (pwd.length < 10 && charClasses <= 1) ->
-                            "密码强度：弱（建议至少 10 位以上并混合字符，Argon2id 加密）" to true
-                        (pwd.length >= 12 && charClasses >= 2) || pwd.length >= 16 ->
-                            "密码强度：强（Argon2id + AES-256-GCM 加密）" to false
-                        else ->
-                            "密码强度：中（建议 12 位以上以提升离线抗破解强度）" to false
-                    }
+                if (hasSavedWebDavPassword && clearSavedWebDavPassword && passwordInput.isEmpty()) {
                     Text(
-                        text = strengthHint,
+                        text = "点击保存后将清除应用密码并停止云端上传",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isWeak) MaterialTheme.colorScheme.error else mutedText
-                    )
-                }
-                SmartOutlinedTextField(
-                    value = confirmEncryptionPasswordInput,
-                    onValueChange = {
-                        confirmEncryptionPasswordInput = it
-                        encryptionPasswordMismatchError = false
-                    },
-                    label = { Text("确认加密密码", style = MaterialTheme.typography.labelMedium) },
-                    textStyle = fieldTextStyle,
-                    shape = fieldShape,
-                    singleLine = true,
-                    isError = showMismatchError,
-                    visualTransformation = if (confirmEncryptionPasswordVisible) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        TextButton(
-                            onClick = { confirmEncryptionPasswordVisible = !confirmEncryptionPasswordVisible },
-                            modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) {
-                            Text(
-                                text = if (confirmEncryptionPasswordVisible) "隐藏" else "显示",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = contentColor
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (showMismatchError) {
-                    Text(
-                        text = "两次输入的加密密码不一致",
-                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
@@ -1306,9 +1393,173 @@ private fun SyncSettingsTabContent(
 
             Column(
                 modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val canEnableWifiSync = hasSavedEncryptionPassword
+                val effectiveWifiSyncChecked = wifiAutoSyncInput && canEnableWifiSync
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "局域网自动同步",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor
+                    )
+                    if (!canEnableWifiSync) {
+                        Text(
+                            text = "去「加密」设密码",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = contentColor.copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable(onClick = onOpenEncryptionSubTab)
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = canEnableWifiSync) {
+                            wifiAutoSyncInput = !effectiveWifiSyncChecked
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = effectiveWifiSyncChecked,
+                        onCheckedChange = { checked -> wifiAutoSyncInput = checked },
+                        enabled = canEnableWifiSync,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "同一 Wi-Fi 下同时打开时同步",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = contentColor.copy(alpha = if (canEnableWifiSync) 1f else 0.45f)
+                    )
+                }
+                Text(
+                    text = if (canEnableWifiSync) {
+                        "复用「加密」页的数据加密密码，两台设备密码一致时自动加密同步笔记与设置"
+                    } else {
+                        "需先在「加密」页设置数据加密密码，两台设备密码一致即可自动同步"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 16.sp,
+                    color = mutedText
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        HorizontalDivider(color = hairlineBorder)
+        Spacer(modifier = Modifier.height(10.dp))
+
+        val isEInkSync = LocalIsEInkTheme.current
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isEInkSync) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
+                .then(
+                    if (isEInkSync) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                .clickable {
+                    if (isServerUrlUnsafe) {
+                        serverUrlInvalidError = true
+                        return@clickable
+                    }
+                    val finalWebDavPassword = when {
+                        passwordInput.isNotEmpty() -> passwordInput
+                        hasSavedWebDavPassword && !clearSavedWebDavPassword -> webDavConfig.password
+                        else -> ""
+                    }
+                    onSaveSync(
+                        serverUrlInput,
+                        usernameInput,
+                        finalWebDavPassword,
+                        wifiAutoSyncInput && hasSavedEncryptionPassword
+                    )
+                    passwordInput = ""
+                    passwordVisible = false
+                    clearSavedWebDavPassword = false
+                    Toast.makeText(context, "同步设置已保存", Toast.LENGTH_SHORT).show()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "保存同步设置",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isEInkSync) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (isEInkSync) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
+            )
+        }
+    }
+}
+
+@Composable
+private fun SecurityEncryptionSubTabContent(
+    webDavConfig: WebDavBackupManager.WebDavConfig,
+    onSaveEncryptionPassword: (finalEncryptionPassword: String) -> Unit
+) {
+    val context = LocalContext.current
+    val isEInkTheme = LocalIsEInkTheme.current
+    val hasSavedEncryptionPassword = webDavConfig.encryptionPassword.isNotEmpty()
+    val passwordKeyboardOptions = remember {
+        KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            autoCorrectEnabled = false
+        )
+    }
+
+    // 出于安全考虑，已保存的加密密码绝不回填明文到输入框中；
+    // 仅在用户输入新密码的当下允许临时切换“显示/隐藏”核对，保存后立即清空界面输入态。
+    var encryptionPasswordInput by remember(webDavConfig) { mutableStateOf("") }
+    var clearSavedEncryptionPassword by remember(webDavConfig) { mutableStateOf(false) }
+    var encryptionPasswordVisible by remember(webDavConfig) { mutableStateOf(false) }
+    var confirmEncryptionPasswordInput by remember(webDavConfig) { mutableStateOf("") }
+    var confirmEncryptionPasswordVisible by remember(webDavConfig) { mutableStateOf(false) }
+    var encryptionPasswordMismatchError by remember(webDavConfig) { mutableStateOf(false) }
+
+    val isEncryptionPasswordMismatch = encryptionPasswordInput.isNotEmpty() &&
+        encryptionPasswordInput != confirmEncryptionPasswordInput
+    val showMismatchError = encryptionPasswordMismatchError ||
+        (confirmEncryptionPasswordInput.isNotEmpty() && isEncryptionPasswordMismatch)
+    val hasPendingPasswordChange = encryptionPasswordInput.isNotEmpty() ||
+        (hasSavedEncryptionPassword && clearSavedEncryptionPassword)
+
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+    val fieldTextStyle = MaterialTheme.typography.bodyMedium
+    val fieldShape = RoundedCornerShape(8.dp)
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val isEInkLock = LocalIsEInkTheme.current
                 val canAuthDevice = remember(context) { AppLockManager.canAuthenticate(context) }
                 var appLockEnabled by remember { mutableStateOf(AppLockManager.isAppLockEnabled(context)) }
                 var gracePeriodMs by remember { mutableStateOf(AppLockManager.getGracePeriodMs(context)) }
@@ -1352,7 +1603,7 @@ private fun SyncSettingsTabContent(
                 }
 
                 Text(
-                    text = "本地安全",
+                    text = "本地数据库与应用锁",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = contentColor
@@ -1413,12 +1664,12 @@ private fun SyncSettingsTabContent(
                                     .background(
                                         when {
                                             !selected -> Color.Transparent
-                                            isEInkLock -> MaterialTheme.colorScheme.surface
+                                            isEInkTheme -> MaterialTheme.colorScheme.surface
                                             else -> MaterialTheme.colorScheme.surfaceContainerHighest
                                         }
                                     )
                                     .then(
-                                        if (selected && isEInkLock) {
+                                        if (selected && isEInkTheme) {
                                             Modifier.border(
                                                 width = 1.2.dp,
                                                 color = MaterialTheme.colorScheme.outline,
@@ -1440,7 +1691,7 @@ private fun SyncSettingsTabContent(
                                     maxLines = 1,
                                     softWrap = false,
                                     fontWeight = when {
-                                        selected && isEInkLock -> FontWeight.Bold
+                                        selected && isEInkTheme -> FontWeight.Bold
                                         selected -> FontWeight.SemiBold
                                         else -> FontWeight.Normal
                                     },
@@ -1453,7 +1704,7 @@ private fun SyncSettingsTabContent(
 
                 Text(
                     text = if (canAuthDevice) {
-                        "默认关闭；开启后离开超过宽限时间需验证解锁，并自动隐藏锁屏闹钟正文与最近任务预览"
+                        "默认关闭，开关即时生效；开启后离开超过宽限时间需验证解锁，并隐藏锁屏闹钟正文与最近任务预览"
                     } else {
                         "当前设备未检测到指纹或系统锁屏密码，已自动保持本地数据库透明硬件加密"
                     },
@@ -1467,49 +1718,184 @@ private fun SyncSettingsTabContent(
 
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val canEnableWifiSync = encryptionPasswordInput.isNotEmpty()
-                val effectiveWifiSyncChecked = wifiAutoSyncInput && canEnableWifiSync
-                Text(
-                    text = "局域网自动同步",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = contentColor
-                )
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 34.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = canEnableWifiSync) {
-                            wifiAutoSyncInput = !effectiveWifiSyncChecked
-                        },
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Checkbox(
-                        checked = effectiveWifiSyncChecked,
-                        onCheckedChange = { checked -> wifiAutoSyncInput = checked },
-                        enabled = canEnableWifiSync,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "同一 Wi-Fi 下同时打开时同步",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = contentColor.copy(alpha = if (canEnableWifiSync) 1f else 0.45f)
+                        text = "同步与备份加密密码",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor
                     )
+                    if (hasSavedEncryptionPassword && encryptionPasswordInput.isEmpty()) {
+                        if (!clearSavedEncryptionPassword) {
+                            Text(
+                                text = "清除密码",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = mutedText,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        clearSavedEncryptionPassword = true
+                                        encryptionPasswordMismatchError = false
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        } else {
+                            Text(
+                                text = "撤销清除",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = contentColor,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        clearSavedEncryptionPassword = false
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
                 Text(
-                    text = if (canEnableWifiSync) {
-                        "复用上方加密密码，两台设备密码一致时自动加密同步笔记与设置"
-                    } else {
-                        "需先在上方设置加密密码，两台设备密码一致即可自动同步笔记与设置"
-                    },
+                    text = "同时用于本地备份文件、WebDAV 云端备份及局域网自动同步加密（Argon2id + AES-256-GCM）",
                     style = MaterialTheme.typography.bodySmall,
                     lineHeight = 16.sp,
                     color = mutedText
                 )
+                if (hasSavedEncryptionPassword && encryptionPasswordInput.isEmpty()) {
+                    Text(
+                        text = if (clearSavedEncryptionPassword) {
+                            "点击保存后将清除加密密码（关闭备份加密与局域网自动同步）"
+                        } else {
+                            "已设置加密密码（不回显明文；下方留空则保持不变）"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (clearSavedEncryptionPassword) MaterialTheme.colorScheme.error else mutedText
+                    )
+                }
+                SmartOutlinedTextField(
+                    value = encryptionPasswordInput,
+                    onValueChange = {
+                        encryptionPasswordInput = it
+                        if (it.isNotEmpty()) {
+                            clearSavedEncryptionPassword = false
+                        } else {
+                            confirmEncryptionPasswordInput = ""
+                            encryptionPasswordVisible = false
+                            confirmEncryptionPasswordVisible = false
+                        }
+                        encryptionPasswordMismatchError = false
+                    },
+                    label = {
+                        Text(
+                            text = if (hasSavedEncryptionPassword && !clearSavedEncryptionPassword) {
+                                "新加密密码（留空保持不变）"
+                            } else {
+                                "加密密码（留空则不加密）"
+                            },
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    },
+                    textStyle = fieldTextStyle,
+                    shape = fieldShape,
+                    singleLine = true,
+                    visualTransformation = if (encryptionPasswordVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = passwordKeyboardOptions,
+                    trailingIcon = if (encryptionPasswordInput.isNotEmpty()) {
+                        {
+                            TextButton(
+                                onClick = { encryptionPasswordVisible = !encryptionPasswordVisible },
+                                modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text(
+                                    text = if (encryptionPasswordVisible) "隐藏" else "显示",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = contentColor
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (encryptionPasswordInput.isNotEmpty()) {
+                    val pwd = encryptionPasswordInput
+                    val charClasses = listOf(
+                        pwd.any { it in 'a'..'z' },
+                        pwd.any { it in 'A'..'Z' },
+                        pwd.any { it.isDigit() },
+                        pwd.any { !it.isLetterOrDigit() || it.code > 127 }
+                    ).count { it }
+                    val (strengthHint, isWeak) = when {
+                        pwd.length < 8 || (pwd.length < 10 && charClasses <= 1) ->
+                            "密码强度：弱（建议至少 10 位以上并混合字符，Argon2id 加密）" to true
+                        (pwd.length >= 12 && charClasses >= 2) || pwd.length >= 16 ->
+                            "密码强度：强（Argon2id + AES-256-GCM 加密）" to false
+                        else ->
+                            "密码强度：中（建议 12 位以上以提升离线抗破解强度）" to false
+                    }
+                    Text(
+                        text = strengthHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isWeak) MaterialTheme.colorScheme.error else mutedText
+                    )
+                    SmartOutlinedTextField(
+                        value = confirmEncryptionPasswordInput,
+                        onValueChange = {
+                            confirmEncryptionPasswordInput = it
+                            if (it.isEmpty()) {
+                                confirmEncryptionPasswordVisible = false
+                            }
+                            encryptionPasswordMismatchError = false
+                        },
+                        label = { Text("确认新加密密码", style = MaterialTheme.typography.labelMedium) },
+                        textStyle = fieldTextStyle,
+                        shape = fieldShape,
+                        singleLine = true,
+                        isError = showMismatchError,
+                        visualTransformation = if (confirmEncryptionPasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        keyboardOptions = passwordKeyboardOptions,
+                        trailingIcon = if (confirmEncryptionPasswordInput.isNotEmpty()) {
+                            {
+                                TextButton(
+                                    onClick = { confirmEncryptionPasswordVisible = !confirmEncryptionPasswordVisible },
+                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = if (confirmEncryptionPasswordVisible) "隐藏" else "显示",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = contentColor
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (showMismatchError) {
+                    Text(
+                        text = "两次输入的加密密码不一致",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
         }
 
@@ -1517,15 +1903,14 @@ private fun SyncSettingsTabContent(
         HorizontalDivider(color = hairlineBorder)
         Spacer(modifier = Modifier.height(10.dp))
 
-        val isEInkSync = LocalIsEInkTheme.current
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(42.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (isEInkSync) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
+                .background(if (isEInkTheme) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
                 .then(
-                    if (isEInkSync) {
+                    if (isEInkTheme) {
                         Modifier.border(
                             width = 1.5.dp,
                             color = MaterialTheme.colorScheme.outline,
@@ -1536,30 +1921,47 @@ private fun SyncSettingsTabContent(
                     }
                 )
                 .clickable {
-                    if (isServerUrlUnsafe) {
-                        serverUrlInvalidError = true
-                        return@clickable
-                    }
                     if (isEncryptionPasswordMismatch) {
                         encryptionPasswordMismatchError = true
                         return@clickable
                     }
-                    onSave(
-                        serverUrlInput,
-                        usernameInput,
-                        passwordInput,
-                        encryptionPasswordInput,
-                        wifiAutoSyncInput && encryptionPasswordInput.isNotEmpty()
-                    )
-                    Toast.makeText(context, "同步设置已保存", Toast.LENGTH_SHORT).show()
+                    if (!hasPendingPasswordChange) {
+                        Toast.makeText(
+                            context,
+                            if (hasSavedEncryptionPassword) "加密密码未更改" else "未设置加密密码",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@clickable
+                    }
+                    val finalEncryptionPassword = when {
+                        encryptionPasswordInput.isNotEmpty() -> encryptionPasswordInput
+                        hasSavedEncryptionPassword && !clearSavedEncryptionPassword -> webDavConfig.encryptionPassword
+                        else -> ""
+                    }
+                    onSaveEncryptionPassword(finalEncryptionPassword)
+                    // 保存后立即清空界面密码输入态，确保不残留任何明文回显
+                    encryptionPasswordInput = ""
+                    encryptionPasswordVisible = false
+                    confirmEncryptionPasswordInput = ""
+                    confirmEncryptionPasswordVisible = false
+                    clearSavedEncryptionPassword = false
+                    Toast.makeText(
+                        context,
+                        if (finalEncryptionPassword.isNotEmpty()) "加密密码已保存" else "已清除加密密码",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 },
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "保存同步设置",
+                text = if (clearSavedEncryptionPassword && encryptionPasswordInput.isEmpty()) {
+                    "确认清除加密密码"
+                } else {
+                    "保存加密密码"
+                },
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (isEInkSync) FontWeight.Bold else FontWeight.SemiBold,
-                color = if (isEInkSync) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
+                fontWeight = if (isEInkTheme) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (isEInkTheme) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
             )
         }
     }
@@ -1569,6 +1971,8 @@ private fun SyncSettingsTabContent(
 private fun BackupRestoreTabContent(
     backupFiles: List<BackupManager.BackupFile>,
     backupFolderName: String?,
+    hasEncryptionPassword: Boolean,
+    onOpenEncryptionSubTab: () -> Unit,
     onRefresh: () -> Unit,
     onChangeBackupFolder: () -> Unit,
     onSelectBackup: (BackupManager.BackupFile) -> Unit
@@ -1619,6 +2023,39 @@ private fun BackupRestoreTabContent(
                     color = contentColor.copy(alpha = 0.85f)
                 )
             }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, hairlineBorder, RoundedCornerShape(9.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (hasEncryptionPassword) {
+                    "备份加密：已开启（Argon2id）"
+                } else {
+                    "备份加密：未开启（明文备份）"
+                },
+                fontSize = 12.sp,
+                color = mutedText,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (hasEncryptionPassword) "管理" else "去设置",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = contentColor.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onOpenEncryptionSubTab)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -1705,6 +2142,92 @@ private fun BackupRestoreTabContent(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolsTabContent(
+    subMode: ToolsSubMode,
+    onSelectSubMode: (ToolsSubMode) -> Unit,
+    memoryCurveConfig: MemoryCurveConfig,
+    onSaveMemoryCurveConfig: (MemoryCurveConfig) -> Unit
+) {
+    val isEInkTheme = LocalIsEInkTheme.current
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 顶部二级分段切换：记忆 / 词典
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, hairlineBorder, RoundedCornerShape(9.dp))
+                .padding(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ToolsSubMode.entries.forEach { mode ->
+                val selected = subMode == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(31.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            when {
+                                !selected -> Color.Transparent
+                                isEInkTheme -> MaterialTheme.colorScheme.surface
+                                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        )
+                        .then(
+                            if (selected && isEInkTheme) {
+                                Modifier.border(
+                                    width = 1.2.dp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    shape = RoundedCornerShape(7.dp)
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable { onSelectSubMode(mode) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.label,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = when {
+                            selected && isEInkTheme -> FontWeight.Bold
+                            selected -> FontWeight.SemiBold
+                            else -> FontWeight.Normal
+                        },
+                        color = if (selected) contentColor else mutedText
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            when (subMode) {
+                ToolsSubMode.MEMORY -> MemoryCurveTabContent(
+                    initialConfig = memoryCurveConfig,
+                    onSave = onSaveMemoryCurveConfig
+                )
+
+                ToolsSubMode.DICTIONARY -> DictionarySettingsTabContent()
             }
         }
     }

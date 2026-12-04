@@ -1,5 +1,6 @@
 package com.feiji.bulletnotes.ui
 
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -19,6 +20,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
@@ -209,11 +211,13 @@ fun SmartOutlinedTextField(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     label: (@Composable () -> Unit)? = null,
+    placeholder: (@Composable () -> Unit)? = null,
     textStyle: TextStyle = LocalTextStyle.current,
     shape: Shape = OutlinedTextFieldDefaults.shape,
     singleLine: Boolean = false,
     isError: Boolean = false,
     visualTransformation: VisualTransformation = VisualTransformation.None,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     trailingIcon: (@Composable () -> Unit)? = null
 ) {
     var fieldValue by remember {
@@ -223,7 +227,9 @@ fun SmartOutlinedTextField(
         fieldValue = TextFieldValue(value, TextRange(value.length))
     }
     val smartSelection = remember { SmartSelectionController() }
-    val enableSmart = visualTransformation == VisualTransformation.None
+    val isPasswordKeyboard = keyboardOptions.keyboardType == KeyboardType.Password ||
+        keyboardOptions.keyboardType == KeyboardType.NumberPassword
+    val enableSmart = visualTransformation == VisualTransformation.None && !isPasswordKeyboard
 
     OutlinedTextField(
         value = fieldValue,
@@ -240,11 +246,13 @@ fun SmartOutlinedTextField(
             }
         },
         label = label,
+        placeholder = placeholder,
         textStyle = textStyle,
         shape = shape,
         singleLine = singleLine,
         isError = isError,
         visualTransformation = visualTransformation,
+        keyboardOptions = keyboardOptions,
         trailingIcon = trailingIcon,
         modifier = modifier.then(
             if (enableSmart) {

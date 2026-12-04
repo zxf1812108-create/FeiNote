@@ -132,6 +132,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -1653,7 +1654,10 @@ fun BulletNotesScreen(
                     )
                     SmartOutlinedTextField(
                         value = decryptPasswordInput,
-                        onValueChange = { decryptPasswordInput = it },
+                        onValueChange = {
+                            decryptPasswordInput = it
+                            if (it.isEmpty()) decryptPasswordVisible = false
+                        },
                         label = { Text("加密密码") },
                         singleLine = true,
                         isError = pending.wrongPassword,
@@ -1662,17 +1666,25 @@ fun BulletNotesScreen(
                         } else {
                             PasswordVisualTransformation()
                         },
-                        trailingIcon = {
-                            TextButton(
-                                onClick = { decryptPasswordVisible = !decryptPasswordVisible },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text(
-                                    text = if (decryptPasswordVisible) "隐藏" else "显示",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        trailingIcon = if (decryptPasswordInput.isNotEmpty()) {
+                            {
+                                TextButton(
+                                    onClick = { decryptPasswordVisible = !decryptPasswordVisible },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = if (decryptPasswordVisible) "隐藏" else "显示",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
+                        } else {
+                            null
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
