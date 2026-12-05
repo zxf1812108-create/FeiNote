@@ -3703,8 +3703,8 @@ private fun DateNavFooter(
                             Modifier
                         }
                     )
-                    .padding(start = 18.dp, bottom = 22.dp),
-                contentAlignment = Alignment.BottomStart
+                    .padding(bottom = 22.dp),
+                contentAlignment = Alignment.BottomCenter
             ) {
                 if (canNavigateDate) {
                     DateNavChevron(
@@ -3736,8 +3736,8 @@ private fun DateNavFooter(
                             Modifier
                         }
                     )
-                    .padding(end = 18.dp, bottom = 22.dp),
-                contentAlignment = Alignment.BottomEnd
+                    .padding(bottom = 22.dp),
+                contentAlignment = Alignment.BottomCenter
             ) {
                 if (canNavigateDate) {
                     DateNavChevron(
@@ -3755,13 +3755,13 @@ private fun DateNavChevron(
     pointingRight: Boolean,
     color: Color
 ) {
-    Canvas(modifier = Modifier.size(16.dp)) {
-        val strokeWidth = 1.5.dp.toPx()
+    Canvas(modifier = Modifier.size(24.dp)) {
+        val strokeWidth = 2.dp.toPx()
         val midY = size.height / 2f
-        val topY = size.height * 0.22f
-        val bottomY = size.height * 0.78f
-        val leftX = size.width * 0.34f
-        val rightX = size.width * 0.66f
+        val topY = size.height * 0.18f
+        val bottomY = size.height * 0.82f
+        val leftX = size.width * 0.32f
+        val rightX = size.width * 0.68f
         val path = Path().apply {
             if (pointingRight) {
                 moveTo(leftX, topY)
