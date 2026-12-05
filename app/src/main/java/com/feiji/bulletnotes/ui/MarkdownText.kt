@@ -690,6 +690,7 @@ private fun FormattedTruncatedText(
             text = plan.displayText,
             style = textStyle,
             maxLines = maxLines,
+            softWrap = maxLines > 1,
             overflow = TextOverflow.Clip,
             modifier = Modifier
                 .fillMaxWidth()
@@ -774,6 +775,88 @@ private fun FormattedTruncatedText(
     }
 }
 
+private fun hasNonBlankAfterOffset(text: CharSequence, startIndex: Int): Boolean {
+    if (startIndex >= text.length) return false
+    for (i in startIndex until text.length) {
+        if (!text[i].isWhitespace()) return true
+    }
+    return false
+}
+
+/**
+ * 在无折行（softWrap = false, maxWidth = Infinity）单行排版上二分查找最大可容纳前缀字符数，
+ * 彻底避开 StaticLayout 在 TextOverflow.Clip 下按标点/空格提前折行或把整段推到不可见行的问题。
+ */
+private fun findExactSingleLineCutLength(
+    lineText: AnnotatedString,
+    unboundedLineLayout: TextLayoutResult,
+    ellipsisAnnotated: AnnotatedString,
+    ellipsisWidthPx: Float,
+    textStyle: TextStyle,
+    maxWidthPx: Float,
+    textMeasurer: TextMeasurer
+): Int {
+    if (lineText.isEmpty()) return 0
+    val targetWidth = (maxWidthPx - ellipsisWidthPx - 1.5f).coerceAtLeast(0f)
+    if (targetWidth <= 0f) return 0
+
+    var low = 0
+    var high = lineText.length
+    var best = 0
+    while (low <= high) {
+        var mid = (low + high) ushr 1
+        if (mid in 1 until lineText.length && Character.isLowSurrogate(lineText[mid])) {
+            mid--
+        }
+        val rightX = if (mid == 0) {
+            0f
+        } else {
+            unboundedLineLayout.getHorizontalPosition(mid, usePrimaryDirection = true)
+        }
+        if (rightX <= targetWidth) {
+            best = mid
+            low = mid + 1
+            if (low < lineText.length && Character.isLowSurrogate(lineText[low])) {
+                low++
+            }
+        } else {
+            high = mid - 1
+            if (high > 0 && high < lineText.length && Character.isLowSurrogate(lineText[high])) {
+                high--
+            }
+        }
+    }
+
+    var cut = best.coerceIn(0, lineText.length)
+    while (cut > 0) {
+        if (cut < lineText.length && Character.isLowSurrogate(lineText[cut])) {
+            cut--
+            continue
+        }
+        val candidate = buildAnnotatedString {
+            append(lineText.subSequence(0, cut))
+            append(ellipsisAnnotated)
+        }
+        val measured = textMeasurer.measure(
+            text = candidate,
+            style = textStyle,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            constraints = Constraints(maxWidth = Constraints.Infinity)
+        )
+        if (measured.lineCount > 0 && measured.getLineRight(0) <= maxWidthPx - 0.5f) {
+            break
+        }
+        cut--
+    }
+
+    while (cut > 1 && lineText[cut - 1] == ' ') {
+        cut--
+    }
+    return cut
+}
+
 private fun computeTruncatedDisplayPlan(
     sourceIsBlank: Boolean,
     emptyPlaceholder: String,
@@ -795,92 +878,12 @@ private fun computeTruncatedDisplayPlan(
             showDownArrow = false
         )
     }
-    if (maxWidthPx <= 0 || sourceAnnotated.isEmpty()) {
+    if (maxWidthPx <= 0 || maxWidthPx == Constraints.Infinity || sourceAnnotated.isEmpty()) {
         return TruncatedDisplayPlan(
             displayText = sourceAnnotated,
             maxValidTransformedOffset = sourceAnnotated.length,
             isTruncated = false,
             showDownArrow = false
-        )
-    }
-
-    val fullLayout = textMeasurer.measure(
-        text = sourceAnnotated,
-        style = textStyle,
-        maxLines = maxLines,
-        overflow = TextOverflow.Clip,
-        constraints = Constraints(maxWidth = maxWidthPx)
-    )
-    if (fullLayout.lineCount <= 0) {
-        return TruncatedDisplayPlan(
-            displayText = sourceAnnotated,
-            maxValidTransformedOffset = sourceAnnotated.length,
-            isTruncated = false,
-            showDownArrow = false
-        )
-    }
-
-    val lastLine = fullLayout.lineCount - 1
-    val lastLineStart = fullLayout.getLineStart(lastLine)
-    val lastLineEndRaw = fullLayout.getLineEnd(lastLine, visibleEnd = false)
-    val lastLineEndVisible = fullLayout.getLineEnd(lastLine, visibleEnd = true)
-
-    val endedAtHardBreak =
-        (lastLineEndRaw > lastLineStart && sourceAnnotated[lastLineEndRaw - 1] == '\n') ||
-            (lastLineEndRaw < sourceAnnotated.length && sourceAnnotated[lastLineEndRaw] == '\n')
-
-    val hasNonBlankAfterInSource = if (lastLineEndRaw < sourceAnnotated.length) {
-        var found = false
-        for (i in lastLineEndRaw until sourceAnnotated.length) {
-            if (!sourceAnnotated[i].isWhitespace()) {
-                found = true
-                break
-            }
-        }
-        found
-    } else {
-        false
-    }
-
-    val horizontalOverflowOnLastLine =
-        fullLayout.didOverflowWidth ||
-            fullLayout.getLineRight(lastLine) > maxWidthPx + 0.5f ||
-            (lastLineEndRaw < sourceAnnotated.length && !endedAtHardBreak)
-
-    val hasMoreParagraphs =
-        hasTrailingNonBlankOutsideSource || (endedAtHardBreak && hasNonBlankAfterInSource)
-
-    var needsEllipsis = horizontalOverflowOnLastLine
-    var showDownArrow = false
-
-    if (!needsEllipsis && hasMoreParagraphs) {
-        val lastLineLeft = fullLayout.getLineLeft(lastLine)
-        val lastLineRight = fullLayout.getLineRight(lastLine)
-        val requiredRight = if (lastLineRight <= lastLineLeft + 1f) {
-            lastLineLeft + arrowWidthPx
-        } else {
-            lastLineRight + arrowGapPx + arrowWidthPx
-        }
-        if (requiredRight <= maxWidthPx + 0.5f) {
-            showDownArrow = true
-        } else {
-            // 临界宽度兜底：文本本身虽勉强放得下，但拼上 ↓ 会溢出，统一平滑退化为淡化省略号。
-            needsEllipsis = true
-        }
-    }
-
-    if (!needsEllipsis) {
-        val displaySlice = if (lastLineEndVisible < sourceAnnotated.length && endedAtHardBreak) {
-            // 多行预览在硬换行处结束且后面还有后续段落（或空行）时，仅保留当前可见行文本，避免多余换行触发溢出。
-            sourceAnnotated.subSequence(0, lastLineEndVisible)
-        } else {
-            sourceAnnotated
-        }
-        return TruncatedDisplayPlan(
-            displayText = displaySlice,
-            maxValidTransformedOffset = displaySlice.length,
-            isTruncated = false,
-            showDownArrow = showDownArrow
         )
     }
 
@@ -895,63 +898,229 @@ private fun computeTruncatedDisplayPlan(
     val ellipsisWidthPx = textMeasurer.measure(
         text = ellipsisAnnotated,
         style = textStyle,
-        maxLines = 1
+        maxLines = 1,
+        softWrap = false
     ).size.width.toFloat()
 
-    val targetLastLineWidth = (maxWidthPx.toFloat() - ellipsisWidthPx - 1f).coerceAtLeast(0f)
-    val lineMidY = (fullLayout.getLineTop(lastLine) + fullLayout.getLineBottom(lastLine)) / 2f
-    var cutIndex = fullLayout.getOffsetForPosition(Offset(targetLastLineWidth, lineMidY))
-        .coerceIn(lastLineStart, lastLineEndVisible)
+    // 单行模式（主列表与搜索列表收起态）：全程基于无折行单行测量，逐字符精准填满行宽。
+    if (maxLines <= 1) {
+        val firstBreak = sourceAnnotated.indexOf('\n')
+        val lineSource = if (firstBreak >= 0) {
+            sourceAnnotated.subSequence(0, firstBreak)
+        } else {
+            sourceAnnotated
+        }
+        val hasMoreParagraphs =
+            hasTrailingNonBlankOutsideSource ||
+                (firstBreak >= 0 && hasNonBlankAfterOffset(sourceAnnotated, firstBreak + 1))
 
-    if (cutIndex in (lastLineStart + 1) until sourceAnnotated.length &&
-        Character.isLowSurrogate(sourceAnnotated[cutIndex])
-    ) {
-        cutIndex--
+        val unbounded = textMeasurer.measure(
+            text = lineSource,
+            style = textStyle,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            constraints = Constraints(maxWidth = Constraints.Infinity)
+        )
+        if (unbounded.lineCount <= 0) {
+            return TruncatedDisplayPlan(
+                displayText = lineSource,
+                maxValidTransformedOffset = lineSource.length,
+                isTruncated = false,
+                showDownArrow = false
+            )
+        }
+
+        val lineLeft = unbounded.getLineLeft(0)
+        val lineRight = unbounded.getLineRight(0)
+        val fitsWholeLine = lineRight <= maxWidthPx + 0.5f
+
+        if (fitsWholeLine) {
+            if (!hasMoreParagraphs) {
+                return TruncatedDisplayPlan(
+                    displayText = lineSource,
+                    maxValidTransformedOffset = lineSource.length,
+                    isTruncated = false,
+                    showDownArrow = false
+                )
+            }
+            val requiredRight = if (lineRight <= lineLeft + 1f) {
+                lineLeft + arrowWidthPx
+            } else {
+                lineRight + arrowGapPx + arrowWidthPx
+            }
+            if (requiredRight <= maxWidthPx + 0.5f) {
+                return TruncatedDisplayPlan(
+                    displayText = lineSource,
+                    maxValidTransformedOffset = lineSource.length,
+                    isTruncated = false,
+                    showDownArrow = true
+                )
+            }
+            // 临界宽度兜底：文本本身刚好放得下但拼上 ↓ 会溢出，退化为逐字符裁剪 + 淡化省略号。
+        }
+
+        val cutLen = findExactSingleLineCutLength(
+            lineText = lineSource,
+            unboundedLineLayout = unbounded,
+            ellipsisAnnotated = ellipsisAnnotated,
+            ellipsisWidthPx = ellipsisWidthPx,
+            textStyle = textStyle,
+            maxWidthPx = maxWidthPx.toFloat(),
+            textMeasurer = textMeasurer
+        )
+        val truncated = buildAnnotatedString {
+            append(lineSource.subSequence(0, cutLen))
+            append(ellipsisAnnotated)
+        }
+        return TruncatedDisplayPlan(
+            displayText = truncated,
+            maxValidTransformedOffset = cutLen,
+            isTruncated = true,
+            showDownArrow = false
+        )
     }
 
-    fun buildCandidate(endExclusive: Int): AnnotatedString = buildAnnotatedString {
-        append(sourceAnnotated.subSequence(0, endExclusive))
-        pushStyle(ellipsisSpan)
-        append("…")
-        pop()
+    // 多行预览模式（回收站 2 行 / 关键词联想卡片 3 行）：
+    // 先按 maxLines + 1 正常多行排版；若未超出 maxLines 直接展示；
+    // 若超出 maxLines，仅对最后可见行使用无折行单行测量精准逐字符裁剪或判定是否显示 ↓。
+    val probeLayout = textMeasurer.measure(
+        text = sourceAnnotated,
+        style = textStyle,
+        maxLines = maxLines + 1,
+        softWrap = true,
+        overflow = TextOverflow.Clip,
+        constraints = Constraints(maxWidth = maxWidthPx)
+    )
+    if (probeLayout.lineCount <= 0) {
+        return TruncatedDisplayPlan(
+            displayText = sourceAnnotated,
+            maxValidTransformedOffset = sourceAnnotated.length,
+            isTruncated = false,
+            showDownArrow = false
+        )
     }
 
-    var candidate = buildCandidate(cutIndex)
-    var safetySteps = 0
-    while (cutIndex > lastLineStart && safetySteps < 16) {
-        val checkLayout = textMeasurer.measure(
+    val fitsWithinMaxLines =
+        probeLayout.lineCount <= maxLines &&
+            !probeLayout.hasVisualOverflow &&
+            probeLayout.getLineEnd(probeLayout.lineCount - 1, visibleEnd = false) >= sourceAnnotated.length
+
+    if (fitsWithinMaxLines) {
+        if (!hasTrailingNonBlankOutsideSource) {
+            return TruncatedDisplayPlan(
+                displayText = sourceAnnotated,
+                maxValidTransformedOffset = sourceAnnotated.length,
+                isTruncated = false,
+                showDownArrow = false
+            )
+        }
+        val lastLine = probeLayout.lineCount - 1
+        val lineLeft = probeLayout.getLineLeft(lastLine)
+        val lineRight = probeLayout.getLineRight(lastLine)
+        val requiredRight = if (lineRight <= lineLeft + 1f) {
+            lineLeft + arrowWidthPx
+        } else {
+            lineRight + arrowGapPx + arrowWidthPx
+        }
+        if (requiredRight <= maxWidthPx + 0.5f) {
+            return TruncatedDisplayPlan(
+                displayText = sourceAnnotated,
+                maxValidTransformedOffset = sourceAnnotated.length,
+                isTruncated = false,
+                showDownArrow = true
+            )
+        }
+    }
+
+    val lastLineIndex = (maxLines - 1).coerceAtMost(probeLayout.lineCount - 1)
+    val lastLineStart = probeLayout.getLineStart(lastLineIndex)
+    val nextBreak = sourceAnnotated.indexOf('\n', startIndex = lastLineStart)
+    val paragraphEnd = if (nextBreak < 0) sourceAnnotated.length else nextBreak
+    val lastLineRemainder = sourceAnnotated.subSequence(lastLineStart, paragraphEnd)
+    val hasMoreAfterParagraph =
+        hasTrailingNonBlankOutsideSource ||
+            (nextBreak >= 0 && hasNonBlankAfterOffset(sourceAnnotated, nextBreak + 1))
+
+    val unboundedLastLine = textMeasurer.measure(
+        text = lastLineRemainder,
+        style = textStyle,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Clip,
+        constraints = Constraints(maxWidth = Constraints.Infinity)
+    )
+    val lastLineLeft = if (unboundedLastLine.lineCount > 0) unboundedLastLine.getLineLeft(0) else 0f
+    val lastLineRight = if (unboundedLastLine.lineCount > 0) unboundedLastLine.getLineRight(0) else 0f
+
+    if (lastLineRight <= maxWidthPx + 0.5f) {
+        val visibleSlice = sourceAnnotated.subSequence(0, paragraphEnd)
+        if (!hasMoreAfterParagraph) {
+            return TruncatedDisplayPlan(
+                displayText = visibleSlice,
+                maxValidTransformedOffset = visibleSlice.length,
+                isTruncated = false,
+                showDownArrow = false
+            )
+        }
+        val requiredRight = if (lastLineRight <= lastLineLeft + 1f) {
+            lastLineLeft + arrowWidthPx
+        } else {
+            lastLineRight + arrowGapPx + arrowWidthPx
+        }
+        if (requiredRight <= maxWidthPx + 0.5f) {
+            return TruncatedDisplayPlan(
+                displayText = visibleSlice,
+                maxValidTransformedOffset = visibleSlice.length,
+                isTruncated = false,
+                showDownArrow = true
+            )
+        }
+    }
+
+    val prefix = sourceAnnotated.subSequence(0, lastLineStart)
+    var cutLen = findExactSingleLineCutLength(
+        lineText = lastLineRemainder,
+        unboundedLineLayout = unboundedLastLine,
+        ellipsisAnnotated = ellipsisAnnotated,
+        ellipsisWidthPx = ellipsisWidthPx,
+        textStyle = textStyle,
+        maxWidthPx = maxWidthPx.toFloat(),
+        textMeasurer = textMeasurer
+    )
+
+    fun buildMultiCandidate(len: Int): AnnotatedString = buildAnnotatedString {
+        append(prefix)
+        append(lastLineRemainder.subSequence(0, len))
+        append(ellipsisAnnotated)
+    }
+
+    var candidate = buildMultiCandidate(cutLen)
+    while (cutLen > 0) {
+        val verifyLayout = textMeasurer.measure(
             text = candidate,
             style = textStyle,
-            maxLines = maxLines,
+            maxLines = maxLines + 1,
+            softWrap = true,
             overflow = TextOverflow.Clip,
             constraints = Constraints(maxWidth = maxWidthPx)
         )
-        if (!checkLayout.hasVisualOverflow && checkLayout.lineCount <= maxLines) {
+        if (verifyLayout.lineCount <= maxLines && !verifyLayout.hasVisualOverflow) {
             break
         }
-        cutIndex--
-        while (cutIndex > lastLineStart &&
-            cutIndex < sourceAnnotated.length &&
-            Character.isLowSurrogate(sourceAnnotated[cutIndex])
+        cutLen--
+        while (cutLen > 0 &&
+            cutLen < lastLineRemainder.length &&
+            Character.isLowSurrogate(lastLineRemainder[cutLen])
         ) {
-            cutIndex--
+            cutLen--
         }
-        candidate = buildCandidate(cutIndex)
-        safetySteps++
-    }
-
-    var trimmedCut = cutIndex
-    while (trimmedCut > lastLineStart && sourceAnnotated[trimmedCut - 1] == ' ') {
-        trimmedCut--
-    }
-    if (trimmedCut != cutIndex) {
-        cutIndex = trimmedCut
-        candidate = buildCandidate(cutIndex)
+        candidate = buildMultiCandidate(cutLen)
     }
 
     return TruncatedDisplayPlan(
         displayText = candidate,
-        maxValidTransformedOffset = cutIndex,
+        maxValidTransformedOffset = lastLineStart + cutLen,
         isTruncated = true,
         showDownArrow = false
     )
