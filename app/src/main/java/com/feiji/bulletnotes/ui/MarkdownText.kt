@@ -91,7 +91,7 @@ import com.feiji.bulletnotes.ui.theme.EInkLinkColor
 import com.feiji.bulletnotes.ui.theme.LightLinkColor
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
-import com.feiji.bulletnotes.ui.theme.hintMutedColor
+import com.feiji.bulletnotes.ui.theme.inlineHintMutedColor
 
 internal data class MarkdownRenderPalette(
     val textColor: Color,
@@ -643,7 +643,7 @@ private fun FormattedTruncatedText(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
-    val hintColor = hintMutedColor()
+    val hintColor = inlineHintMutedColor()
     val textMeasurer = rememberTextMeasurer()
 
     var coords by remember(segmentKey, formatted.annotatedString) { mutableStateOf<LayoutCoordinates?>(null) }
@@ -943,7 +943,12 @@ private fun computeTruncatedDisplayPlan(
         textDecoration = TextDecoration.None,
         fontSize = textStyle.fontSize
     )
-    val ellipsisAnnotated = AnnotatedString("…", listOf(AnnotatedString.Range(ellipsisSpan, 0, 1)))
+    // 在省略号前加入极微窄空格（U+2009），与行尾最后一个字/标点保持克制呼吸感。
+    val ellipsisText = "\u2009…"
+    val ellipsisAnnotated = AnnotatedString(
+        text = ellipsisText,
+        spanStyles = listOf(AnnotatedString.Range(ellipsisSpan, 0, ellipsisText.length))
+    )
     val ellipsisWidthPx = textMeasurer.measure(
         text = ellipsisAnnotated,
         style = textStyle,

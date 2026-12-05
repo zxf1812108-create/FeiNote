@@ -228,14 +228,21 @@ fun FeiJiTheme(
 }
 
 /** 有操作功能的淡化图标/控件统一透明度（浅色/深色主题）。 */
-const val ActionMutedAlpha = 0.35f
+const val ActionMutedAlpha = 0.38f
 
-/** 无操作功能的纯视觉提示图标/符号统一透明度（浅色/深色主题）。 */
-const val HintMutedAlpha = 0.22f
+/** 行尾微提示符号（省略号 …、向下箭头 ↓）光学补偿透明度（浅色/深色主题）。 */
+const val InlineHintMutedAlpha = 0.34f
+
+/** 收起态行尾小号媒体标记（[图] / [视]）统一透明度（浅色/深色主题）。 */
+const val InlineMediaTagMutedAlpha = 0.40f
+
+/** 大空白区域环境提示与禁用态图标透明度（浅色 20% / 深色 22%）。 */
+const val AmbientHintMutedAlphaLight = 0.20f
+const val AmbientHintMutedAlphaDark = 0.22f
 
 /**
- * 可操作淡化颜色：
- * - 浅色/深色：onSurface @ 35%；
+ * 可操作淡化颜色（项目符号、+ 号、闹钟、清空/关闭/折叠等）：
+ * - 浅色/深色：onSurface @ 38%；
  * - 墨水屏：主操作符号用纯黑（eInkStrong = true），次级操作用深灰 #333333。
  */
 @Composable
@@ -249,16 +256,44 @@ fun actionMutedColor(eInkStrong: Boolean = false): androidx.compose.ui.graphics.
 }
 
 /**
- * 纯视觉提示淡化颜色（省略号、向下箭头、翻页箭头、禁用图标等）：
- * - 浅色/深色：onSurface @ 22%；
- * - 墨水屏：中灰 #555555（outlineVariant），与纯黑正文明确区分且不发虚。
+ * 行尾微提示淡化颜色（省略号 …、换行向下箭头 ↓）：
+ * - 浅色/深色：onSurface @ 34%，避免紧贴 100% 正文时落入朦胧区；
+ * - 墨水屏：中灰 #555555（outlineVariant）。
  */
 @Composable
-fun hintMutedColor(): androidx.compose.ui.graphics.Color {
+fun inlineHintMutedColor(): androidx.compose.ui.graphics.Color {
     return if (LocalIsEInkTheme.current) {
         MaterialTheme.colorScheme.outlineVariant
     } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = HintMutedAlpha)
+        MaterialTheme.colorScheme.onSurface.copy(alpha = InlineHintMutedAlpha)
+    }
+}
+
+/**
+ * 收起态行尾媒体标记颜色（[图] / [视]）：
+ * - 浅色/深色：onSurface @ 40%，融入行内辅助层不抢正文焦点；
+ * - 墨水屏：中灰 #555555（outlineVariant）。
+ */
+@Composable
+fun inlineMediaTagColor(): androidx.compose.ui.graphics.Color {
+    return if (LocalIsEInkTheme.current) {
+        MaterialTheme.colorScheme.outlineVariant
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = InlineMediaTagMutedAlpha)
+    }
+}
+
+/**
+ * 大空白环境提示与禁用图标颜色（底部大号 < > 翻页箭头、编辑栏禁用图标）：
+ * - 浅色：onSurface @ 20%；深色：onSurface @ 22%；
+ * - 墨水屏：中灰 #555555（outlineVariant）。
+ */
+@Composable
+fun hintMutedColor(): androidx.compose.ui.graphics.Color {
+    return when {
+        LocalIsEInkTheme.current -> MaterialTheme.colorScheme.outlineVariant
+        LocalIsDarkTheme.current -> MaterialTheme.colorScheme.onSurface.copy(alpha = AmbientHintMutedAlphaDark)
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = AmbientHintMutedAlphaLight)
     }
 }
 

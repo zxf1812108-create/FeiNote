@@ -158,6 +158,7 @@ import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import com.feiji.bulletnotes.ui.theme.actionMutedColor
 import com.feiji.bulletnotes.ui.theme.hintMutedColor
+import com.feiji.bulletnotes.ui.theme.inlineMediaTagColor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -2498,7 +2499,7 @@ fun BulletNoteRow(
                                 Text(
                                     text = if (hasVideoAttachment) "[视]" else "[图]",
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    color = inlineMediaTagColor(),
                                     maxLines = 1
                                 )
                             }
