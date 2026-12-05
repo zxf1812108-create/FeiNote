@@ -65,6 +65,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
@@ -784,6 +785,54 @@ private fun hasNonBlankAfterOffset(text: CharSequence, startIndex: Int): Boolean
 }
 
 /**
+ * 将 suffix（如淡化省略号）拼接到 prefixSlice 末尾，并把覆盖 prefixSlice 尾部的 ParagraphStyle
+ * 同步延展至包含 suffix，防止 Compose MultiParagraph 因 ParagraphStyle 边界把省略号拆成下一段落而被 maxLines 裁掉。
+ */
+private fun appendKeepingLastParagraph(
+    prefixSlice: AnnotatedString,
+    suffix: AnnotatedString
+): AnnotatedString {
+    if (suffix.isEmpty()) return prefixSlice
+    if (prefixSlice.isEmpty()) return suffix
+    val prefixLen = prefixSlice.length
+    val totalLen = prefixLen + suffix.length
+    val combinedText = prefixSlice.text + suffix.text
+    val spanStyles = ArrayList<AnnotatedString.Range<SpanStyle>>(
+        prefixSlice.spanStyles.size + suffix.spanStyles.size
+    )
+    spanStyles.addAll(prefixSlice.spanStyles)
+    for (range in suffix.spanStyles) {
+        spanStyles.add(
+            AnnotatedString.Range(
+                item = range.item,
+                start = prefixLen + range.start,
+                end = prefixLen + range.end,
+                tag = range.tag
+            )
+        )
+    }
+    val paragraphStyles = ArrayList<AnnotatedString.Range<ParagraphStyle>>(
+        prefixSlice.paragraphStyles.size
+    )
+    for (range in prefixSlice.paragraphStyles) {
+        val extendedEnd = if (range.end == prefixLen) totalLen else range.end
+        paragraphStyles.add(
+            AnnotatedString.Range(
+                item = range.item,
+                start = range.start,
+                end = extendedEnd,
+                tag = range.tag
+            )
+        )
+    }
+    return AnnotatedString(
+        text = combinedText,
+        spanStyles = spanStyles,
+        paragraphStyles = paragraphStyles
+    )
+}
+
+/**
  * 在无折行（softWrap = false, maxWidth = Infinity）单行排版上二分查找最大可容纳前缀字符数，
  * 彻底避开 StaticLayout 在 TextOverflow.Clip 下按标点/空格提前折行或把整段推到不可见行的问题。
  */
@@ -833,19 +882,19 @@ private fun findExactSingleLineCutLength(
             cut--
             continue
         }
-        val candidate = buildAnnotatedString {
-            append(lineText.subSequence(0, cut))
-            append(ellipsisAnnotated)
-        }
+        val candidate = appendKeepingLastParagraph(
+            prefixSlice = lineText.subSequence(0, cut),
+            suffix = ellipsisAnnotated
+        )
         val measured = textMeasurer.measure(
             text = candidate,
             style = textStyle,
-            maxLines = 1,
+            maxLines = 2,
             softWrap = false,
             overflow = TextOverflow.Clip,
             constraints = Constraints(maxWidth = Constraints.Infinity)
         )
-        if (measured.lineCount > 0 && measured.getLineRight(0) <= maxWidthPx - 0.5f) {
+        if (measured.lineCount == 1 && measured.getLineRight(0) <= maxWidthPx - 0.5f) {
             break
         }
         cut--
@@ -969,10 +1018,10 @@ private fun computeTruncatedDisplayPlan(
             maxWidthPx = maxWidthPx.toFloat(),
             textMeasurer = textMeasurer
         )
-        val truncated = buildAnnotatedString {
-            append(lineSource.subSequence(0, cutLen))
-            append(ellipsisAnnotated)
-        }
+        val truncated = appendKeepingLastParagraph(
+            prefixSlice = lineSource.subSequence(0, cutLen),
+            suffix = ellipsisAnnotated
+        )
         return TruncatedDisplayPlan(
             displayText = truncated,
             maxValidTransformedOffset = cutLen,
@@ -1078,7 +1127,6 @@ private fun computeTruncatedDisplayPlan(
         }
     }
 
-    val prefix = sourceAnnotated.subSequence(0, lastLineStart)
     var cutLen = findExactSingleLineCutLength(
         lineText = lastLineRemainder,
         unboundedLineLayout = unboundedLastLine,
@@ -1089,11 +1137,10 @@ private fun computeTruncatedDisplayPlan(
         textMeasurer = textMeasurer
     )
 
-    fun buildMultiCandidate(len: Int): AnnotatedString = buildAnnotatedString {
-        append(prefix)
-        append(lastLineRemainder.subSequence(0, len))
-        append(ellipsisAnnotated)
-    }
+    fun buildMultiCandidate(len: Int): AnnotatedString = appendKeepingLastParagraph(
+        prefixSlice = sourceAnnotated.subSequence(0, lastLineStart + len),
+        suffix = ellipsisAnnotated
+    )
 
     var candidate = buildMultiCandidate(cutLen)
     while (cutLen > 0) {
