@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -101,6 +102,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -135,6 +137,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -479,8 +482,40 @@ fun BulletNotesScreen(
     }
 
     val densityForNewNoteScroll = LocalDensity.current
+    val hapticFeedback = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     var listViewportBounds by remember { mutableStateOf<Rect?>(null) }
+
+    LaunchedEffect(selectedDate) {
+        listState.scrollToItem(0)
+    }
+
+    val dateNavFooterHeight by remember(listState, densityForNewNoteScroll) {
+        derivedStateOf {
+            val minTotalPx = with(densityForNewNoteScroll) { (22.dp + 112.dp).toPx() }
+            val spacingPx = with(densityForNewNoteScroll) { 4.dp.toPx() }
+            val layoutInfo = listState.layoutInfo
+            val viewportHeight = layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset
+            val hintItem = layoutInfo.visibleItemsInfo.firstOrNull { it.key == "add_note_hint_bar" }
+            val computedPx = if (
+                viewportHeight > 0 &&
+                listState.firstVisibleItemIndex == 0 &&
+                hintItem != null
+            ) {
+                val hintContentBottomPx =
+                    listState.firstVisibleItemScrollOffset + hintItem.offset + hintItem.size
+                val rawRemainingPx = viewportHeight - hintContentBottomPx - spacingPx
+                if (rawRemainingPx > minTotalPx) {
+                    (rawRemainingPx - 1f).coerceAtLeast(minTotalPx)
+                } else {
+                    minTotalPx
+                }
+            } else {
+                minTotalPx
+            }
+            with(densityForNewNoteScroll) { computedPx.toDp() }
+        }
+    }
 
     // 拖动期间只更新内存中的显示顺序；松手后再保存到数据库。
     val displayNotes = remember { mutableStateListOf<NoteEntity>() }
@@ -1030,21 +1065,8 @@ fun BulletNotesScreen(
                 keyboardOptions = KeyboardOptions.Default
             )
 
-            if (isSearchMode && searchText.isBlank()) {
-                // 搜索界面未输入关键词时保持空白，不显示日期笔记。
-            } else if (displayNotes.isEmpty()) {
-                if (!isSearchMode) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                viewModel.insertNoteAfter(null, "")
-                            }
-                    )
-                }
+            if (isSearchMode && (searchText.isBlank() || displayNotes.isEmpty())) {
+                // 搜索界面未输入关键词或无匹配结果时保持空白，不显示新增提示条或日期翻页区。
             } else {
                 LazyColumn(
                     state = listState,
@@ -1373,7 +1395,7 @@ fun BulletNotesScreen(
                         }
                     }
 
-                    // 日期浏览模式且所有笔记均未进入编辑状态时，在最后一条笔记下方显示新增笔记提示条。
+                    // 日期浏览模式且所有笔记均未进入编辑状态时，在最后一条笔记下方（空日期时自动在顶部）显示新增笔记提示条与左右日期切换区。
                     if (!isSearchMode && editingNoteId == null) {
                         item(key = "add_note_hint_bar") {
                             AddNoteHintRow(
@@ -1383,6 +1405,35 @@ fun BulletNotesScreen(
                                         expandedNoteId = null
                                         viewModel.insertNoteAfter(null, "")
                                     }
+                                }
+                            )
+                        }
+
+                        item(key = "date_nav_footer") {
+                            val canNavigateDate =
+                                expandedNoteId == null && draggingNoteId == null
+                            DateNavFooter(
+                                totalHeight = dateNavFooterHeight,
+                                canNavigateDate = canNavigateDate,
+                                hasExpandedOrEditing = expandedNoteId != null,
+                                onPrevDay = {
+                                    if (!isEInkTheme) {
+                                        hapticFeedback.performHapticFeedback(
+                                            HapticFeedbackType.TextHandleMove
+                                        )
+                                    }
+                                    viewModel.selectDate(selectedDate.minusDays(1))
+                                },
+                                onNextDay = {
+                                    if (!isEInkTheme) {
+                                        hapticFeedback.performHapticFeedback(
+                                            HapticFeedbackType.TextHandleMove
+                                        )
+                                    }
+                                    viewModel.selectDate(selectedDate.plusDays(1))
+                                },
+                                onDismissActiveState = {
+                                    closeEditor()
                                 }
                             )
                         }
@@ -3524,6 +3575,11 @@ private fun AddNoteHintRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.Top
     ) {
@@ -3578,6 +3634,154 @@ private fun AddNoteHintRow(
                 )
             }
         }
+    }
+}
+
+/**
+ * 新增笔记提示条下方的日期切换区：
+ * - 顶部保留 22dp 防误触缓冲带，避免点偏新增条时意外翻页；
+ * - 下方按 左 40%（前一天）/ 中 20%（无操作安全区）/ 右 40%（后一天）分区；
+ * - 仅在纯浏览态（非编辑、非展开、非拖拽）显示极淡的左右提示箭头并响应翻页；
+ * - 展开态下隐藏箭头，点击任意位置仅收起展开笔记而不翻页。
+ */
+@Composable
+private fun DateNavFooter(
+    totalHeight: Dp,
+    canNavigateDate: Boolean,
+    hasExpandedOrEditing: Boolean,
+    onPrevDay: () -> Unit,
+    onNextDay: () -> Unit,
+    onDismissActiveState: () -> Unit
+) {
+    val isEInk = LocalIsEInkTheme.current
+    val chevronColor = if (isEInk) {
+        MaterialTheme.colorScheme.outlineVariant
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(totalHeight)
+            .then(
+                if (hasExpandedOrEditing) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismissActiveState
+                    )
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        // 顶部防误触缓冲带：紧贴新增笔记提示条，不响应翻页。
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(0.4f)
+                    .fillMaxHeight()
+                    .then(
+                        if (canNavigateDate) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onPrevDay
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(start = 18.dp, bottom = 22.dp),
+                contentAlignment = Alignment.BottomStart
+            ) {
+                if (canNavigateDate) {
+                    DateNavChevron(
+                        pointingRight = false,
+                        color = chevronColor
+                    )
+                }
+            }
+
+            // 中间 20% 无操作安全死区，避免中线附近误判方向。
+            Spacer(
+                modifier = Modifier
+                    .weight(0.2f)
+                    .fillMaxHeight()
+            )
+
+            Box(
+                modifier = Modifier
+                    .weight(0.4f)
+                    .fillMaxHeight()
+                    .then(
+                        if (canNavigateDate) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onNextDay
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(end = 18.dp, bottom = 22.dp),
+                contentAlignment = Alignment.BottomEnd
+            ) {
+                if (canNavigateDate) {
+                    DateNavChevron(
+                        pointingRight = true,
+                        color = chevronColor
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DateNavChevron(
+    pointingRight: Boolean,
+    color: Color
+) {
+    Canvas(modifier = Modifier.size(16.dp)) {
+        val strokeWidth = 1.5.dp.toPx()
+        val midY = size.height / 2f
+        val topY = size.height * 0.22f
+        val bottomY = size.height * 0.78f
+        val leftX = size.width * 0.34f
+        val rightX = size.width * 0.66f
+        val path = Path().apply {
+            if (pointingRight) {
+                moveTo(leftX, topY)
+                lineTo(rightX, midY)
+                lineTo(leftX, bottomY)
+            } else {
+                moveTo(rightX, topY)
+                lineTo(leftX, midY)
+                lineTo(rightX, bottomY)
+            }
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(
+                width = strokeWidth,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
     }
 }
 
