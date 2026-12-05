@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -46,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -65,13 +67,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -85,6 +90,7 @@ import com.feiji.bulletnotes.ui.theme.EInkLinkColor
 import com.feiji.bulletnotes.ui.theme.LightLinkColor
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
+import com.feiji.bulletnotes.ui.theme.hintMutedColor
 
 internal data class MarkdownRenderPalette(
     val textColor: Color,
@@ -200,7 +206,8 @@ class MarkdownHitTester {
             override val coordinates: LayoutCoordinates,
             val layout: TextLayoutResult,
             val formatted: NoteTextFormatting.FormattedNoteText,
-            val rawBaseOffset: Int
+            val rawBaseOffset: Int,
+            val maxTransformedOffset: Int = formatted.annotatedString.length
         ) : Segment()
 
         class CodeText(
@@ -244,10 +251,17 @@ class MarkdownHitTester {
         coordinates: LayoutCoordinates?,
         layout: TextLayoutResult?,
         formatted: NoteTextFormatting.FormattedNoteText,
-        rawBaseOffset: Int = 0
+        rawBaseOffset: Int = 0,
+        maxTransformedOffset: Int = formatted.annotatedString.length
     ) {
         if (coordinates != null && layout != null) {
-            segments[key] = Segment.FormattedText(coordinates, layout, formatted, rawBaseOffset)
+            segments[key] = Segment.FormattedText(
+                coordinates = coordinates,
+                layout = layout,
+                formatted = formatted,
+                rawBaseOffset = rawBaseOffset,
+                maxTransformedOffset = maxTransformedOffset.coerceIn(0, formatted.annotatedString.length)
+            )
         } else {
             segments.remove(key)
         }
@@ -353,6 +367,7 @@ class MarkdownHitTester {
                 continue
             }
             val transOffset = layout.getOffsetForPosition(local)
+                .coerceIn(0, segment.maxTransformedOffset)
             val rawOffset = segment.formatted.offsetMapping.transformedToOriginal(transOffset)
             val hit = segment.formatted.findTaskCheckboxAtRawOffset(rawOffset)
                 ?: if (rawOffset > 0) segment.formatted.findTaskCheckboxAtRawOffset(rawOffset - 1) else null
@@ -384,6 +399,7 @@ class MarkdownHitTester {
                         continue
                     }
                     val transOffset = layout.getOffsetForPosition(local)
+                        .coerceIn(0, segment.maxTransformedOffset)
                     val rawOffset = segment.formatted.offsetMapping.transformedToOriginal(transOffset)
                     val url = segment.formatted.findUrlAtRawOffset(rawOffset)
                         ?: if (rawOffset > 0 && local.x < layout.getLineRight(line)) {
@@ -467,6 +483,7 @@ class MarkdownHitTester {
         return when (target) {
             is Segment.FormattedText -> {
                 val transOff = target.layout.getOffsetForPosition(clampedPos)
+                    .coerceIn(0, target.maxTransformedOffset)
                 target.rawBaseOffset + target.formatted.offsetMapping.transformedToOriginal(transOff)
             }
 
@@ -499,6 +516,7 @@ fun openSafeMarkdownUrl(context: Context, url: String) {
 /**
  * 收起单行浏览态渲染：
  * - 与编辑态同源的 Markdown 排版（保留语法字符原样占位，含标题、任务框、列表、引用、行内强调、分隔线等）；
+ * - 第一段超宽截断时末尾绘制 22% 淡化省略号；第一段完整显示且后续仍有非空段落时，紧贴末尾绘制 22% 淡化向下箭头 ↓；
  * - 精准回报第一行高度和溢出状态，并向 hitTester 注册坐标映射供长按落光标、任务勾选与链接识别。
  */
 @Composable
@@ -520,45 +538,37 @@ fun MarkdownCollapsedLine(
     val (firstLineRaw, firstLineBaseOffset) = remember(content) {
         extractFirstNonBlankLine(content)
     }
+    val hasMoreNonBlankLines = remember(content) {
+        hasNonBlankContentAfterFirstLine(content)
+    }
     val formatted = remember(firstLineRaw, transformation) {
         transformation.format(firstLineRaw)
     }
 
-    val segmentKey = "collapsed_$noteId"
-    var coords by remember(noteId, content) { mutableStateOf<LayoutCoordinates?>(null) }
-    var textLayout by remember(noteId, content) { mutableStateOf<TextLayoutResult?>(null) }
-
-    DisposableEffect(hitTester, segmentKey) {
-        onDispose { hitTester?.unregister(segmentKey) }
-    }
-
-    Text(
-        text = if (firstLineRaw.isEmpty()) AnnotatedString(" ") else formatted.annotatedString,
-        style = textStyle,
+    FormattedTruncatedText(
+        segmentKey = "collapsed_$noteId",
+        sourceIsBlank = firstLineRaw.isEmpty(),
+        emptyPlaceholder = " ",
+        formatted = formatted,
+        rawBaseOffset = firstLineBaseOffset,
         maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
+        hasTrailingNonBlankOutsideSource = hasMoreNonBlankLines,
+        textStyle = textStyle,
+        palette = palette,
+        hitTester = hitTester,
+        onFirstLineHeightMeasured = onFirstLineHeightMeasured,
+        onOverflowChanged = { isTruncated, _ ->
+            onEllipsizedChanged(isTruncated)
+        },
         modifier = modifier
-            .fillMaxWidth()
-            .drawNoteDecorations(formatted = formatted, textLayout = textLayout, palette = palette)
-            .onGloballyPositioned { c ->
-                coords = c
-                hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted, firstLineBaseOffset)
-            },
-        onTextLayout = { layout ->
-            textLayout = layout
-            hitTester?.registerFormattedText(segmentKey, coords, layout, formatted, firstLineBaseOffset)
-            if (layout.lineCount > 0) {
-                onFirstLineHeightMeasured(layout.getLineBottom(0) - layout.getLineTop(0))
-            }
-            onEllipsizedChanged(layout.hasVisualOverflow)
-        }
     )
 }
 
 /**
  * 精简多行预览态渲染（用于关键词联想卡片 3 行预览、回收站 2 行摘要）：
  * - 与编辑态/展开态同源渲染全部已支持的 Markdown 格式与块级装饰；
- * - 预览态不插入段间距虚拟行，以保证 `maxLines` 精准展示真实行数。
+ * - 预览态不插入段间距虚拟行，以保证 `maxLines` 精准展示真实行数；
+ * - 最后可见行超宽截断时末尾显示 22% 淡化省略号；最后可见行完整且仍有未显示的后续非空段落时末尾显示 22% 淡化 ↓。
  */
 @Composable
 fun MarkdownPreviewText(
@@ -582,34 +592,368 @@ fun MarkdownPreviewText(
         previewTransformation.format(content)
     }
 
-    val segmentKey = "preview_$maxLines"
-    var coords by remember(content, maxLines) { mutableStateOf<LayoutCoordinates?>(null) }
-    var textLayout by remember(content, maxLines) { mutableStateOf<TextLayoutResult?>(null) }
+    FormattedTruncatedText(
+        segmentKey = "preview_$maxLines",
+        sourceIsBlank = content.isBlank(),
+        emptyPlaceholder = emptyPlaceholder,
+        formatted = formatted,
+        rawBaseOffset = 0,
+        maxLines = maxLines,
+        hasTrailingNonBlankOutsideSource = false,
+        textStyle = textStyle,
+        palette = palette,
+        hitTester = hitTester,
+        onFirstLineHeightMeasured = onFirstLineHeightMeasured,
+        onOverflowChanged = { isTruncated, hasDownArrow ->
+            onOverflowChanged?.invoke(isTruncated || hasDownArrow)
+        },
+        modifier = modifier
+    )
+}
+
+private data class TruncatedDisplayPlan(
+    val displayText: AnnotatedString,
+    val maxValidTransformedOffset: Int,
+    val isTruncated: Boolean,
+    val showDownArrow: Boolean
+)
+
+/**
+ * 统一的收起/预览截断与换行提示渲染器：
+ * - 优先检测最后可见行是否横向溢出；
+ * - 若未溢出且后面还有有效非空段落，且行尾剩余宽度足以容纳「间距 + 矢量 ↓」，则保持原文完整并紧贴末尾绘制 22% 淡化 ↓；
+ * - 若横向溢出，或文字虽刚好放得下但拼上 ↓ 会超出可用宽度，则精准裁剪并拼接 22% 淡化省略号 …；
+ * - 保留原字符索引映射，确保长按精准落光标、任务勾选与链接识别不发生偏移。
+ */
+@Composable
+private fun FormattedTruncatedText(
+    segmentKey: String,
+    sourceIsBlank: Boolean,
+    emptyPlaceholder: String,
+    formatted: NoteTextFormatting.FormattedNoteText,
+    rawBaseOffset: Int,
+    maxLines: Int,
+    hasTrailingNonBlankOutsideSource: Boolean,
+    textStyle: TextStyle,
+    palette: NoteFormatPalette,
+    hitTester: MarkdownHitTester?,
+    onFirstLineHeightMeasured: ((Float) -> Unit)?,
+    onOverflowChanged: ((isTruncated: Boolean, hasDownArrow: Boolean) -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val hintColor = hintMutedColor()
+    val textMeasurer = rememberTextMeasurer()
+
+    var coords by remember(segmentKey, formatted.annotatedString) { mutableStateOf<LayoutCoordinates?>(null) }
+    var textLayout by remember(segmentKey, formatted.annotatedString) { mutableStateOf<TextLayoutResult?>(null) }
 
     DisposableEffect(hitTester, segmentKey) {
         onDispose { hitTester?.unregister(segmentKey) }
     }
 
-    Text(
-        text = if (content.isBlank()) AnnotatedString(emptyPlaceholder) else formatted.annotatedString,
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val maxWidthPx = constraints.maxWidth
+        val arrowGapPx = with(density) { 5.dp.toPx() }
+        val arrowWidthPx = with(density) { 10.dp.toPx() }
+        val arrowHeightPx = with(density) { 11.dp.toPx() }
+        val arrowStrokePx = with(density) { 1.35.dp.toPx() }
+
+        val plan = remember(
+            sourceIsBlank,
+            emptyPlaceholder,
+            formatted.annotatedString,
+            maxLines,
+            hasTrailingNonBlankOutsideSource,
+            maxWidthPx,
+            textStyle,
+            hintColor,
+            arrowGapPx,
+            arrowWidthPx
+        ) {
+            computeTruncatedDisplayPlan(
+                sourceIsBlank = sourceIsBlank,
+                emptyPlaceholder = emptyPlaceholder,
+                sourceAnnotated = formatted.annotatedString,
+                maxLines = maxLines,
+                hasTrailingNonBlankOutsideSource = hasTrailingNonBlankOutsideSource,
+                maxWidthPx = maxWidthPx,
+                textStyle = textStyle,
+                hintColor = hintColor,
+                textMeasurer = textMeasurer,
+                arrowGapPx = arrowGapPx,
+                arrowWidthPx = arrowWidthPx
+            )
+        }
+
+        Text(
+            text = plan.displayText,
+            style = textStyle,
+            maxLines = maxLines,
+            overflow = TextOverflow.Clip,
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawNoteDecorations(formatted = formatted, textLayout = textLayout, palette = palette)
+                .drawWithContent {
+                    drawContent()
+                    if (plan.showDownArrow) {
+                        val layout = textLayout
+                        if (layout != null && layout.lineCount > 0) {
+                            val lastLine = layout.lineCount - 1
+                            val lineLeft = layout.getLineLeft(lastLine)
+                            val lineRight = layout.getLineRight(lastLine)
+                            val lineTop = layout.getLineTop(lastLine)
+                            val lineBottom = layout.getLineBottom(lastLine)
+                            val rawCenterX = if (lineRight <= lineLeft + 1f) {
+                                lineLeft + arrowWidthPx / 2f
+                            } else {
+                                lineRight + arrowGapPx + arrowWidthPx / 2f
+                            }
+                            val centerX = rawCenterX.coerceAtMost(size.width - arrowWidthPx / 2f)
+                            val centerY = (lineTop + lineBottom) / 2f
+                            val topY = centerY - arrowHeightPx * 0.44f
+                            val bottomY = centerY + arrowHeightPx * 0.44f
+                            val halfWing = arrowWidthPx * 0.36f
+                            val wingY = bottomY - halfWing
+
+                            // 带竖线的极简矢量向下箭头 ↓（固定细线宽，不受标题字重与系统字体影响）
+                            drawLine(
+                                color = hintColor,
+                                start = Offset(centerX, topY),
+                                end = Offset(centerX, bottomY),
+                                strokeWidth = arrowStrokePx,
+                                cap = StrokeCap.Round
+                            )
+                            val headPath = Path().apply {
+                                moveTo(centerX - halfWing, wingY)
+                                lineTo(centerX, bottomY)
+                                lineTo(centerX + halfWing, wingY)
+                            }
+                            drawPath(
+                                path = headPath,
+                                color = hintColor,
+                                style = Stroke(
+                                    width = arrowStrokePx,
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round
+                                )
+                            )
+                        }
+                    }
+                }
+                .onGloballyPositioned { c ->
+                    coords = c
+                    hitTester?.registerFormattedText(
+                        key = segmentKey,
+                        coordinates = c,
+                        layout = textLayout,
+                        formatted = formatted,
+                        rawBaseOffset = rawBaseOffset,
+                        maxTransformedOffset = plan.maxValidTransformedOffset
+                    )
+                },
+            onTextLayout = { layout ->
+                textLayout = layout
+                hitTester?.registerFormattedText(
+                    key = segmentKey,
+                    coordinates = coords,
+                    layout = layout,
+                    formatted = formatted,
+                    rawBaseOffset = rawBaseOffset,
+                    maxTransformedOffset = plan.maxValidTransformedOffset
+                )
+                if (layout.lineCount > 0) {
+                    onFirstLineHeightMeasured?.invoke(layout.getLineBottom(0) - layout.getLineTop(0))
+                }
+                onOverflowChanged?.invoke(
+                    plan.isTruncated || layout.hasVisualOverflow,
+                    plan.showDownArrow
+                )
+            }
+        )
+    }
+}
+
+private fun computeTruncatedDisplayPlan(
+    sourceIsBlank: Boolean,
+    emptyPlaceholder: String,
+    sourceAnnotated: AnnotatedString,
+    maxLines: Int,
+    hasTrailingNonBlankOutsideSource: Boolean,
+    maxWidthPx: Int,
+    textStyle: TextStyle,
+    hintColor: Color,
+    textMeasurer: TextMeasurer,
+    arrowGapPx: Float,
+    arrowWidthPx: Float
+): TruncatedDisplayPlan {
+    if (sourceIsBlank) {
+        return TruncatedDisplayPlan(
+            displayText = AnnotatedString(emptyPlaceholder),
+            maxValidTransformedOffset = 0,
+            isTruncated = false,
+            showDownArrow = false
+        )
+    }
+    if (maxWidthPx <= 0 || sourceAnnotated.isEmpty()) {
+        return TruncatedDisplayPlan(
+            displayText = sourceAnnotated,
+            maxValidTransformedOffset = sourceAnnotated.length,
+            isTruncated = false,
+            showDownArrow = false
+        )
+    }
+
+    val fullLayout = textMeasurer.measure(
+        text = sourceAnnotated,
         style = textStyle,
         maxLines = maxLines,
-        overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-            .fillMaxWidth()
-            .drawNoteDecorations(formatted = formatted, textLayout = textLayout, palette = palette)
-            .onGloballyPositioned { c ->
-                coords = c
-                hitTester?.registerFormattedText(segmentKey, c, textLayout, formatted)
-            },
-        onTextLayout = { layout ->
-            textLayout = layout
-            hitTester?.registerFormattedText(segmentKey, coords, layout, formatted)
-            if (layout.lineCount > 0) {
-                onFirstLineHeightMeasured?.invoke(layout.getLineBottom(0) - layout.getLineTop(0))
+        overflow = TextOverflow.Clip,
+        constraints = Constraints(maxWidth = maxWidthPx)
+    )
+    if (fullLayout.lineCount <= 0) {
+        return TruncatedDisplayPlan(
+            displayText = sourceAnnotated,
+            maxValidTransformedOffset = sourceAnnotated.length,
+            isTruncated = false,
+            showDownArrow = false
+        )
+    }
+
+    val lastLine = fullLayout.lineCount - 1
+    val lastLineStart = fullLayout.getLineStart(lastLine)
+    val lastLineEndRaw = fullLayout.getLineEnd(lastLine, visibleEnd = false)
+    val lastLineEndVisible = fullLayout.getLineEnd(lastLine, visibleEnd = true)
+
+    val endedAtHardBreak =
+        (lastLineEndRaw > lastLineStart && sourceAnnotated[lastLineEndRaw - 1] == '\n') ||
+            (lastLineEndRaw < sourceAnnotated.length && sourceAnnotated[lastLineEndRaw] == '\n')
+
+    val hasNonBlankAfterInSource = if (lastLineEndRaw < sourceAnnotated.length) {
+        var found = false
+        for (i in lastLineEndRaw until sourceAnnotated.length) {
+            if (!sourceAnnotated[i].isWhitespace()) {
+                found = true
+                break
             }
-            onOverflowChanged?.invoke(layout.hasVisualOverflow)
         }
+        found
+    } else {
+        false
+    }
+
+    val horizontalOverflowOnLastLine =
+        fullLayout.didOverflowWidth ||
+            fullLayout.getLineRight(lastLine) > maxWidthPx + 0.5f ||
+            (lastLineEndRaw < sourceAnnotated.length && !endedAtHardBreak)
+
+    val hasMoreParagraphs =
+        hasTrailingNonBlankOutsideSource || (endedAtHardBreak && hasNonBlankAfterInSource)
+
+    var needsEllipsis = horizontalOverflowOnLastLine
+    var showDownArrow = false
+
+    if (!needsEllipsis && hasMoreParagraphs) {
+        val lastLineLeft = fullLayout.getLineLeft(lastLine)
+        val lastLineRight = fullLayout.getLineRight(lastLine)
+        val requiredRight = if (lastLineRight <= lastLineLeft + 1f) {
+            lastLineLeft + arrowWidthPx
+        } else {
+            lastLineRight + arrowGapPx + arrowWidthPx
+        }
+        if (requiredRight <= maxWidthPx + 0.5f) {
+            showDownArrow = true
+        } else {
+            // 临界宽度兜底：文本本身虽勉强放得下，但拼上 ↓ 会溢出，统一平滑退化为淡化省略号。
+            needsEllipsis = true
+        }
+    }
+
+    if (!needsEllipsis) {
+        val displaySlice = if (lastLineEndVisible < sourceAnnotated.length && endedAtHardBreak) {
+            // 多行预览在硬换行处结束且后面还有后续段落（或空行）时，仅保留当前可见行文本，避免多余换行触发溢出。
+            sourceAnnotated.subSequence(0, lastLineEndVisible)
+        } else {
+            sourceAnnotated
+        }
+        return TruncatedDisplayPlan(
+            displayText = displaySlice,
+            maxValidTransformedOffset = displaySlice.length,
+            isTruncated = false,
+            showDownArrow = showDownArrow
+        )
+    }
+
+    val ellipsisSpan = SpanStyle(
+        color = hintColor,
+        fontWeight = FontWeight.Normal,
+        fontStyle = FontStyle.Normal,
+        textDecoration = TextDecoration.None,
+        fontSize = textStyle.fontSize
+    )
+    val ellipsisAnnotated = AnnotatedString("…", listOf(AnnotatedString.Range(ellipsisSpan, 0, 1)))
+    val ellipsisWidthPx = textMeasurer.measure(
+        text = ellipsisAnnotated,
+        style = textStyle,
+        maxLines = 1
+    ).size.width.toFloat()
+
+    val targetLastLineWidth = (maxWidthPx.toFloat() - ellipsisWidthPx - 1f).coerceAtLeast(0f)
+    val lineMidY = (fullLayout.getLineTop(lastLine) + fullLayout.getLineBottom(lastLine)) / 2f
+    var cutIndex = fullLayout.getOffsetForPosition(Offset(targetLastLineWidth, lineMidY))
+        .coerceIn(lastLineStart, lastLineEndVisible)
+
+    if (cutIndex in (lastLineStart + 1) until sourceAnnotated.length &&
+        Character.isLowSurrogate(sourceAnnotated[cutIndex])
+    ) {
+        cutIndex--
+    }
+
+    fun buildCandidate(endExclusive: Int): AnnotatedString = buildAnnotatedString {
+        append(sourceAnnotated.subSequence(0, endExclusive))
+        pushStyle(ellipsisSpan)
+        append("…")
+        pop()
+    }
+
+    var candidate = buildCandidate(cutIndex)
+    var safetySteps = 0
+    while (cutIndex > lastLineStart && safetySteps < 16) {
+        val checkLayout = textMeasurer.measure(
+            text = candidate,
+            style = textStyle,
+            maxLines = maxLines,
+            overflow = TextOverflow.Clip,
+            constraints = Constraints(maxWidth = maxWidthPx)
+        )
+        if (!checkLayout.hasVisualOverflow && checkLayout.lineCount <= maxLines) {
+            break
+        }
+        cutIndex--
+        while (cutIndex > lastLineStart &&
+            cutIndex < sourceAnnotated.length &&
+            Character.isLowSurrogate(sourceAnnotated[cutIndex])
+        ) {
+            cutIndex--
+        }
+        candidate = buildCandidate(cutIndex)
+        safetySteps++
+    }
+
+    var trimmedCut = cutIndex
+    while (trimmedCut > lastLineStart && sourceAnnotated[trimmedCut - 1] == ' ') {
+        trimmedCut--
+    }
+    if (trimmedCut != cutIndex) {
+        cutIndex = trimmedCut
+        candidate = buildCandidate(cutIndex)
+    }
+
+    return TruncatedDisplayPlan(
+        displayText = candidate,
+        maxValidTransformedOffset = cutIndex,
+        isTruncated = true,
+        showDownArrow = false
     )
 }
 
@@ -684,6 +1028,22 @@ private fun extractFirstNonBlankLine(content: String): Pair<String, Int> {
     val firstBreak = content.indexOf('\n')
     val end = if (firstBreak < 0) content.length else firstBreak
     return content.substring(0, end) to 0
+}
+
+/**
+ * 判定第一条非空行之后是否仍存在至少一个非空白字符（有效后续段落），
+ * 避免末尾多余空行被误判为存在后续内容。
+ */
+internal fun hasNonBlankContentAfterFirstLine(content: String): Boolean {
+    if (content.isEmpty()) return false
+    val (firstLine, firstLineStart) = extractFirstNonBlankLine(content)
+    if (firstLine.isBlank()) return false
+    val afterFirstLine = firstLineStart + firstLine.length
+    if (afterFirstLine >= content.length) return false
+    for (i in afterFirstLine until content.length) {
+        if (!content[i].isWhitespace()) return true
+    }
+    return false
 }
 
 @Composable

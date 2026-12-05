@@ -226,3 +226,39 @@ fun FeiJiTheme(
         MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
     }
 }
+
+/** 有操作功能的淡化图标/控件统一透明度（浅色/深色主题）。 */
+const val ActionMutedAlpha = 0.35f
+
+/** 无操作功能的纯视觉提示图标/符号统一透明度（浅色/深色主题）。 */
+const val HintMutedAlpha = 0.22f
+
+/**
+ * 可操作淡化颜色：
+ * - 浅色/深色：onSurface @ 35%；
+ * - 墨水屏：主操作符号用纯黑（eInkStrong = true），次级操作用深灰 #333333。
+ */
+@Composable
+fun actionMutedColor(eInkStrong: Boolean = false): androidx.compose.ui.graphics.Color {
+    return if (LocalIsEInkTheme.current) {
+        if (eInkStrong) MaterialTheme.colorScheme.onSurface
+        else MaterialTheme.colorScheme.onSurfaceVariant
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = ActionMutedAlpha)
+    }
+}
+
+/**
+ * 纯视觉提示淡化颜色（省略号、向下箭头、翻页箭头、禁用图标等）：
+ * - 浅色/深色：onSurface @ 22%；
+ * - 墨水屏：中灰 #555555（outlineVariant），与纯黑正文明确区分且不发虚。
+ */
+@Composable
+fun hintMutedColor(): androidx.compose.ui.graphics.Color {
+    return if (LocalIsEInkTheme.current) {
+        MaterialTheme.colorScheme.outlineVariant
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = HintMutedAlpha)
+    }
+}
+

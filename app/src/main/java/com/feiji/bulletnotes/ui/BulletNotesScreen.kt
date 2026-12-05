@@ -156,6 +156,8 @@ import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LightOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
+import com.feiji.bulletnotes.ui.theme.actionMutedColor
+import com.feiji.bulletnotes.ui.theme.hintMutedColor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -807,7 +809,7 @@ fun BulletNotesScreen(
                                             Icon(
                                                 imageVector = Icons.Default.Close,
                                                 contentDescription = "清空搜索",
-                                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+                                                tint = actionMutedColor(),
                                                 modifier = Modifier.size(16.dp)
                                             )
                                         }
@@ -1999,7 +2001,7 @@ fun BulletNoteRow(
     var firstLineHeightPx by remember(note.id) { mutableStateOf(0f) }
     // 记录单行预览时是否发生视觉截断（超宽折行），与显式换行、含图片附件共同判定为可展开笔记。
     var isFirstLineEllipsized by remember(note.id, note.content) { mutableStateOf(false) }
-    val hasMoreParagraphs = note.content.contains('\n')
+    val hasMoreParagraphs = remember(note.content) { hasNonBlankContentAfterFirstLine(note.content) }
     val hasLocalImage = remember(note.content) { NoteImageStore.containsLocalImage(note.content) }
     val hasAttachments = persistedAttachments.isNotEmpty()
     val isCollapsedMultiLine = !isExpanded && (hasMoreParagraphs || isFirstLineEllipsized || hasLocalImage || hasAttachments)
@@ -2018,11 +2020,7 @@ fun BulletNoteRow(
 
     val density = LocalDensity.current
     val isEInkTheme = LocalIsEInkTheme.current
-    val bulletColor = if (isEInkTheme) {
-        MaterialTheme.colorScheme.onSurface
-    } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-    }
+    val bulletColor = actionMutedColor(eInkStrong = true)
     val imeInsets = WindowInsets.ime
     val firstLineHeightDp = with(density) { firstLineHeightPx.toDp() }
     val bulletVerticalOffset = if (firstLineHeightPx > 0f) {
@@ -2653,7 +2651,7 @@ fun BulletNoteRow(
                             val imageActionBlocked = isImportingImages || isCompressingThisNote || hasEditVideo
                             val videoActionBlocked = isImportingImages || isAnyVideoImporting || hasEditImages || hasEditVideo
                             val toolbarIconTint = MaterialTheme.colorScheme.onSurfaceVariant
-                            val toolbarMutedTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+                            val toolbarMutedTint = hintMutedColor()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2764,11 +2762,7 @@ fun BulletNoteRow(
                     it > System.currentTimeMillis()
                 }
                 if (activeAlarmMillis != null) {
-                    val mutedColor = if (isEInkTheme) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-                    }
+                    val mutedColor = actionMutedColor()
                     Row(
                         modifier = Modifier
                             .padding(start = 6.dp)
@@ -2811,11 +2805,7 @@ fun BulletNoteRow(
                 it > System.currentTimeMillis()
             }
             if (expandedActiveAlarmMillis != null) {
-                val mutedColor = if (isEInkTheme) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-                }
+                val mutedColor = actionMutedColor()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3009,7 +2999,7 @@ private fun KeywordHintCard(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    val bulletColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+    val bulletColor = actionMutedColor(eInkStrong = true)
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
     val hintFocusRequester = remember { FocusRequester() }
     val cardInteractionSource = remember { MutableInteractionSource() }
@@ -3198,7 +3188,7 @@ private fun KeywordHintCard(
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "关闭提示",
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                    tint = actionMutedColor(),
                     modifier = Modifier.size(15.dp)
                 )
             }
@@ -3528,7 +3518,7 @@ private fun TodayStarFoldToggleRow(
     hiddenCount: Int,
     onClick: () -> Unit
 ) {
-    val mutedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+    val mutedColor = actionMutedColor()
     val label = if (expanded) "收起待复习" else "还有 $hiddenCount 条待复习"
 
     Row(
@@ -3565,11 +3555,7 @@ private fun AddNoteHintRow(
     } else {
         hintBaseColor.copy(alpha = 0.06f)
     }
-    val hintIconColor = if (isEInk) {
-        hintBaseColor
-    } else {
-        hintBaseColor.copy(alpha = 0.35f)
-    }
+    val hintIconColor = actionMutedColor(eInkStrong = true)
     val bodyLineHeight = MaterialTheme.typography.bodyLarge.lineHeight
 
     Row(
@@ -3653,12 +3639,7 @@ private fun DateNavFooter(
     onNextDay: () -> Unit,
     onDismissActiveState: () -> Unit
 ) {
-    val isEInk = LocalIsEInkTheme.current
-    val chevronColor = if (isEInk) {
-        MaterialTheme.colorScheme.outlineVariant
-    } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
-    }
+    val chevronColor = hintMutedColor()
 
     Column(
         modifier = Modifier
@@ -3802,7 +3783,7 @@ private fun EditorActionButton(
     val iconColor = if (enabled) {
         tint
     } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+        hintMutedColor()
     }
 
     IconButton(
