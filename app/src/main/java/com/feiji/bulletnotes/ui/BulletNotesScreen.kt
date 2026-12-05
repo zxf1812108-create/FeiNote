@@ -2,6 +2,7 @@ package com.feiji.bulletnotes.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,8 +10,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -159,9 +162,11 @@ import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import com.feiji.bulletnotes.ui.theme.actionMutedColor
 import com.feiji.bulletnotes.ui.theme.hintMutedColor
 import com.feiji.bulletnotes.ui.theme.inlineMediaTagColor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -255,12 +260,28 @@ fun BulletNotesScreen(
     val importingImageNoteId by viewModel.importingImageNoteId.collectAsState()
     val importingVideoState by viewModel.importingVideoState.collectAsState()
     val imageImportCompleted by viewModel.imageImportCompleted.collectAsState()
+    val autoDeleteOriginalPhotos by viewModel.autoDeleteOriginalPhotos.collectAsState()
+    val autoDeleteOriginalVideos by viewModel.autoDeleteOriginalVideos.collectAsState()
+    val pendingOriginalPhotoDelete by viewModel.pendingOriginalPhotoDelete.collectAsState()
     var noteToChangeDate by remember { mutableStateOf<NoteEntity?>(null) }
     var noteToReview by remember { mutableStateOf<NoteEntity?>(null) }
     var noteForAlarm by remember { mutableStateOf<NoteEntity?>(null) }
     var previewImageFilename by remember { mutableStateOf<String?>(null) }
     var previewGallery by remember { mutableStateOf<Pair<List<NoteImageAttachment>, Int>?>(null) }
     var previewVideoAttachment by remember { mutableStateOf<NoteImageAttachment?>(null) }
+    var hasPromptedMediaPermissions by remember { mutableStateOf(false) }
+    var pendingImagePickAfterPermNoteId by remember { mutableStateOf<Long?>(null) }
+    var hasPromptedVideoMediaPermissions by remember { mutableStateOf(false) }
+    var pendingVideoPickAfterPermNoteId by remember { mutableStateOf<Long?>(null) }
+    var activeDeleteEvent by remember {
+        mutableStateOf<NoteViewModel.PendingOriginalPhotoDeleteEvent?>(null)
+    }
+    var pendingApi29Queue by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var pendingApi29CurrentUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingApi29DeletedCount by remember { mutableStateOf(0) }
+    var pendingApi29FallbackDocs by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var pendingApi29IsVideo by remember { mutableStateOf(false) }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
@@ -285,7 +306,7 @@ fun BulletNotesScreen(
             viewModel.clearPendingImagePick()
         }
     }
-    fun launchImagePickerForNote(noteId: Long) {
+    fun openSystemImagePickerForNote(noteId: Long) {
         viewModel.prepareImagePickForNote(noteId)
         val usePhotoPicker = runCatching {
             ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
@@ -321,6 +342,219 @@ fun BulletNotesScreen(
             }
         }
     }
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val targetId = pendingImagePickAfterPermNoteId
+        pendingImagePickAfterPermNoteId = null
+        if (targetId != null) {
+            openSystemImagePickerForNote(targetId)
+        }
+    }
+    fun launchImagePickerForNote(noteId: Long) {
+        // 首次选图时按需申请读取相册与位置元数据权限（用于保留完整 GPS EXIF 与自动定位删除原图），
+        // 每次会话最多引导一次，无论是否授权均直接打开图片选择器，绝不阻断选图。
+        if (!hasPromptedMediaPermissions) {
+            val desiredPermissions = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> listOf(
+                    Manifest.permission.READ_MEDIA_IMAGES,
+                    Manifest.permission.ACCESS_MEDIA_LOCATION
+                )
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> listOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.ACCESS_MEDIA_LOCATION
+                )
+                else -> listOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                )
+            }
+            val missing = desiredPermissions.filter { perm ->
+                ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                hasPromptedMediaPermissions = true
+                pendingImagePickAfterPermNoteId = noteId
+                mediaPermissionLauncher.launch(missing.toTypedArray())
+                return
+            }
+        }
+        openSystemImagePickerForNote(noteId)
+    }
+
+    lateinit var deleteOriginalPhotoLauncher: androidx.activity.compose.ManagedActivityResultLauncher<IntentSenderRequest, androidx.activity.result.ActivityResult>
+
+    fun deletedOriginalsMessage(count: Int, isVideo: Boolean): String {
+        return if (isVideo) "已删除原视频" else "已删除 $count 张原图"
+    }
+
+    fun processApi29DeleteQueue(
+        queue: List<Uri>,
+        deletedSoFar: Int,
+        fallbackDocs: List<Uri>,
+        isVideo: Boolean
+    ) {
+        coroutineScope.launch {
+            var deleted = deletedSoFar
+            var idx = 0
+            while (idx < queue.size) {
+                val targetUri = queue[idx]
+                var recoverable: RecoverableSecurityException? = null
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.delete(targetUri, null, null) > 0
+                    } catch (se: SecurityException) {
+                        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && se is RecoverableSecurityException) {
+                            recoverable = se
+                        }
+                        false
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (recoverable != null) {
+                    pendingApi29CurrentUri = targetUri
+                    pendingApi29Queue = queue.drop(idx + 1)
+                    pendingApi29DeletedCount = deleted
+                    pendingApi29FallbackDocs = fallbackDocs
+                    pendingApi29IsVideo = isVideo
+                    runCatching {
+                        deleteOriginalPhotoLauncher.launch(
+                            IntentSenderRequest.Builder(recoverable!!.userAction.actionIntent.intentSender).build()
+                        )
+                    }.onFailure {
+                        pendingApi29CurrentUri = null
+                        pendingApi29Queue = emptyList()
+                        pendingApi29FallbackDocs = emptyList()
+                    }
+                    return@launch
+                }
+                if (ok) deleted++
+                idx++
+            }
+            if (fallbackDocs.isNotEmpty()) {
+                deleted += NoteImageStore.deleteFallbackDocuments(context, fallbackDocs)
+            }
+            pendingApi29CurrentUri = null
+            pendingApi29Queue = emptyList()
+            pendingApi29FallbackDocs = emptyList()
+            pendingApi29DeletedCount = 0
+            if (deleted > 0) {
+                viewModel.showMessage(deletedOriginalsMessage(deleted, isVideo))
+            }
+        }
+    }
+
+    deleteOriginalPhotoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val event = activeDeleteEvent
+            activeDeleteEvent = null
+            if (event != null) {
+                if (result.resultCode == Activity.RESULT_OK) {
+                    coroutineScope.launch {
+                        val fallbackDeleted = if (event.fallbackDocumentUris.isNotEmpty()) {
+                            NoteImageStore.deleteFallbackDocuments(context, event.fallbackDocumentUris)
+                        } else {
+                            0
+                        }
+                        val totalDeleted = event.mediaStoreUris.size + fallbackDeleted
+                        if (totalDeleted > 0) {
+                            viewModel.showMessage(deletedOriginalsMessage(totalDeleted, event.isVideo))
+                        }
+                    }
+                } else {
+                    viewModel.showMessage(if (event.isVideo) "已保留相册原视频" else "已保留相册原图")
+                }
+            }
+        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            val retryUri = pendingApi29CurrentUri
+            val remaining = pendingApi29Queue
+            val fallbackDocs = pendingApi29FallbackDocs
+            val deletedSoFar = pendingApi29DeletedCount
+            val isVideo = pendingApi29IsVideo
+            pendingApi29CurrentUri = null
+            if (retryUri != null) {
+                coroutineScope.launch {
+                    val retriedDeleted = if (result.resultCode == Activity.RESULT_OK) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { context.contentResolver.delete(retryUri, null, null) > 0 }
+                                .getOrDefault(false)
+                        }
+                    } else {
+                        false
+                    }
+                    processApi29DeleteQueue(
+                        queue = remaining,
+                        deletedSoFar = deletedSoFar + if (retriedDeleted) 1 else 0,
+                        fallbackDocs = fallbackDocs,
+                        isVideo = isVideo
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(pendingOriginalPhotoDelete) {
+        val event = pendingOriginalPhotoDelete ?: return@LaunchedEffect
+        viewModel.clearPendingOriginalPhotoDelete(event.eventId)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                if (event.mediaStoreUris.isNotEmpty()) {
+                    activeDeleteEvent = event
+                    val launched = runCatching {
+                        val pi = MediaStore.createDeleteRequest(
+                            context.contentResolver,
+                            event.mediaStoreUris
+                        )
+                        deleteOriginalPhotoLauncher.launch(
+                            IntentSenderRequest.Builder(pi.intentSender).build()
+                        )
+                    }.isSuccess
+                    if (!launched) {
+                        activeDeleteEvent = null
+                        val fallbackDeleted = if (event.fallbackDocumentUris.isNotEmpty()) {
+                            NoteImageStore.deleteFallbackDocuments(context, event.fallbackDocumentUris)
+                        } else {
+                            0
+                        }
+                        if (fallbackDeleted > 0) {
+                            viewModel.showMessage(deletedOriginalsMessage(fallbackDeleted, event.isVideo))
+                        } else {
+                            viewModel.showMessage(
+                                if (event.isVideo) "无法调起系统删除原视频弹窗" else "无法调起系统删除原图弹窗"
+                            )
+                        }
+                    }
+                } else if (event.fallbackDocumentUris.isNotEmpty()) {
+                    val deleted = NoteImageStore.deleteFallbackDocuments(context, event.fallbackDocumentUris)
+                    if (deleted > 0) {
+                        viewModel.showMessage(deletedOriginalsMessage(deleted, event.isVideo))
+                    }
+                }
+            }
+
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> {
+                processApi29DeleteQueue(
+                    queue = event.mediaStoreUris,
+                    deletedSoFar = 0,
+                    fallbackDocs = event.fallbackDocumentUris,
+                    isVideo = event.isVideo
+                )
+            }
+
+            else -> {
+                val deleted = NoteImageStore.deleteFallbackDocuments(
+                    context,
+                    event.mediaStoreUris + event.fallbackDocumentUris
+                )
+                if (deleted > 0) {
+                    viewModel.showMessage(deletedOriginalsMessage(deleted, event.isVideo))
+                }
+            }
+        }
+    }
     val videoPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -345,7 +579,7 @@ fun BulletNotesScreen(
             viewModel.clearPendingVideoPick()
         }
     }
-    fun launchVideoPickerForNote(noteId: Long) {
+    fun openSystemVideoPickerForNote(noteId: Long) {
         viewModel.prepareVideoPickForNote(noteId)
         val usePhotoPicker = runCatching {
             ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
@@ -378,6 +612,46 @@ fun BulletNotesScreen(
                 viewModel.showMessage("无法打开系统视频选择器")
             }
         }
+    }
+    val videoMediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val targetId = pendingVideoPickAfterPermNoteId
+        pendingVideoPickAfterPermNoteId = null
+        if (targetId != null) {
+            openSystemVideoPickerForNote(targetId)
+        }
+    }
+    fun launchVideoPickerForNote(noteId: Long) {
+        // 首次选视频时按需申请读取视频与位置元数据权限（用于保留完整 GPS 与自动定位删除原视频），
+        // 每次会话最多引导一次，无论是否授权均直接打开视频选择器，绝不阻断选片。
+        if (!hasPromptedVideoMediaPermissions) {
+            val desiredPermissions = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> listOf(
+                    Manifest.permission.READ_MEDIA_VIDEO,
+                    Manifest.permission.ACCESS_MEDIA_LOCATION,
+                    Manifest.permission.POST_NOTIFICATIONS
+                )
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> listOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.ACCESS_MEDIA_LOCATION
+                )
+                else -> listOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                )
+            }
+            val missing = desiredPermissions.filter { perm ->
+                ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                hasPromptedVideoMediaPermissions = true
+                pendingVideoPickAfterPermNoteId = noteId
+                videoMediaPermissionLauncher.launch(missing.toTypedArray())
+                return
+            }
+        }
+        openSystemVideoPickerForNote(noteId)
     }
     var showExactAlarmPermissionDialog by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
@@ -1570,6 +1844,10 @@ fun BulletNotesScreen(
             backupFiles = backupFiles,
             backupFolderName = backupFolderName,
             memoryCurveConfig = memoryCurveConfig,
+            autoDeleteOriginalPhotos = autoDeleteOriginalPhotos,
+            onSetAutoDeleteOriginalPhotos = { viewModel.setAutoDeleteOriginalPhotos(it) },
+            autoDeleteOriginalVideos = autoDeleteOriginalVideos,
+            onSetAutoDeleteOriginalVideos = { viewModel.setAutoDeleteOriginalVideos(it) },
             onSelectThemeMode = onSelectThemeMode,
             onStartLanServer = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

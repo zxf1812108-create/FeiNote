@@ -127,13 +127,14 @@ private enum class SecuritySubMode(val label: String) {
 
 private enum class ToolsSubMode(val label: String) {
     MEMORY("记忆"),
-    DICTIONARY("词典")
+    DICTIONARY("词典"),
+    MEDIA("媒体")
 }
 
 /**
  * 长按回收站弹出的统一「设置」弹窗：
  * - 顶部提供浅色/深色/墨水屏主题即时切换与关闭按钮；
- * - 内部通过 3 段清晰一级标签整合「直连（默认）」「安全（同步 / 备份 / 加密）」「工具（记忆 / 词典）」，消除功能交叉与多层弹窗跳转。
+ * - 内部通过 3 段清晰一级标签整合「直连（默认）」「安全（同步 / 备份 / 加密）」「工具（记忆 / 词典 / 媒体）」，消除功能交叉与多层弹窗跳转。
  */
 @Composable
 fun UnifiedSettingsDialog(
@@ -143,6 +144,10 @@ fun UnifiedSettingsDialog(
     backupFiles: List<BackupManager.BackupFile>,
     backupFolderName: String?,
     memoryCurveConfig: MemoryCurveConfig,
+    autoDeleteOriginalPhotos: Boolean,
+    onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
+    autoDeleteOriginalVideos: Boolean,
+    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onStartLanServer: () -> Unit,
     onStopLanServer: () -> Unit,
@@ -377,7 +382,11 @@ fun UnifiedSettingsDialog(
                             subMode = toolsSubMode,
                             onSelectSubMode = { toolsSubMode = it },
                             memoryCurveConfig = memoryCurveConfig,
-                            onSaveMemoryCurveConfig = onSaveMemoryCurveConfig
+                            onSaveMemoryCurveConfig = onSaveMemoryCurveConfig,
+                            autoDeleteOriginalPhotos = autoDeleteOriginalPhotos,
+                            onSetAutoDeleteOriginalPhotos = onSetAutoDeleteOriginalPhotos,
+                            autoDeleteOriginalVideos = autoDeleteOriginalVideos,
+                            onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos
                         )
                     }
                 }
@@ -2152,7 +2161,11 @@ private fun ToolsTabContent(
     subMode: ToolsSubMode,
     onSelectSubMode: (ToolsSubMode) -> Unit,
     memoryCurveConfig: MemoryCurveConfig,
-    onSaveMemoryCurveConfig: (MemoryCurveConfig) -> Unit
+    onSaveMemoryCurveConfig: (MemoryCurveConfig) -> Unit,
+    autoDeleteOriginalPhotos: Boolean,
+    onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
+    autoDeleteOriginalVideos: Boolean,
+    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit
 ) {
     val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
@@ -2160,7 +2173,7 @@ private fun ToolsTabContent(
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部二级分段切换：记忆 / 词典
+        // 顶部二级分段切换：记忆 / 词典 / 媒体
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2228,6 +2241,153 @@ private fun ToolsTabContent(
                 )
 
                 ToolsSubMode.DICTIONARY -> DictionarySettingsTabContent()
+
+                ToolsSubMode.MEDIA -> MediaSettingsTabContent(
+                    autoDeleteOriginalPhotos = autoDeleteOriginalPhotos,
+                    onSetAutoDeleteOriginalPhotos = onSetAutoDeleteOriginalPhotos,
+                    autoDeleteOriginalVideos = autoDeleteOriginalVideos,
+                    onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaSettingsTabContent(
+    autoDeleteOriginalPhotos: Boolean,
+    onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
+    autoDeleteOriginalVideos: Boolean,
+    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit
+) {
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "导入后自动清理原文件",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onSetAutoDeleteOriginalPhotos(!autoDeleteOriginalPhotos) },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = autoDeleteOriginalPhotos,
+                        onCheckedChange = { checked -> onSetAutoDeleteOriginalPhotos(checked) },
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "导入照片后自动删除原图",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = contentColor
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onSetAutoDeleteOriginalVideos(!autoDeleteOriginalVideos) },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = autoDeleteOriginalVideos,
+                        onCheckedChange = { checked -> onSetAutoDeleteOriginalVideos(checked) },
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "导入视频后自动删除原视频",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = contentColor
+                    )
+                }
+                Text(
+                    text = "仅在压缩落盘、校验完整并成功写入笔记后，才自动删除对应的系统相册原图/原视频；导入失败或中途取消绝不删原文件。Android 11 及以上系统因安全机制会弹出一次系统确认框，轻点「允许」即可删除。",
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 17.sp,
+                    color = mutedText
+                )
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "照片 · Q85 高清均衡档",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Text(
+                    text = "• 常规照片长边最高 2560px，长图 2880px，超长截屏按短边 ≤ 1440px 保真缩放\n• JPEG 85 质量压缩，700 KB 以内正向 JPEG 原样保留，完整保留拍摄参数与 GPS",
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 18.sp,
+                    color = mutedText
+                )
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "视频 · 1080p H.265 丝滑档",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Text(
+                    text = "• 短边最高 1080p，保留原帧率（最高 60fps），优先 H.265 编码（设备不支持自动回退 H.264），HDR 自动转 SDR\n• 低码率合规 MP4 免重编码直接无损保留；完整保留拍摄时间与 GPS 地理位置\n• 不限时长与体积（按手机剩余存储空间自动保护），优先直读转码免占双倍临时空间",
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 18.sp,
+                    color = mutedText
+                )
             }
         }
     }

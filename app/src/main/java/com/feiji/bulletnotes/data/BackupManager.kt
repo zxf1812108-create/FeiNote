@@ -927,7 +927,7 @@ object BackupManager {
                     true
                 } else {
                     val doc = filesByName[att.name] ?: filesByName[internalFile]
-                    if (doc == null || doc.size > NoteVideoStore.MAX_COMPRESSED_VIDEO_BYTES * 2) {
+                    if (doc == null) {
                         false
                     } else {
                         val ok = runCatching {

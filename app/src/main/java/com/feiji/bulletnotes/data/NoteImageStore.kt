@@ -1,12 +1,20 @@
 package com.feiji.bulletnotes.data
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.LruCache
+import androidx.core.content.ContextCompat
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
@@ -46,9 +54,10 @@ data class NoteImageAttachment(
 }
 
 /**
- * 飞记本地私有图片存储、朋友圈级压缩、附件命名与解码中心（纯 Android 标准库，零新增第三方依赖）：
+ * 飞记本地私有图片存储、高质量归档压缩、附件命名与解码中心（纯 Android 标准库，零新增第三方依赖）：
  * - 统一存放在应用私有目录 filesDir/note_images/，规避相册权限失效与被系统清理；
- * - 压缩策略与微信朋友圈（Luban 算法）保持一致：常规图长边约 1280px、超长截屏按短边 <= 1080px 防文字模糊，JPEG 质量 78；
+ * - 压缩策略面向“删原图长期归档”：常规图长边 2560px、中等长图 2880px、超长截屏短边 <= 1440px，JPEG 质量 85；
+ * - 小体积正向 JPEG 跳过二次重压缩，并完整保留拍摄时间、相机参数与 GPS 位置等 EXIF 元数据；
  * - 存储名与可读显示名解耦，支持 yyMMdd-1 默认命名及退出编辑时按末尾 @标签 重命名为 yyMMdd-标签1；
  * - 内置多档分辨率有界 LruCache（缩略图 / 单图 / 全屏），多图流畅不 OOM；
  * - 提供同 Wi-Fi 增量同步读写接口与孤儿图片延迟垃圾回收。
@@ -59,14 +68,34 @@ object NoteImageStore {
     const val ATTACHMENT_TYPE_IMAGE = "image"
     const val ATTACHMENT_TYPE_VIDEO = "video"
     private const val IMAGE_DIR_NAME = "note_images"
-    private const val MOMENTS_NORMAL_LONG_EDGE = 1280
-    private const val MOMENTS_TALL_LONG_EDGE = 1600
-    private const val MOMENTS_SHORT_EDGE_LIMIT = 1080
-    private const val MOMENTS_HARD_MAX_EDGE = 8192
-    private const val MOMENTS_JPEG_QUALITY = 78
+    private const val PREFS_NAME = "feiji_bullet_notes_prefs"
+    private const val KEY_AUTO_DELETE_ORIGINAL_PHOTOS = "auto_delete_original_photos_v1"
+    private const val ARCHIVE_NORMAL_LONG_EDGE = 2560
+    private const val ARCHIVE_TALL_LONG_EDGE = 2880
+    private const val ARCHIVE_SHORT_EDGE_LIMIT = 1440
+    private const val ARCHIVE_HARD_MAX_EDGE = 8192
+    private const val ARCHIVE_JPEG_QUALITY = 85
+    private const val PASSTHROUGH_MAX_BYTES = 700L * 1024L
     private const val MAX_TAG_LENGTH = 16
-    const val MAX_SYNC_IMAGE_BYTES = 5 * 1024 * 1024
+    const val MAX_SYNC_IMAGE_BYTES = 32 * 1024 * 1024
+    private const val MIN_FREE_SPACE_BUFFER_BYTES = 32L * 1024L * 1024L
     const val DEFAULT_GC_GRACE_PERIOD_MS = 5 * 60 * 1000L
+
+    data class ImportedImageResult(
+        val filename: String,
+        val mediaStoreUri: Uri?,
+        val fallbackDocumentUri: Uri?
+    )
+
+    fun isAutoDeleteOriginalPhotosEnabled(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_AUTO_DELETE_ORIGINAL_PHOTOS, true)
+    }
+
+    fun setAutoDeleteOriginalPhotosEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_AUTO_DELETE_ORIGINAL_PHOTOS, enabled).apply()
+    }
 
     private val validFilenameRegex = Regex("""^[a-zA-Z0-9_-]{4,64}\.(?:webp|jpg|jpeg|png)$""")
     private val validVideoFilenameRegex = Regex("""^[a-zA-Z0-9_-]{4,64}\.mp4$""")
@@ -373,26 +402,48 @@ object NoteImageStore {
     }
 
     /**
-     * 按微信朋友圈（Luban）压缩策略导入并压缩所选图片到私有目录：
+     * 按高质量归档策略导入并压缩所选图片到私有目录：
      * - 自动校正 EXIF 旋转/翻转；
-     * - 常规图（宽高比 <= 2）长边压至 1280px 以内；
-     * - 较长图（宽高比 2..3）长边 <= 1600px 且短边 <= 1080px；
-     * - 超长截屏（宽高比 > 3）短边 <= 1080px，保留文字可读性；
-     * - 以 JPEG 质量 78 编码原子落盘，返回唯一存储文件名（如 `a1b2c3d4e5f67890.jpg`）。
+     * - 常规图（宽高比 <= 2）长边压至 2560px 以内；
+     * - 较长图（宽高比 2..3）长边 <= 2880px 且短边 <= 1440px；
+     * - 超长截屏（宽高比 > 3）短边 <= 1440px，保留文字锐利清晰；
+     * - 小体积且正向的 JPEG 直接原样保存跳过二次压缩；重编码时以 JPEG 质量 85 落盘并完整回写拍摄参数与 GPS EXIF；
+     * - 同步解析可供系统删除原图使用的 MediaStore / SAF Uri。
      */
-    private const val MAX_SOURCE_IMAGE_BYTES = 50L * 1024L * 1024L
+    suspend fun importImage(context: Context, uri: Uri): Result<String> {
+        return importImageWithSource(context, uri).map { it.filename }
+    }
 
-    suspend fun importImage(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun importImageWithSource(context: Context, uri: Uri): Result<ImportedImageResult> = withContext(Dispatchers.IO) {
         runCatching {
             val app = context.applicationContext
             val resolver = app.contentResolver
             val dir = getImageDir(app)
 
-            // 仅打开一次 ContentResolver 流并暂存到本地私有临时文件，
-            // 彻底规避部分云相册/OEM ContentProvider 不允许二次 openInputStream 以及 ExifInterface(InputStream) 兼容问题。
+            if (dir.usableSpace < MIN_FREE_SPACE_BUFFER_BYTES) {
+                error("手机剩余存储空间不足，无法导入图片")
+            }
+
+            val sourceMeta = querySourceMetadata(app, uri)
+            val preResolvedMediaUri = resolveDeletableMediaStoreUri(
+                context = app,
+                sourceUri = uri,
+                displayName = sourceMeta.displayName,
+                expectedSizeBytes = sourceMeta.sizeBytes
+            )
+            val fallbackDocUri = if (preResolvedMediaUri == null && isDeletableDocumentUri(app, uri)) {
+                uri
+            } else {
+                null
+            }
+
+            // 仅打开一次 ContentResolver 流并暂存到本地私有临时文件；
+            // Android 10+ 优先尝试 MediaStore.setRequireOriginal 以保留原始未抹除的 GPS 经纬度。
             val stagedFile = File(dir, "src_${System.currentTimeMillis()}_${secureRandom.nextInt(1_000_000)}.tmp")
             try {
-                val copiedBytes = resolver.openInputStream(uri)?.use { input ->
+                val inputStream = openOriginalAwareInputStream(app, uri, preResolvedMediaUri)
+                    ?: error("无法读取所选图片")
+                val copiedBytes = inputStream.use { input ->
                     FileOutputStream(stagedFile).use { output ->
                         val buffer = ByteArray(16 * 1024)
                         var total = 0L
@@ -400,19 +451,23 @@ object NoteImageStore {
                             val read = input.read(buffer)
                             if (read <= 0) break
                             total += read
-                            if (total > MAX_SOURCE_IMAGE_BYTES) {
-                                error("图片文件过大")
-                            }
                             output.write(buffer, 0, read)
                         }
                         output.flush()
                         total
                     }
-                } ?: error("无法读取所选图片")
+                }
 
                 if (copiedBytes <= 0L) {
                     error("所选图片内容为空")
                 }
+
+                val finalMediaUri = preResolvedMediaUri ?: resolveDeletableMediaStoreUri(
+                    context = app,
+                    sourceUri = uri,
+                    displayName = sourceMeta.displayName,
+                    expectedSizeBytes = copiedBytes
+                )
 
                 val orientation = runCatching {
                     ExifInterface(stagedFile.absolutePath).getAttributeInt(
@@ -438,53 +493,373 @@ object NoteImageStore {
                 val orientedH = if (swapDims) rawW else rawH
                 val (targetW, targetH) = computeMomentsTargetSize(orientedW, orientedH)
 
-                val sampleSize = computeInSampleSizeForTarget(
-                    rawW = orientedW,
-                    rawH = orientedH,
-                    targetW = targetW,
-                    targetH = targetH
-                )
-                val decodeOpts = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val decoded = BitmapFactory.decodeFile(stagedFile.absolutePath, decodeOpts)
-                    ?: error("图片解码失败")
-
-                val finalBitmap = transformBitmapToMomentsSize(
-                    source = decoded,
-                    exifOrientation = orientation,
-                    targetW = targetW,
-                    targetH = targetH
-                )
                 val filename = generateUniqueJpegFilename(dir)
                 val targetFile = File(dir, filename)
                 val tempFile = File(dir, "$filename.tmp")
 
-                try {
-                    FileOutputStream(tempFile).use { fos ->
-                        val ok = finalBitmap.compress(Bitmap.CompressFormat.JPEG, MOMENTS_JPEG_QUALITY, fos)
-                        if (!ok) error("图片压缩失败")
-                        fos.fd.sync()
-                    }
-                    if (!tempFile.renameTo(targetFile)) {
-                        tempFile.copyTo(targetFile, overwrite = true)
+                val isUpright = orientation == ExifInterface.ORIENTATION_NORMAL ||
+                    orientation == ExifInterface.ORIENTATION_UNDEFINED
+                val isJpegMime = boundsOpts.outMimeType.equals("image/jpeg", ignoreCase = true) ||
+                    boundsOpts.outMimeType.equals("image/jpg", ignoreCase = true)
+                val canPassthrough = isJpegMime &&
+                    isUpright &&
+                    orientedW <= targetW &&
+                    orientedH <= targetH &&
+                    copiedBytes <= PASSTHROUGH_MAX_BYTES
+
+                if (canPassthrough) {
+                    try {
+                        stagedFile.inputStream().use { input ->
+                            FileOutputStream(tempFile).use { fos ->
+                                input.copyTo(fos)
+                                fos.fd.sync()
+                            }
+                        }
+                        if (!tempFile.renameTo(targetFile)) {
+                            tempFile.copyTo(targetFile, overwrite = true)
+                            tempFile.delete()
+                        }
+                    } catch (e: Throwable) {
                         tempFile.delete()
+                        throw e
                     }
-                } catch (e: Throwable) {
-                    tempFile.delete()
-                    throw e
-                } finally {
-                    if (finalBitmap !== decoded) {
-                        finalBitmap.recycle()
+                } else {
+                    val sampleSize = computeInSampleSizeForTarget(
+                        rawW = orientedW,
+                        rawH = orientedH,
+                        targetW = targetW,
+                        targetH = targetH
+                    )
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
                     }
-                    decoded.recycle()
+                    val decoded = BitmapFactory.decodeFile(stagedFile.absolutePath, decodeOpts)
+                        ?: error("图片解码失败")
+
+                    val finalBitmap = transformBitmapToMomentsSize(
+                        source = decoded,
+                        exifOrientation = orientation,
+                        targetW = targetW,
+                        targetH = targetH
+                    )
+
+                    try {
+                        val finalW = finalBitmap.width
+                        val finalH = finalBitmap.height
+                        FileOutputStream(tempFile).use { fos ->
+                            val ok = finalBitmap.compress(Bitmap.CompressFormat.JPEG, ARCHIVE_JPEG_QUALITY, fos)
+                            if (!ok) error("图片压缩失败")
+                            fos.fd.sync()
+                        }
+                        copyExifAndGps(
+                            sourceFile = stagedFile,
+                            destFile = tempFile,
+                            targetW = finalW,
+                            targetH = finalH
+                        )
+                        if (!tempFile.renameTo(targetFile)) {
+                            tempFile.copyTo(targetFile, overwrite = true)
+                            tempFile.delete()
+                        }
+                    } catch (e: Throwable) {
+                        tempFile.delete()
+                        throw e
+                    } finally {
+                        if (finalBitmap !== decoded) {
+                            finalBitmap.recycle()
+                        }
+                        decoded.recycle()
+                    }
                 }
 
                 notifyImagesUpdated()
-                filename
+                ImportedImageResult(
+                    filename = filename,
+                    mediaStoreUri = finalMediaUri,
+                    fallbackDocumentUri = if (finalMediaUri == null) fallbackDocUri else null
+                )
             } finally {
                 stagedFile.delete()
+            }
+        }
+    }
+
+    private data class SourcePhotoMetadata(
+        val displayName: String?,
+        val sizeBytes: Long?
+    )
+
+    private fun querySourceMetadata(context: Context, uri: Uri): SourcePhotoMetadata {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else null
+                    SourcePhotoMetadata(name, size)
+                } else {
+                    SourcePhotoMetadata(null, null)
+                }
+            } ?: SourcePhotoMetadata(null, null)
+        }.getOrDefault(SourcePhotoMetadata(null, null))
+    }
+
+    private fun hasMediaReadPermission(context: Context): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun openOriginalAwareInputStream(
+        context: Context,
+        sourceUri: Uri,
+        resolvedMediaUri: Uri?
+    ): java.io.InputStream? {
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val hasLocationPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_MEDIA_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasLocationPerm) {
+                val originalCandidate = resolvedMediaUri ?: sourceUri
+                if (originalCandidate.authority == MediaStore.AUTHORITY) {
+                    val stream = runCatching {
+                        resolver.openInputStream(MediaStore.setRequireOriginal(originalCandidate))
+                    }.getOrNull()
+                    if (stream != null) return stream
+                }
+            }
+        }
+        return resolver.openInputStream(sourceUri)
+    }
+
+    private fun isDeletableDocumentUri(context: Context, uri: Uri): Boolean {
+        if (!DocumentsContract.isDocumentUri(context, uri)) return false
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    val flags = cursor.getInt(0)
+                    (flags and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
+                } else {
+                    false
+                }
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun verifyMediaStoreUriMatches(
+        context: Context,
+        mediaUri: Uri,
+        expectedSizeBytes: Long?
+    ): Boolean {
+        if (!hasMediaReadPermission(context)) return true
+        return runCatching {
+            context.contentResolver.query(
+                mediaUri,
+                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use false
+                if (expectedSizeBytes == null || expectedSizeBytes <= 0L) return@use true
+                val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                if (sizeIdx < 0 || cursor.isNull(sizeIdx)) return@use true
+                val actualSize = cursor.getLong(sizeIdx)
+                actualSize <= 0L || actualSize == expectedSizeBytes
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 将系统选图返回的各类 Uri（Photo Picker、Media DocumentsProvider、MediaStore）解析为可由
+     * MediaStore.createDeleteRequest / ContentResolver.delete 删除的真实外部图片 MediaStore Uri。
+     */
+    private fun resolveDeletableMediaStoreUri(
+        context: Context,
+        sourceUri: Uri,
+        displayName: String?,
+        expectedSizeBytes: Long?
+    ): Uri? {
+        val authority = sourceUri.authority ?: return null
+        val path = sourceUri.path.orEmpty()
+
+        // 1. 已经是标准外部 MediaStore Uri
+        if (authority == MediaStore.AUTHORITY &&
+            (path.contains("/external/images/media/") || path.contains("/external_primary/images/media/"))
+        ) {
+            return sourceUri
+        }
+
+        // 2. SAF MediaDocumentsProvider（ACTION_OPEN_DOCUMENT / ACTION_GET_CONTENT）
+        if (authority == "com.android.providers.media.documents") {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val mapped = runCatching { MediaStore.getMediaUri(context, sourceUri) }.getOrNull()
+                if (mapped != null) return mapped
+            }
+            val docId = runCatching { DocumentsContract.getDocumentId(sourceUri) }.getOrNull()
+            if (docId != null && docId.startsWith("image:")) {
+                val id = docId.substringAfter("image:").toLongOrNull()
+                if (id != null && id > 0L) {
+                    return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                }
+            }
+        }
+
+        // 3. Android Photo Picker 本地照片 Uri（如 content://media/picker/0/com.android.providers.media.photopicker/media/<id>）
+        if (authority == MediaStore.AUTHORITY &&
+            (path.startsWith("/picker/") || path.startsWith("/picker_get_content/"))
+        ) {
+            val segments = sourceUri.pathSegments
+            val isLocalPicker = segments.any {
+                it.equals("com.android.providers.media.photopicker", ignoreCase = true) ||
+                    it.equals("local", ignoreCase = true)
+            }
+            if (isLocalPicker) {
+                val mediaId = segments.lastOrNull()?.toLongOrNull()
+                if (mediaId != null && mediaId > 0L) {
+                    val candidate = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
+                    if (verifyMediaStoreUriMatches(context, candidate, expectedSizeBytes)) {
+                        return candidate
+                    }
+                }
+            }
+        }
+
+        // 4. 拥有媒体读取权限时，按「文件名 + 精确字节大小」在 MediaStore 中兜底反查（仅唯一匹配时返回，绝不误删）
+        if (hasMediaReadPermission(context) &&
+            !displayName.isNullOrBlank() &&
+            expectedSizeBytes != null &&
+            expectedSizeBytes > 0L
+        ) {
+            return runCatching {
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND ${MediaStore.Images.Media.SIZE} = ?",
+                    arrayOf(displayName, expectedSizeBytes.toString()),
+                    null
+                )?.use { cursor ->
+                    if (cursor.count == 1 && cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        if (id > 0L) {
+                            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+        }
+
+        return null
+    }
+
+    /** 直接删除 SAF 文档或旧版 Android MediaStore 原图，返回成功删除数量。 */
+    suspend fun deleteFallbackDocuments(context: Context, documentUris: List<Uri>): Int = withContext(Dispatchers.IO) {
+        var deleted = 0
+        val resolver = context.applicationContext.contentResolver
+        for (docUri in documentUris) {
+            val ok = runCatching {
+                if (DocumentsContract.isDocumentUri(context, docUri)) {
+                    DocumentsContract.deleteDocument(resolver, docUri)
+                } else {
+                    resolver.delete(docUri, null, null) > 0
+                }
+            }.getOrDefault(false)
+            if (ok) deleted++
+        }
+        deleted
+    }
+
+    /** 将原图的拍摄时间、相机曝光参数与 GPS 位置信息完整回写到压缩后的 JPEG 文件中。 */
+    private fun copyExifAndGps(
+        sourceFile: File,
+        destFile: File,
+        targetW: Int,
+        targetH: Int
+    ) {
+        runCatching {
+            val src = ExifInterface(sourceFile.absolutePath)
+            val dst = ExifInterface(destFile.absolutePath)
+            val tagsToCopy = arrayOf(
+                ExifInterface.TAG_DATETIME,
+                ExifInterface.TAG_DATETIME_ORIGINAL,
+                ExifInterface.TAG_DATETIME_DIGITIZED,
+                ExifInterface.TAG_SUBSEC_TIME,
+                ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+                ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+                "OffsetTime",
+                "OffsetTimeOriginal",
+                "OffsetTimeDigitized",
+                ExifInterface.TAG_MAKE,
+                ExifInterface.TAG_MODEL,
+                "LensMake",
+                "LensModel",
+                ExifInterface.TAG_SOFTWARE,
+                ExifInterface.TAG_ARTIST,
+                ExifInterface.TAG_COPYRIGHT,
+                ExifInterface.TAG_IMAGE_DESCRIPTION,
+                ExifInterface.TAG_USER_COMMENT,
+                ExifInterface.TAG_EXPOSURE_TIME,
+                ExifInterface.TAG_F_NUMBER,
+                ExifInterface.TAG_ISO_SPEED_RATINGS,
+                "PhotographicSensitivity",
+                ExifInterface.TAG_FOCAL_LENGTH,
+                "FocalLengthIn35mmFilm",
+                ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+                ExifInterface.TAG_METERING_MODE,
+                ExifInterface.TAG_FLASH,
+                ExifInterface.TAG_WHITE_BALANCE,
+                ExifInterface.TAG_LIGHT_SOURCE,
+                ExifInterface.TAG_EXPOSURE_PROGRAM,
+                ExifInterface.TAG_EXPOSURE_MODE,
+                ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+                ExifInterface.TAG_SCENE_CAPTURE_TYPE,
+                ExifInterface.TAG_GPS_LATITUDE,
+                ExifInterface.TAG_GPS_LATITUDE_REF,
+                ExifInterface.TAG_GPS_LONGITUDE,
+                ExifInterface.TAG_GPS_LONGITUDE_REF,
+                ExifInterface.TAG_GPS_ALTITUDE,
+                ExifInterface.TAG_GPS_ALTITUDE_REF,
+                ExifInterface.TAG_GPS_TIMESTAMP,
+                ExifInterface.TAG_GPS_DATESTAMP,
+                ExifInterface.TAG_GPS_PROCESSING_METHOD
+            )
+            var copiedAny = false
+            for (tag in tagsToCopy) {
+                val value = src.getAttribute(tag)
+                if (!value.isNullOrEmpty()) {
+                    dst.setAttribute(tag, value)
+                    copiedAny = true
+                }
+            }
+            if (copiedAny) {
+                // 像素已在 transformBitmapToMomentsSize 中旋正，方向必须写为正向，避免二次旋转
+                dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                dst.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, targetW.toString())
+                dst.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, targetH.toString())
+                dst.saveAttributes()
             }
         }
     }
@@ -704,37 +1079,37 @@ object NoteImageStore {
         val ratio = longSide.toFloat() / shortSide.toFloat()
 
         val scale = when {
-            // 常规照片：长边压到 1280px（朋友圈标准）
+            // 常规照片：长边压到 2560px（2.5K 高清归档）
             ratio <= 2.0f -> {
-                if (longSide > MOMENTS_NORMAL_LONG_EDGE) {
-                    MOMENTS_NORMAL_LONG_EDGE.toFloat() / longSide.toFloat()
+                if (longSide > ARCHIVE_NORMAL_LONG_EDGE) {
+                    ARCHIVE_NORMAL_LONG_EDGE.toFloat() / longSide.toFloat()
                 } else {
                     1f
                 }
             }
-            // 中等比例长图：同时约束长边 <= 1600px、短边 <= 1080px
+            // 中等比例长图：同时约束长边 <= 2880px、短边 <= 1440px
             ratio <= 3.0f -> {
-                val sLong = if (longSide > MOMENTS_TALL_LONG_EDGE) {
-                    MOMENTS_TALL_LONG_EDGE.toFloat() / longSide.toFloat()
+                val sLong = if (longSide > ARCHIVE_TALL_LONG_EDGE) {
+                    ARCHIVE_TALL_LONG_EDGE.toFloat() / longSide.toFloat()
                 } else {
                     1f
                 }
-                val sShort = if (shortSide > MOMENTS_SHORT_EDGE_LIMIT) {
-                    MOMENTS_SHORT_EDGE_LIMIT.toFloat() / shortSide.toFloat()
+                val sShort = if (shortSide > ARCHIVE_SHORT_EDGE_LIMIT) {
+                    ARCHIVE_SHORT_EDGE_LIMIT.toFloat() / shortSide.toFloat()
                 } else {
                     1f
                 }
                 min(sLong, sShort)
             }
-            // 超长截屏：仅限制短边 <= 1080px（并兜底极长边 <= 8192px），防止文字模糊
+            // 超长截屏：仅限制短边 <= 1440px（并兜底极长边 <= 8192px），保持文字锐利清晰
             else -> {
-                val sShort = if (shortSide > MOMENTS_SHORT_EDGE_LIMIT) {
-                    MOMENTS_SHORT_EDGE_LIMIT.toFloat() / shortSide.toFloat()
+                val sShort = if (shortSide > ARCHIVE_SHORT_EDGE_LIMIT) {
+                    ARCHIVE_SHORT_EDGE_LIMIT.toFloat() / shortSide.toFloat()
                 } else {
                     1f
                 }
-                val sHard = if (longSide > MOMENTS_HARD_MAX_EDGE) {
-                    MOMENTS_HARD_MAX_EDGE.toFloat() / longSide.toFloat()
+                val sHard = if (longSide > ARCHIVE_HARD_MAX_EDGE) {
+                    ARCHIVE_HARD_MAX_EDGE.toFloat() / longSide.toFloat()
                 } else {
                     1f
                 }

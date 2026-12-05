@@ -23,6 +23,7 @@ import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.NoteVideoStore
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
+import com.feiji.bulletnotes.data.VideoImportForegroundService
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.data.WifiAutoSyncManager
 import kotlinx.coroutines.CancellationException
@@ -90,6 +91,28 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     fun updateMemoryCurveConfig(config: MemoryCurveConfig) {
         val saved = MemoryCurvePreferences.save(getApplication(), config)
         _memoryCurveConfig.value = saved
+    }
+
+    // 导入照片后是否自动删除相册原图（默认开启）
+    private val _autoDeleteOriginalPhotos = MutableStateFlow(
+        NoteImageStore.isAutoDeleteOriginalPhotosEnabled(application)
+    )
+    val autoDeleteOriginalPhotos: StateFlow<Boolean> = _autoDeleteOriginalPhotos.asStateFlow()
+
+    fun setAutoDeleteOriginalPhotos(enabled: Boolean) {
+        NoteImageStore.setAutoDeleteOriginalPhotosEnabled(getApplication(), enabled)
+        _autoDeleteOriginalPhotos.value = enabled
+    }
+
+    // 导入视频后是否自动删除相册原视频（默认开启）
+    private val _autoDeleteOriginalVideos = MutableStateFlow(
+        NoteVideoStore.isAutoDeleteOriginalVideosEnabled(application)
+    )
+    val autoDeleteOriginalVideos: StateFlow<Boolean> = _autoDeleteOriginalVideos.asStateFlow()
+
+    fun setAutoDeleteOriginalVideos(enabled: Boolean) {
+        NoteVideoStore.setAutoDeleteOriginalVideosEnabled(getApplication(), enabled)
+        _autoDeleteOriginalVideos.value = enabled
     }
 
     // 搜索结果：仅包含未删除、符合指定标识符集合且正文匹配关键词的笔记。
@@ -186,6 +209,14 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         val updatedAttachments: List<NoteImageAttachment>
     )
 
+    data class PendingOriginalPhotoDeleteEvent(
+        val eventId: Long,
+        val mediaStoreUris: List<Uri>,
+        val fallbackDocumentUris: List<Uri>,
+        val totalImportedCount: Int,
+        val isVideo: Boolean = false
+    )
+
     data class VideoImportState(
         val noteId: Long,
         val progress: Int
@@ -201,6 +232,14 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     val importingVideoState: StateFlow<VideoImportState?> = _importingVideoState.asStateFlow()
     private val _imageImportCompleted = MutableStateFlow<ImageImportEvent?>(null)
     val imageImportCompleted: StateFlow<ImageImportEvent?> = _imageImportCompleted.asStateFlow()
+    private val _pendingOriginalPhotoDelete = MutableStateFlow<PendingOriginalPhotoDeleteEvent?>(null)
+    val pendingOriginalPhotoDelete: StateFlow<PendingOriginalPhotoDeleteEvent?> = _pendingOriginalPhotoDelete.asStateFlow()
+
+    fun clearPendingOriginalPhotoDelete(eventId: Long) {
+        if (_pendingOriginalPhotoDelete.value?.eventId == eventId) {
+            _pendingOriginalPhotoDelete.value = null
+        }
+    }
 
     private val backupMutex = Mutex()
     private val webDavMutex = Mutex()
@@ -1535,12 +1574,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             _importingImageNoteId.value = targetNoteId
             try {
                 val app = getApplication<Application>()
-                val importedFiles = ArrayList<String>(uris.size)
+                val importedResults = ArrayList<NoteImageStore.ImportedImageResult>(uris.size)
                 var failedCount = 0
                 for (uri in uris) {
-                    val file = NoteImageStore.importImage(app, uri).getOrNull()
-                    if (file != null) {
-                        importedFiles.add(file)
+                    val result = NoteImageStore.importImageWithSource(app, uri).getOrNull()
+                    if (result != null) {
+                        importedResults.add(result)
                     } else {
                         failedCount++
                     }
@@ -1550,14 +1589,14 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
                 var appendedCount = 0
                 var shouldNotifySync = false
-                if (importedFiles.isNotEmpty()) {
+                if (importedResults.isNotEmpty()) {
                     contentWriteMutex.withLock {
                         val latest = noteDao.getNoteById(targetNoteId)
                         if (latest != null && !latest.isDeleted) {
                             val currentAttachments = NoteImageStore.parseAttachments(latest.attachmentsJson)
                             if (currentAttachments.any { it.isVideo }) {
-                                for (file in importedFiles) {
-                                    runCatching { NoteImageStore.resolveSafeImageFile(app, file)?.delete() }
+                                for (item in importedResults) {
+                                    runCatching { NoteImageStore.resolveSafeImageFile(app, item.filename)?.delete() }
                                 }
                                 _userMessage.value = "已有视频的笔记不能再添加图片，请先删除视频"
                                 return@withLock
@@ -1572,8 +1611,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                                 existingNames.add(att.name)
                             }
 
-                            val added = ArrayList<NoteImageAttachment>(importedFiles.size)
-                            for (file in importedFiles) {
+                            val added = ArrayList<NoteImageAttachment>(importedResults.size)
+                            for (item in importedResults) {
+                                val file = item.filename
                                 val displayName = NoteImageStore.nextDefaultAttachmentName(
                                     dateString = latest.dateString,
                                     existingNames = existingNames,
@@ -1618,6 +1658,26 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     // 仍在编辑态时也立即异步镜像压缩图到外部「图片/」目录，不阻塞继续打字
                     syncImagesToBackupFolderAsync(app)
                 }
+
+                // 仅在压缩文件落盘且数据库提交成功后，再触发原图自动删除
+                if (appendedCount > 0 && _autoDeleteOriginalPhotos.value) {
+                    val mediaStoreUris = importedResults.mapNotNull { it.mediaStoreUri }.distinct()
+                    val fallbackDocUris = importedResults
+                        .filter { it.mediaStoreUri == null }
+                        .mapNotNull { it.fallbackDocumentUri }
+                        .distinct()
+                    if (mediaStoreUris.isNotEmpty() || fallbackDocUris.isNotEmpty()) {
+                        _pendingOriginalPhotoDelete.value = PendingOriginalPhotoDeleteEvent(
+                            eventId = System.currentTimeMillis(),
+                            mediaStoreUris = mediaStoreUris,
+                            fallbackDocumentUris = fallbackDocUris,
+                            totalImportedCount = appendedCount
+                        )
+                    } else if (failedCount == 0) {
+                        _userMessage.value = "图片已导入（云端或只读来源无法自动删除原图）"
+                    }
+                }
+
                 if (failedCount > 0) {
                     _userMessage.value = if (appendedCount == 0) {
                         "图片导入失败，请重试"
@@ -1675,6 +1735,17 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         activeVideoImportHandle = handle
         videoImportJob = viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
+            var fgServiceStarted = false
+            var currentProgress = 1
+            var fgTimerJob: Job? = null
+
+            fun ensureForegroundServiceStarted() {
+                if (!fgServiceStarted && !handle.cancelled) {
+                    fgServiceStarted = true
+                    VideoImportForegroundService.start(app, currentProgress)
+                }
+            }
+
             try {
                 // 前置互斥检查，避免白等转码
                 val preCheckNote = noteDao.getNoteById(targetNoteId)
@@ -1692,17 +1763,32 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                VideoImportForegroundService.setActiveCancelCallback { cancelVideoImport() }
+                // 超过 3 秒仍未完成时兜底拉起前台服务，极短小视频不闪烁通知
+                fgTimerJob = launch {
+                    delay(3_000L)
+                    ensureForegroundServiceStarted()
+                }
+
                 _importingVideoState.value = VideoImportState(noteId = targetNoteId, progress = 1)
                 val result = NoteVideoStore.importAndCompressVideo(
                     context = app,
                     uri = uri,
                     handle = handle,
+                    onLongTranscodeDetected = {
+                        // 探测到 >= 20 秒且需转码的长视频，趁应用尚在前台立即启动前台服务防后台查杀
+                        ensureForegroundServiceStarted()
+                    },
                     onProgress = { pct ->
                         if (!handle.cancelled) {
+                            currentProgress = pct
                             _importingVideoState.value = VideoImportState(
                                 noteId = targetNoteId,
                                 progress = pct
                             )
+                            if (fgServiceStarted) {
+                                VideoImportForegroundService.updateProgress(app, pct)
+                            }
                         }
                     }
                 )
@@ -1793,7 +1879,31 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (attached && _todayBackupPrompt.value == null) {
                     syncVideosToBackupFolderAsync(app)
                 }
+
+                // 仅在压缩视频落盘、封面生成且数据库提交成功后，再触发原视频自动删除
+                if (attached && _autoDeleteOriginalVideos.value) {
+                    val mediaStoreUris = listOfNotNull(imported.mediaStoreUri)
+                    val fallbackDocUris = if (mediaStoreUris.isEmpty()) {
+                        listOfNotNull(imported.fallbackDocumentUri)
+                    } else {
+                        emptyList()
+                    }
+                    if (mediaStoreUris.isNotEmpty() || fallbackDocUris.isNotEmpty()) {
+                        _pendingOriginalPhotoDelete.value = PendingOriginalPhotoDeleteEvent(
+                            eventId = System.currentTimeMillis(),
+                            mediaStoreUris = mediaStoreUris,
+                            fallbackDocumentUris = fallbackDocUris,
+                            totalImportedCount = 1,
+                            isVideo = true
+                        )
+                    } else {
+                        _userMessage.value = "视频已导入（云端或只读来源无法自动删除原视频）"
+                    }
+                }
             } finally {
+                fgTimerJob?.cancel()
+                VideoImportForegroundService.setActiveCancelCallback(null)
+                VideoImportForegroundService.stop(app)
                 if (activeVideoImportHandle === handle) {
                     activeVideoImportHandle = null
                 }

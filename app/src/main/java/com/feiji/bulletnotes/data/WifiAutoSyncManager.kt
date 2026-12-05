@@ -61,13 +61,14 @@ object WifiAutoSyncManager {
     private const val PROTOCOL_VERSION = 1
     private const val BEACON_INTERVAL_MS = 2_500L
     private const val PEER_SYNC_COOLDOWN_MS = 3_000L
+    private const val PEER_VIDEO_RESUME_COOLDOWN_MS = 10_000L
     private const val PEER_VIDEO_FAILURE_COOLDOWN_MS = 60_000L
     private const val UNICAST_REPLY_COOLDOWN_MS = 2_000L
     private const val TCP_CONNECT_TIMEOUT_MS = 4_000
     private const val TCP_READ_TIMEOUT_MS = 15_000
     private const val TCP_IMAGE_TIMEOUT_MS = 25_000
-    private const val TCP_VIDEO_CHUNK_TIMEOUT_MS = 30_000
-    private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
+    private const val TCP_VIDEO_CHUNK_TIMEOUT_MS = 60_000
+    private const val MAX_FRAME_BYTES = 36 * 1024 * 1024
     private const val MAX_IMAGES_PER_SESSION = 40
     private const val MAX_VIDEOS_PER_SESSION = 5
     private const val VIDEO_CHUNK_BYTES = 256 * 1024
@@ -77,8 +78,14 @@ object WifiAutoSyncManager {
     private const val VIDEO_FRAME_CHUNK: Byte = 12
     private const val VIDEO_FRAME_END: Byte = 13
     private const val VIDEO_FRAME_BATCH_DONE: Byte = 14
+    private const val VIDEO_FRAME_RESUME_ACK: Byte = 15
+    private const val VIDEO_FRAME_RESUME_CONFIRM: Byte = 16
+    private const val RESUME_ACK_STATUS_ACCEPT: Byte = 0
+    private const val RESUME_ACK_STATUS_SKIP: Byte = 1
     private const val VIDEO_DIR_INITIATOR_TO_RESPONDER: Byte = 1
     private const val VIDEO_DIR_RESPONDER_TO_INITIATOR: Byte = 2
+    private const val VIDEO_DIR_INITIATOR_TO_RESPONDER_ACK: Byte = 3
+    private const val VIDEO_DIR_RESPONDER_TO_INITIATOR_ACK: Byte = 4
     private const val VIDEO_GCM_IV_BYTES = 12
     private const val VIDEO_GCM_TAG_BITS = 128
     private const val GROUP_HMAC_DOMAIN = "feiji-wifi-sync-group-v1"
@@ -141,6 +148,7 @@ object WifiAutoSyncManager {
         val imageSyncCapable: Boolean = false,
         val availableImages: List<String>? = null,
         val videoSyncCapable: Boolean = false,
+        val videoResumeCapable: Boolean = false,
         val availableVideos: List<String>? = null
     )
 
@@ -572,12 +580,16 @@ object WifiAutoSyncManager {
                             sock.soTimeout = TCP_VIDEO_CHUNK_TIMEOUT_MS
                             val sessionKey = deriveVideoSessionKey(password, reqPacket.nonce)
                             val allowedVideoToCover = buildReferencedVideoCoverMapSnapshot()
-                            // 阶段 3A：接收发起端发送来的本机缺失视频
+                            val useVideoResume = reqPacket.videoResumeCapable
+                            // 阶段 3A：接收发起端发送来的本机缺失视频（两端均支持时启用断点续传）
                             val receiveRes = readEncryptedVideoBatch(
                                 input = input,
+                                output = output,
                                 sessionKey = sessionKey,
                                 nonce = reqPacket.nonce,
                                 direction = VIDEO_DIR_INITIATOR_TO_RESPONDER,
+                                ackDirection = VIDEO_DIR_INITIATOR_TO_RESPONDER_ACK,
+                                useResumeProtocol = useVideoResume,
                                 context = ctx,
                                 allowedVideoToCover = allowedVideoToCover
                             )
@@ -586,10 +598,13 @@ object WifiAutoSyncManager {
                                 // 阶段 3B：向发起端发送本机已有而对方缺失的视频
                                 val videosToSend = localVideoList.filter { it !in peerVideoSet }
                                 sendEncryptedVideoBatch(
+                                    input = input,
                                     output = output,
                                     sessionKey = sessionKey,
                                     nonce = reqPacket.nonce,
                                     direction = VIDEO_DIR_RESPONDER_TO_INITIATOR,
+                                    ackDirection = VIDEO_DIR_RESPONDER_TO_INITIATOR_ACK,
+                                    useResumeProtocol = useVideoResume,
                                     context = ctx,
                                     filenamesToSend = videosToSend
                                 )
@@ -627,6 +642,7 @@ object WifiAutoSyncManager {
         var imagesReceived = 0
         var videosReceived = 0
         var videoPhaseFailed = false
+        var videoMadePartialProgress = false
 
         syncMutex.withLock {
             if (!running.get() || activeIsEditingProvider?.invoke() == true) return
@@ -705,27 +721,40 @@ object WifiAutoSyncManager {
                         val sessionKey = deriveVideoSessionKey(password, nonce)
                         val localVideosAfterMerge = listLocalAvailableVideosSnapshot(ctx)
                         val videosToSend = localVideosAfterMerge.filter { it !in peerVideoSet }
-                        // 阶段 3A：向响应端流式发送本机已有而对方缺失的视频
-                        val sendOk = sendEncryptedVideoBatch(
+                        val useVideoResume = respPacket.videoResumeCapable
+                        // 阶段 3A：向响应端流式发送本机已有而对方缺失的视频（支持断点续传）
+                        val sendRes = sendEncryptedVideoBatch(
+                            input = input,
                             output = output,
                             sessionKey = sessionKey,
                             nonce = nonce,
                             direction = VIDEO_DIR_INITIATOR_TO_RESPONDER,
+                            ackDirection = VIDEO_DIR_INITIATOR_TO_RESPONDER_ACK,
+                            useResumeProtocol = useVideoResume,
                             context = ctx,
                             filenamesToSend = videosToSend
                         )
-                        if (sendOk && running.get()) {
+                        if (sendRes.madePartialProgress) {
+                            videoMadePartialProgress = true
+                        }
+                        if (sendRes.completedCleanly && running.get()) {
                             // 阶段 3B：流式接收响应端补发来的本机缺失视频
                             val allowedVideoToCover = buildReferencedVideoCoverMapSnapshot()
                             val receiveRes = readEncryptedVideoBatch(
                                 input = input,
+                                output = output,
                                 sessionKey = sessionKey,
                                 nonce = nonce,
                                 direction = VIDEO_DIR_RESPONDER_TO_INITIATOR,
+                                ackDirection = VIDEO_DIR_RESPONDER_TO_INITIATOR_ACK,
+                                useResumeProtocol = useVideoResume,
                                 context = ctx,
                                 allowedVideoToCover = allowedVideoToCover
                             )
                             videosReceived = receiveRes.savedCount
+                            if (receiveRes.madePartialProgress) {
+                                videoMadePartialProgress = true
+                            }
                             if (!receiveRes.completedCleanly) {
                                 videoPhaseFailed = true
                             }
@@ -748,8 +777,13 @@ object WifiAutoSyncManager {
         }
 
         if (videoPhaseFailed && videosReceived == 0) {
+            val backoffMs = if (videoMadePartialProgress) {
+                PEER_VIDEO_RESUME_COOLDOWN_MS
+            } else {
+                PEER_VIDEO_FAILURE_COOLDOWN_MS
+            }
             peerFailureBackoffUntil[peerDeviceId] =
-                (System.currentTimeMillis() + PEER_VIDEO_FAILURE_COOLDOWN_MS) to peerBeaconHash
+                (System.currentTimeMillis() + backoffMs) to peerBeaconHash
         } else if (videosReceived > 0) {
             peerFailureBackoffUntil.remove(peerDeviceId)
             activeOnSyncApplied?.invoke(false, false, false, true)
@@ -848,9 +882,15 @@ object WifiAutoSyncManager {
 
     // ==================== 阶段 3：端到端加密分块流式视频传输 ====================
 
+    private data class VideoBatchSendResult(
+        val completedCleanly: Boolean,
+        val madePartialProgress: Boolean = false
+    )
+
     private data class VideoBatchReceiveResult(
         val savedCount: Int,
-        val completedCleanly: Boolean
+        val completedCleanly: Boolean,
+        val madePartialProgress: Boolean = false
     )
 
     private fun deriveVideoSessionKey(password: String, nonce: String): SecretKeySpec {
@@ -917,33 +957,34 @@ object WifiAutoSyncManager {
     }
 
     private fun sendEncryptedVideoBatch(
+        input: DataInputStream,
         output: DataOutputStream,
         sessionKey: SecretKeySpec,
         nonce: String,
         direction: Byte,
+        ackDirection: Byte,
+        useResumeProtocol: Boolean,
         context: Context,
         filenamesToSend: List<String>
-    ): Boolean {
+    ): VideoBatchSendResult {
         var seq = 0L
+        var ackSeq = 0L
         var sentCount = 0
+        var madePartialProgress = false
         try {
             val chunkBuf = ByteArray(VIDEO_CHUNK_BYTES)
             for (filename in filenamesToSend) {
-                if (!running.get()) return false
+                if (!running.get()) {
+                    return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                }
                 if (sentCount >= MAX_VIDEOS_PER_SESSION) break
                 if (!NoteImageStore.isValidVideoFilename(filename)) continue
                 val file = NoteVideoStore.resolveSafeVideoFile(context, filename) ?: continue
                 if (!file.isFile) continue
                 val totalBytes = file.length()
-                if (totalBytes !in 1L..NoteVideoStore.MAX_SYNC_VIDEO_BYTES) continue
+                if (totalBytes <= 0L) continue
                 val sha256 = NoteVideoStore.computeFileSha256(file) ?: continue
                 if (file.length() != totalBytes) continue
-
-                _videoSyncProgress.value = VideoSyncProgress(
-                    filename = filename,
-                    isUploading = true,
-                    progress = 0
-                )
 
                 // 发送 VIDEO_FRAME_START
                 val startFrame = ByteArrayOutputStream(64 + filename.length).use { baos ->
@@ -957,12 +998,73 @@ object WifiAutoSyncManager {
                 }
                 writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq++, startFrame)
 
+                var startOffset = 0L
+                if (useResumeProtocol) {
+                    // 等待接收端返回 VIDEO_FRAME_RESUME_ACK（携带本地已有半截文件字节数与前缀 SHA-256）
+                    val ackPlain = readEncryptedVideoFrame(
+                        input = input,
+                        sessionKey = sessionKey,
+                        nonce = nonce,
+                        direction = ackDirection,
+                        expectedSeq = ackSeq++
+                    ) ?: return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+
+                    val ackDis = DataInputStream(ByteArrayInputStream(ackPlain))
+                    val ackType = runCatching { ackDis.readByte() }.getOrNull()
+                        ?: return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                    if (ackType != VIDEO_FRAME_RESUME_ACK) {
+                        return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                    }
+                    val status = runCatching { ackDis.readByte() }.getOrNull()
+                        ?: return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                    val peerOffset = runCatching { ackDis.readLong() }.getOrNull()
+                        ?: return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+
+                    if (status != RESUME_ACK_STATUS_ACCEPT) {
+                        // 接收端明确跳过此文件（例如空间不足或已不再引用），继续下一条视频
+                        continue
+                    }
+
+                    if (peerOffset in 1 until totalBytes) {
+                        val peerPrefixSha = ByteArray(32)
+                        if (runCatching { ackDis.readFully(peerPrefixSha) }.isFailure) {
+                            return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                        }
+                        val localPrefixSha = NoteVideoStore.computeFilePrefixSha256(file, peerOffset)?.first
+                        if (localPrefixSha != null && MessageDigest.isEqual(localPrefixSha, peerPrefixSha)) {
+                            startOffset = peerOffset
+                        }
+                    }
+
+                    // 回发 VIDEO_FRAME_RESUME_CONFIRM 锁定双方一致的续传偏移量
+                    val confirmFrame = ByteArrayOutputStream(16).use { baos ->
+                        DataOutputStream(baos).use { dos ->
+                            dos.writeByte(VIDEO_FRAME_RESUME_CONFIRM.toInt())
+                            dos.writeLong(startOffset)
+                        }
+                        baos.toByteArray()
+                    }
+                    writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq++, confirmFrame)
+                }
+
+                val initialPct = ((startOffset * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                _videoSyncProgress.value = VideoSyncProgress(
+                    filename = filename,
+                    isUploading = true,
+                    progress = initialPct
+                )
+
                 // 流式分块发送 VIDEO_FRAME_CHUNK（每块 256 KB，零整包内存占用）
-                var sentBytes = 0L
-                var lastReportedPct = 0
+                var sentBytes = startOffset
+                var lastReportedPct = initialPct
                 FileInputStream(file).use { fis ->
+                    if (startOffset > 0L) {
+                        fis.channel.position(startOffset)
+                    }
                     while (sentBytes < totalBytes) {
-                        if (!running.get()) return false
+                        if (!running.get()) {
+                            return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                        }
                         val maxRead = minOf(chunkBuf.size.toLong(), totalBytes - sentBytes).toInt()
                         val read = fis.read(chunkBuf, 0, maxRead)
                         if (read <= 0) break
@@ -976,6 +1078,7 @@ object WifiAutoSyncManager {
                         }
                         writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq++, chunkFrame)
                         sentBytes += read
+                        madePartialProgress = true
                         val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
                         if (pct != lastReportedPct) {
                             lastReportedPct = pct
@@ -987,7 +1090,9 @@ object WifiAutoSyncManager {
                         }
                     }
                 }
-                if (sentBytes != totalBytes) return false
+                if (sentBytes != totalBytes) {
+                    return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
+                }
 
                 // 发送 VIDEO_FRAME_END
                 val endFrame = byteArrayOf(VIDEO_FRAME_END)
@@ -1003,25 +1108,54 @@ object WifiAutoSyncManager {
             // 发送 VIDEO_FRAME_BATCH_DONE
             val doneFrame = byteArrayOf(VIDEO_FRAME_BATCH_DONE)
             writeEncryptedVideoFrame(output, sessionKey, nonce, direction, seq, doneFrame)
-            return true
+            return VideoBatchSendResult(completedCleanly = true, madePartialProgress = madePartialProgress)
         } catch (e: Exception) {
             Log.d(TAG, "Send encrypted video batch ended: ${e.message}")
-            return false
+            return VideoBatchSendResult(completedCleanly = false, madePartialProgress = madePartialProgress)
         } finally {
             _videoSyncProgress.value = null
         }
     }
 
+    private fun writeResumeAckFrame(
+        output: DataOutputStream,
+        sessionKey: SecretKeySpec,
+        nonce: String,
+        ackDirection: Byte,
+        ackSeq: Long,
+        status: Byte,
+        resumeOffset: Long,
+        prefixSha: ByteArray?
+    ) {
+        val ackFrame = ByteArrayOutputStream(48).use { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeByte(VIDEO_FRAME_RESUME_ACK.toInt())
+                dos.writeByte(status.toInt())
+                dos.writeLong(resumeOffset)
+                if (status == RESUME_ACK_STATUS_ACCEPT && resumeOffset > 0L && prefixSha != null && prefixSha.size == 32) {
+                    dos.write(prefixSha)
+                }
+            }
+            baos.toByteArray()
+        }
+        writeEncryptedVideoFrame(output, sessionKey, nonce, ackDirection, ackSeq, ackFrame)
+    }
+
     private fun readEncryptedVideoBatch(
         input: DataInputStream,
+        output: DataOutputStream,
         sessionKey: SecretKeySpec,
         nonce: String,
         direction: Byte,
+        ackDirection: Byte,
+        useResumeProtocol: Boolean,
         context: Context,
         allowedVideoToCover: Map<String, String?>
     ): VideoBatchReceiveResult {
         var seq = 0L
+        var ackSeq = 0L
         var savedCount = 0
+        var madePartialProgress = false
 
         var activeFilename: String? = null
         var activeExpectedBytes = 0L
@@ -1030,22 +1164,55 @@ object WifiAutoSyncManager {
         var activeFos: FileOutputStream? = null
         var activeBos: BufferedOutputStream? = null
         var activeDigest: MessageDigest? = null
+        var activeInitialOffset = 0L
         var activeReceivedBytes = 0L
         var activeLastPct = -1
 
-        fun abortActiveFile() {
+        fun closeActiveFile(deleteFile: Boolean) {
+            val hadFile = activeTempFile != null
+            val receivedNow = activeReceivedBytes
+            val expectedNow = activeExpectedBytes
+            val initialNow = activeInitialOffset
+            val tempToHandle = activeTempFile
+
+            if (hadFile && !deleteFile) {
+                runCatching {
+                    activeBos?.flush()
+                    activeFos?.fd?.sync()
+                }
+            }
             runCatching { activeBos?.close() }
             runCatching { activeFos?.close() }
             activeBos = null
             activeFos = null
-            activeTempFile?.let { runCatching { it.delete() } }
             activeTempFile = null
             activeFilename = null
             activeExpectedBytes = 0L
             activeExpectedSha256 = null
             activeDigest = null
+            activeInitialOffset = 0L
             activeReceivedBytes = 0L
             activeLastPct = -1
+
+            if (tempToHandle != null) {
+                if (deleteFile) {
+                    runCatching { tempToHandle.delete() }
+                } else if (receivedNow in 1 until expectedNow) {
+                    runCatching { tempToHandle.setLastModified(System.currentTimeMillis()) }
+                    if (receivedNow > initialNow) {
+                        madePartialProgress = true
+                    }
+                } else {
+                    runCatching { tempToHandle.delete() }
+                }
+            }
+        }
+
+        fun preserveOrAbortActiveFile() {
+            val shouldKeep = useResumeProtocol &&
+                activeTempFile != null &&
+                activeReceivedBytes in 1 until activeExpectedBytes
+            closeActiveFile(deleteFile = !shouldKeep)
         }
 
         try {
@@ -1056,81 +1223,253 @@ object WifiAutoSyncManager {
                     nonce = nonce,
                     direction = direction,
                     expectedSeq = seq++
-                ) ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                )
+                if (plainFrame == null) {
+                    preserveOrAbortActiveFile()
+                    return VideoBatchReceiveResult(
+                        savedCount = savedCount,
+                        completedCleanly = false,
+                        madePartialProgress = madePartialProgress
+                    )
+                }
 
                 val dis = DataInputStream(ByteArrayInputStream(plainFrame))
                 val frameType = runCatching { dis.readByte() }.getOrNull()
-                    ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                if (frameType == null) {
+                    closeActiveFile(deleteFile = true)
+                    return VideoBatchReceiveResult(
+                        savedCount = savedCount,
+                        completedCleanly = false,
+                        madePartialProgress = madePartialProgress
+                    )
+                }
 
                 when (frameType) {
                     VIDEO_FRAME_BATCH_DONE -> {
                         if (activeFilename != null) {
-                            abortActiveFile()
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            closeActiveFile(deleteFile = true)
+                            return VideoBatchReceiveResult(
+                                savedCount = savedCount,
+                                completedCleanly = false,
+                                madePartialProgress = madePartialProgress
+                            )
                         }
-                        return VideoBatchReceiveResult(savedCount, completedCleanly = true)
+                        return VideoBatchReceiveResult(
+                            savedCount = savedCount,
+                            completedCleanly = true,
+                            madePartialProgress = madePartialProgress
+                        )
                     }
 
                     VIDEO_FRAME_START -> {
                         if (activeFilename != null || savedCount >= MAX_VIDEOS_PER_SESSION) {
-                            abortActiveFile()
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            closeActiveFile(deleteFile = true)
+                            return VideoBatchReceiveResult(
+                                savedCount = savedCount,
+                                completedCleanly = false,
+                                madePartialProgress = madePartialProgress
+                            )
                         }
                         val filename = runCatching { dis.readUTF() }.getOrNull()
-                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         val totalBytes = runCatching { dis.readLong() }.getOrNull()
-                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         val expectedSha = ByteArray(32)
                         if (runCatching { dis.readFully(expectedSha) }.isFailure) {
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
 
-                        // 安全校验：只允许接收本机已有笔记引用的合法 .mp4 文件，且校验体积与磁盘剩余空间
-                        if (!NoteImageStore.isValidVideoFilename(filename) ||
-                            !allowedVideoToCover.containsKey(filename) ||
-                            totalBytes !in 1L..NoteVideoStore.MAX_SYNC_VIDEO_BYTES ||
-                            !NoteVideoStore.hasEnoughSpaceForSyncVideo(context, totalBytes)
-                        ) {
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
-                        }
+                        if (!useResumeProtocol) {
+                            // 旧版非续传兼容分支：直接校验并创建一次性临时文件
+                            if (!NoteImageStore.isValidVideoFilename(filename) ||
+                                !allowedVideoToCover.containsKey(filename) ||
+                                totalBytes <= 0L ||
+                                !NoteVideoStore.hasEnoughSpaceForSyncVideo(context, totalBytes)
+                            ) {
+                                return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                            }
+                            val tempFile = NoteVideoStore.createSyncTempFile(context, filename)
+                                ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                            val fos = FileOutputStream(tempFile)
+                            activeFilename = filename
+                            activeExpectedBytes = totalBytes
+                            activeExpectedSha256 = expectedSha
+                            activeTempFile = tempFile
+                            activeFos = fos
+                            activeBos = BufferedOutputStream(fos, 64 * 1024)
+                            activeDigest = MessageDigest.getInstance("SHA-256")
+                            activeInitialOffset = 0L
+                            activeReceivedBytes = 0L
+                            activeLastPct = 0
+                            _videoSyncProgress.value = VideoSyncProgress(
+                                filename = filename,
+                                isUploading = false,
+                                progress = 0
+                            )
+                        } else {
+                            // 新版断点续传握手：安全校验 -> 探测本地半截文件 -> 回复 RESUME_ACK -> 等待 RESUME_CONFIRM
+                            if (!NoteImageStore.isValidVideoFilename(filename) ||
+                                !allowedVideoToCover.containsKey(filename) ||
+                                totalBytes <= 0L
+                            ) {
+                                writeResumeAckFrame(
+                                    output = output,
+                                    sessionKey = sessionKey,
+                                    nonce = nonce,
+                                    ackDirection = ackDirection,
+                                    ackSeq = ackSeq++,
+                                    status = RESUME_ACK_STATUS_SKIP,
+                                    resumeOffset = 0L,
+                                    prefixSha = null
+                                )
+                                continue
+                            }
 
-                        val tempFile = NoteVideoStore.createSyncTempFile(context, filename)
-                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
-                        val fos = FileOutputStream(tempFile)
-                        activeFilename = filename
-                        activeExpectedBytes = totalBytes
-                        activeExpectedSha256 = expectedSha
-                        activeTempFile = tempFile
-                        activeFos = fos
-                        activeBos = BufferedOutputStream(fos, 64 * 1024)
-                        activeDigest = MessageDigest.getInstance("SHA-256")
-                        activeReceivedBytes = 0L
-                        activeLastPct = 0
-                        _videoSyncProgress.value = VideoSyncProgress(
-                            filename = filename,
-                            isUploading = false,
-                            progress = 0
-                        )
+                            val partialFile = NoteVideoStore.getResumableSyncTempFile(context, filename, expectedSha)
+                            if (partialFile == null) {
+                                writeResumeAckFrame(
+                                    output = output,
+                                    sessionKey = sessionKey,
+                                    nonce = nonce,
+                                    ackDirection = ackDirection,
+                                    ackSeq = ackSeq++,
+                                    status = RESUME_ACK_STATUS_SKIP,
+                                    resumeOffset = 0L,
+                                    prefixSha = null
+                                )
+                                continue
+                            }
+                            NoteVideoStore.cleanupResumablePartsForFilename(context, filename, keepFile = partialFile)
+
+                            var candidateOffset = 0L
+                            var candidatePrefixSha: ByteArray? = null
+                            var candidateDigest: MessageDigest? = null
+                            var enoughSpace = false
+
+                            if (partialFile.isFile) {
+                                val existingLen = partialFile.length()
+                                if (existingLen in 1 until totalBytes) {
+                                    if (!NoteVideoStore.hasEnoughSpaceForSyncVideo(context, totalBytes - existingLen)) {
+                                        // 剩余空间不足时跳过当前文件，保留已收半截数据待用户清理空间后继续
+                                        writeResumeAckFrame(
+                                            output = output,
+                                            sessionKey = sessionKey,
+                                            nonce = nonce,
+                                            ackDirection = ackDirection,
+                                            ackSeq = ackSeq++,
+                                            status = RESUME_ACK_STATUS_SKIP,
+                                            resumeOffset = 0L,
+                                            prefixSha = null
+                                        )
+                                        continue
+                                    }
+                                    val prefixResult = NoteVideoStore.computeFilePrefixSha256(partialFile, existingLen)
+                                    if (prefixResult != null) {
+                                        candidateOffset = existingLen
+                                        candidatePrefixSha = prefixResult.first
+                                        candidateDigest = prefixResult.second
+                                        enoughSpace = true
+                                    } else {
+                                        runCatching { partialFile.delete() }
+                                    }
+                                } else {
+                                    runCatching { partialFile.delete() }
+                                }
+                            }
+
+                            if (!enoughSpace) {
+                                enoughSpace = NoteVideoStore.hasEnoughSpaceForSyncVideo(context, totalBytes)
+                            }
+                            if (!enoughSpace) {
+                                writeResumeAckFrame(
+                                    output = output,
+                                    sessionKey = sessionKey,
+                                    nonce = nonce,
+                                    ackDirection = ackDirection,
+                                    ackSeq = ackSeq++,
+                                    status = RESUME_ACK_STATUS_SKIP,
+                                    resumeOffset = 0L,
+                                    prefixSha = null
+                                )
+                                continue
+                            }
+
+                            writeResumeAckFrame(
+                                output = output,
+                                sessionKey = sessionKey,
+                                nonce = nonce,
+                                ackDirection = ackDirection,
+                                ackSeq = ackSeq++,
+                                status = RESUME_ACK_STATUS_ACCEPT,
+                                resumeOffset = candidateOffset,
+                                prefixSha = candidatePrefixSha
+                            )
+
+                            val confirmPlain = readEncryptedVideoFrame(
+                                input = input,
+                                sessionKey = sessionKey,
+                                nonce = nonce,
+                                direction = direction,
+                                expectedSeq = seq++
+                            ) ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+
+                            val confirmDis = DataInputStream(ByteArrayInputStream(confirmPlain))
+                            val confirmType = runCatching { confirmDis.readByte() }.getOrNull()
+                            val confirmedOffset = runCatching { confirmDis.readLong() }.getOrNull()
+                            if (confirmType != VIDEO_FRAME_RESUME_CONFIRM || confirmedOffset == null) {
+                                return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                            }
+
+                            val resumeFromCandidate = confirmedOffset > 0L &&
+                                confirmedOffset == candidateOffset &&
+                                candidateDigest != null
+                            if (confirmedOffset != 0L && !resumeFromCandidate) {
+                                return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                            }
+
+                            val fos = FileOutputStream(partialFile, resumeFromCandidate)
+                            val initialOffset = if (resumeFromCandidate) confirmedOffset else 0L
+                            val initialPct = ((initialOffset * 100L) / totalBytes).toInt().coerceIn(0, 99)
+
+                            activeFilename = filename
+                            activeExpectedBytes = totalBytes
+                            activeExpectedSha256 = expectedSha
+                            activeTempFile = partialFile
+                            activeFos = fos
+                            activeBos = BufferedOutputStream(fos, 64 * 1024)
+                            activeDigest = if (resumeFromCandidate) candidateDigest else MessageDigest.getInstance("SHA-256")
+                            activeInitialOffset = initialOffset
+                            activeReceivedBytes = initialOffset
+                            activeLastPct = initialPct
+                            _videoSyncProgress.value = VideoSyncProgress(
+                                filename = filename,
+                                isUploading = false,
+                                progress = initialPct
+                            )
+                        }
                     }
 
                     VIDEO_FRAME_CHUNK -> {
-                        val bos = activeBos ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
-                        val digest = activeDigest ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
-                        val fname = activeFilename ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        val bos = activeBos ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                        val digest = activeDigest ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                        val fname = activeFilename ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         val chunkLen = runCatching { dis.readInt() }.getOrNull()
-                            ?: return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            ?: run {
+                                closeActiveFile(deleteFile = true)
+                                return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
+                            }
                         if (chunkLen !in 1..VIDEO_CHUNK_BYTES) {
-                            abortActiveFile()
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            closeActiveFile(deleteFile = true)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
                         if (activeReceivedBytes + chunkLen > activeExpectedBytes) {
-                            abortActiveFile()
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            closeActiveFile(deleteFile = true)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
                         val chunkBytes = ByteArray(chunkLen)
                         if (runCatching { dis.readFully(chunkBytes) }.isFailure) {
-                            abortActiveFile()
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            closeActiveFile(deleteFile = true)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
                         bos.write(chunkBytes)
                         digest.update(chunkBytes)
@@ -1154,8 +1493,8 @@ object WifiAutoSyncManager {
                         val expectedSha = activeExpectedSha256
                         val digest = activeDigest
                         if (fname == null || tempFile == null || expectedSha == null || digest == null) {
-                            abortActiveFile()
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            closeActiveFile(deleteFile = true)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
                         runCatching {
                             activeBos?.flush()
@@ -1173,13 +1512,14 @@ object WifiAutoSyncManager {
                         activeTempFile = null
                         activeExpectedSha256 = null
                         activeDigest = null
+                        activeInitialOffset = 0L
                         activeExpectedBytes = 0L
                         activeReceivedBytes = 0L
                         activeLastPct = -1
 
                         if (receivedBytes != expectedBytes || !MessageDigest.isEqual(actualSha, expectedSha)) {
                             runCatching { tempFile.delete() }
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
 
                         val expectedCover = allowedVideoToCover[fname]
@@ -1191,24 +1531,32 @@ object WifiAutoSyncManager {
                             )
                             savedCount++
                         } else {
-                            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                            return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                         }
                     }
 
                     else -> {
-                        abortActiveFile()
-                        return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+                        closeActiveFile(deleteFile = true)
+                        return VideoBatchReceiveResult(savedCount, completedCleanly = false, madePartialProgress = madePartialProgress)
                     }
                 }
             }
-            abortActiveFile()
-            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+            preserveOrAbortActiveFile()
+            return VideoBatchReceiveResult(
+                savedCount = savedCount,
+                completedCleanly = false,
+                madePartialProgress = madePartialProgress
+            )
         } catch (e: Exception) {
             Log.d(TAG, "Receive encrypted video batch ended: ${e.message}")
-            abortActiveFile()
-            return VideoBatchReceiveResult(savedCount, completedCleanly = false)
+            preserveOrAbortActiveFile()
+            return VideoBatchReceiveResult(
+                savedCount = savedCount,
+                completedCleanly = false,
+                madePartialProgress = madePartialProgress
+            )
         } finally {
-            abortActiveFile()
+            preserveOrAbortActiveFile()
             _videoSyncProgress.value = null
         }
     }
@@ -1286,6 +1634,7 @@ object WifiAutoSyncManager {
             imageSyncCapable = true,
             availableImages = availableImages,
             videoSyncCapable = true,
+            videoResumeCapable = true,
             availableVideos = availableVideos
         )
     }
