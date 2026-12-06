@@ -1,11 +1,20 @@
 name: Build Android Release APK
 
 on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
   workflow_dispatch:
 
 permissions:
   contents: write
   actions: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
