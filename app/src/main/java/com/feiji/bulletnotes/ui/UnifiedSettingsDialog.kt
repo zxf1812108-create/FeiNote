@@ -115,6 +115,7 @@ import com.feiji.bulletnotes.ui.theme.LocalFontScale
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import com.feiji.bulletnotes.ui.theme.LocalThemeMode
+import com.feiji.bulletnotes.ui.theme.StableFontDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -209,7 +210,7 @@ fun UnifiedSettingsDialog(
 
     var settingsLookupWord by remember { mutableStateOf<String?>(null) }
 
-    Dialog(
+    StableFontDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {

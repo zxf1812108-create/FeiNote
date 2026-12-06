@@ -12,12 +12,17 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 
 /**
@@ -65,6 +70,7 @@ val LocalThemeMode = staticCompositionLocalOf { AppThemeMode.LIGHT }
 val LocalIsDarkTheme = staticCompositionLocalOf { false }
 val LocalIsEInkTheme = staticCompositionLocalOf { false }
 val LocalFontScale = staticCompositionLocalOf { AppFontScale.NORMAL }
+val LocalBaseDensity = staticCompositionLocalOf<Density?> { null }
 
 /**
  * 持久化本机外观与显示偏好（颜色模式、字体大小，不参与跨设备同步）：
@@ -254,10 +260,14 @@ fun FeiJiTheme(
         }
     }
 
-    val baseDensity = LocalDensity.current
-    val scaledDensity = Density(density = baseDensity.density, fontScale = fontScale.scale)
+    val currentDensity = LocalDensity.current
+    val baseDensity = LocalBaseDensity.current ?: currentDensity
+    val scaledDensity = remember(baseDensity, fontScale) {
+        Density(density = baseDensity.density, fontScale = fontScale.scale)
+    }
     val currentRipple = LocalRippleConfiguration.current
     CompositionLocalProvider(
+        LocalBaseDensity provides baseDensity,
         LocalDensity provides scaledDensity,
         LocalFontScale provides fontScale,
         LocalThemeMode provides themeMode,
@@ -266,6 +276,35 @@ fun FeiJiTheme(
         LocalRippleConfiguration provides if (isEInk) null else currentRipple
     ) {
         MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+    }
+}
+
+/**
+ * 规避 Compose 1.9.0 `Dialog` 内部 `remember(view, density)` + `LaunchedEffect(Unit)` 缺陷：
+ * 若在弹窗打开期间切换全局字体大小（改变 `LocalDensity`），原生 `Dialog` 会销毁旧窗口并重建新窗口，
+ * 但 `LaunchedEffect(Unit)` 不会再次调用新窗口的 `show()`，导致弹窗直接消失且外层 `showDialog` 状态卡死为 true。
+ * 此封装在 `Dialog` 外壳保持稳定的 `LocalBaseDensity`，在弹窗内部重新注入实时缩放的 `LocalDensity`，
+ * 确保切换字号时设置弹窗留在原地即时缩放、不闪退也不卡死。
+ */
+@Composable
+fun StableFontDialog(
+    onDismissRequest: () -> Unit,
+    properties: DialogProperties = DialogProperties(),
+    content: @Composable () -> Unit
+) {
+    val scaledDensity = LocalDensity.current
+    val baseDensity = LocalBaseDensity.current ?: scaledDensity
+    val currentScaledDensity by rememberUpdatedState(scaledDensity)
+    val currentContent by rememberUpdatedState(content)
+    CompositionLocalProvider(LocalDensity provides baseDensity) {
+        Dialog(
+            onDismissRequest = onDismissRequest,
+            properties = properties
+        ) {
+            CompositionLocalProvider(LocalDensity provides currentScaledDensity) {
+                currentContent()
+            }
+        }
     }
 }
 
