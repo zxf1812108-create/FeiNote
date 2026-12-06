@@ -1159,34 +1159,20 @@ fun BulletNotesScreen(
                             modifier = Modifier
                                 .width(44.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .combinedClickable(
-                                    onClick = {
-                                        closeEditor()
-                                        pendingReorderPreDragIds = null
-                                        if (!isToday) {
-                                            viewModel.returnToToday()
-                                        } else {
-                                            searchFilter = SearchNoteFilter.SQUARE
-                                            searchSortAscending = true
-                                            searchText = ""
-                                            searchFieldValue = TextFieldValue("")
-                                            isSearchMode = true
-                                            viewModel.searchNotes("", SearchNoteFilter.SQUARE, true)
-                                        }
-                                    },
-                                    onLongClick = {
-                                        if (isToday) {
-                                            closeEditor()
-                                            pendingReorderPreDragIds = null
-                                            searchFilter = SearchNoteFilter.STAR
-                                            searchSortAscending = true
-                                            searchText = ""
-                                            searchFieldValue = TextFieldValue("")
-                                            isSearchMode = true
-                                            viewModel.searchNotes("", SearchNoteFilter.STAR, true)
-                                        }
+                                .clickable {
+                                    closeEditor()
+                                    pendingReorderPreDragIds = null
+                                    if (!isToday) {
+                                        viewModel.returnToToday()
+                                    } else {
+                                        searchFilter = SearchNoteFilter.SQUARE
+                                        searchSortAscending = true
+                                        searchText = ""
+                                        searchFieldValue = TextFieldValue("")
+                                        isSearchMode = true
+                                        viewModel.searchNotes("", SearchNoteFilter.SQUARE, true)
                                     }
-                                ),
+                                },
                             color = Color.Transparent
                         ) {
                             Box(
