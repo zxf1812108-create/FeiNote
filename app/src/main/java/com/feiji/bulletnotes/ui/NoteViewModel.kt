@@ -15,6 +15,7 @@ import com.feiji.bulletnotes.data.LanServerService
 import com.feiji.bulletnotes.data.LanWebDavServer
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MarkdownParser
+import com.feiji.bulletnotes.data.MediaTrashStore
 import com.feiji.bulletnotes.data.MemoryCurveConfig
 import com.feiji.bulletnotes.data.MemoryCurvePreferences
 import com.feiji.bulletnotes.data.NoteEntity
@@ -23,6 +24,7 @@ import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.NoteVideoStore
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
+import com.feiji.bulletnotes.data.TrashedMediaItem
 import com.feiji.bulletnotes.data.VideoImportForegroundService
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.data.WifiAutoSyncManager
@@ -53,7 +55,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val PREFS_NAME = "feiji_bullet_notes_prefs"
         private const val KEY_LAST_STAR_ROLLOVER_DATE = "star_rollover_date_v1"
-        private const val TRASH_RETENTION_MS = 3L * 24L * 60L * 60L * 1000L
+        private const val TRASH_RETENTION_MS = 72L * 60L * 60L * 1000L
     }
 
     private val db = AppDatabase.getInstance(application)
@@ -166,9 +168,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         .map { dates -> dates.mapNotNull { value -> runCatching { LocalDate.parse(value) }.getOrNull() }.toSet() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
-    // 回收站笔记列表
+    // 回收站笔记列表（72 小时自动彻底清除）
     val trashNotes: StateFlow<List<NoteEntity>> = noteDao.getDeletedNotes()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // 临时回收的照片与视频列表（72 小时自动彻底清除）
+    val trashedMedia: StateFlow<List<TrashedMediaItem>> = MediaTrashStore.trashItems
 
     // 关键字即时提示索引：仅监听包含成对 @ 或 # 的未删除笔记，变更与同步后自动刷新。
     val keywordHintIndex: StateFlow<KeywordHintIndex> = noteDao.getKeywordCandidateNotes()
@@ -979,6 +984,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun runOrphanImageCleanup() {
         val app = getApplication<Application>()
+        MediaTrashStore.purgeExpired(app)
         val allNotes = noteDao.getAllNotesForBackup()
         NoteImageStore.cleanupOrphanImagesForNotes(app, allNotes)
         NoteVideoStore.cleanupOrphanVideosForNotes(app, allNotes)
@@ -1499,13 +1505,60 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 更新笔记图片附件列表（插入、删除、拖拽排序） */
+    /**
+     * 对比某条笔记附件增删差异：
+     * - 编辑态「撤销」恢复的附件若仍在私有 .trash/，立刻零拷贝搬回原位；
+     * - 被移除且不再被其他任何笔记（含回收站）引用的照片/视频，立刻零拷贝移入 72 小时临时回收区。
+     */
+    private suspend fun syncAttachmentDiffWithMediaTrashLocked(
+        app: Application,
+        noteId: Long,
+        newAttachments: List<NoteImageAttachment>
+    ) {
+        val oldNote = noteDao.getNoteById(noteId) ?: return
+        val oldAttachments = NoteImageStore.parseAttachments(oldNote.attachmentsJson)
+        if (oldAttachments.isEmpty() && newAttachments.isEmpty()) return
+
+        val oldFiles = oldAttachments.map { it.file }.toSet()
+        val newFiles = newAttachments.map { it.file }.toSet()
+
+        // 1) 编辑态撤销：将重新加入的附件从 .trash/ 瞬时搬回活跃目录
+        val reAdded = newAttachments.filter { it.file !in oldFiles }
+        if (reAdded.isNotEmpty()) {
+            val (restoredImages, restoredVideos) = MediaTrashStore.restoreAttachmentsFromTrashIfPresent(app, reAdded)
+            if (restoredImages) NoteImageStore.notifyImagesUpdated()
+            if (restoredVideos) NoteVideoStore.notifyVideosUpdated()
+        }
+
+        // 2) 编辑态删除：将彻底脱离引用的照片/视频移入 72 小时临时回收区（零拷贝）
+        val removed = oldAttachments.filter { it.file !in newFiles }
+        if (removed.isNotEmpty()) {
+            val otherNotes = noteDao.getAllNotesForBackup().filter { it.id != noteId }
+            val otherReferencedImages = NoteImageStore.extractAllReferencedFilenamesFromNotes(otherNotes)
+            val otherReferencedVideos = NoteImageStore.extractAllReferencedVideoFilenamesFromNotes(otherNotes)
+            val now = System.currentTimeMillis()
+            for (att in removed) {
+                val stillReferencedElsewhere = if (att.isVideo) {
+                    att.file in otherReferencedVideos
+                } else {
+                    att.file in otherReferencedImages
+                }
+                if (!stillReferencedElsewhere) {
+                    MediaTrashStore.moveAttachmentToTrash(app, att, oldNote, now)
+                }
+            }
+        }
+    }
+
+    /** 更新笔记图片/视频附件列表（插入、删除、拖拽排序） */
     fun updateNoteAttachments(id: Long, attachments: List<NoteImageAttachment>) {
         val encoded = NoteImageStore.encodeAttachments(attachments)
         val previousWrite = latestContentWriteJob
         latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
             previousWrite?.join()
+            val app = getApplication<Application>()
             contentWriteMutex.withLock {
+                syncAttachmentDiffWithMediaTrashLocked(app, id, attachments)
                 val now = System.currentTimeMillis()
                 noteDao.updateNoteAttachments(id, encoded, now)
                 _searchResults.value = _searchResults.value.map {
@@ -1515,7 +1568,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 原子同时更新正文与图片附件（供撤销/恢复操作使用） */
+    /** 原子同时更新正文与图片/视频附件（供撤销/恢复操作使用） */
     fun updateNoteContentAndAttachments(
         id: Long,
         newContent: String,
@@ -1525,7 +1578,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         val previousWrite = latestContentWriteJob
         latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
             previousWrite?.join()
+            val app = getApplication<Application>()
             contentWriteMutex.withLock {
+                syncAttachmentDiffWithMediaTrashLocked(app, id, attachments)
                 val now = System.currentTimeMillis()
                 noteDao.updateNoteContentAndAttachments(id, newContent, encoded, now)
                 _searchResults.value = _searchResults.value.map {
@@ -2029,19 +2084,21 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 自动清理进入回收站超过 3 天的笔记（同步写入墓碑，避免多设备同步时复活）。
+     * 自动清理进入回收站超过 72 小时的笔记（同步写入墓碑）与超过 72 小时的临时备份照片/视频。
      */
     fun purgeExpiredTrash() {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             var purgedIds: List<Long> = emptyList()
+            var mediaPurged = 0
             contentWriteMutex.withLock {
                 val now = System.currentTimeMillis()
+                mediaPurged = MediaTrashStore.purgeExpired(app, now)
                 purgedIds = noteDao.deleteTrashOlderThanWithTombstones(
                     cutoff = now - TRASH_RETENTION_MS,
                     now = now
                 )
-                if (purgedIds.isNotEmpty()) {
+                if (purgedIds.isNotEmpty() || mediaPurged > 0) {
                     purgedIds.forEach { NoteAlarmScheduler.cancelAlarm(app, it) }
                     backupMutex.withLock {
                         backupIfChangedLocked(app)
@@ -2056,7 +2113,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 删除笔记放入回收站 (软删除)，并顺带自动清理进入回收站超过 3 天的旧笔记。
+     * 删除笔记放入回收站 (软删除)，并顺带自动清理进入回收站超过 72 小时的旧笔记。
      */
     fun moveToTrash(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -2137,8 +2194,111 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (deletedIds.isNotEmpty()) {
                 runOrphanImageCleanup()
-                _userMessage.value = "回收站已清空"
+                _userMessage.value = "回收站笔记已清空"
                 notifyLocalDataChangedForSync()
+            }
+        }
+    }
+
+    /**
+     * 从 72 小时临时回收区一键还原单张照片或视频：
+     * - 原笔记仍存在且未删除时，直接插回原笔记末尾；
+     * - 原笔记已进回收站或已不存在时，在原日期（或当前日期）自动新建一条笔记还原，绝不丢失。
+     */
+    fun restoreTrashedMedia(itemId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            var restoredAny = false
+            contentWriteMutex.withLock {
+                val restored = MediaTrashStore.restoreItemToActiveStorage(app, itemId)
+                if (restored == null) {
+                    _userMessage.value = "该文件已过期或不存在，无法还原"
+                    return@withLock
+                }
+                val att = restored.toNoteAttachment()
+                val now = System.currentTimeMillis()
+                val sourceNote = restored.sourceNoteId?.let { noteDao.getNoteById(it) }
+
+                if (sourceNote != null && !sourceNote.isDeleted) {
+                    val existing = NoteImageStore.parseAttachments(sourceNote.attachmentsJson)
+                    val updatedList = if (existing.any { it.file == att.file }) existing else existing + att
+                    val encoded = NoteImageStore.encodeAttachments(updatedList)
+                    noteDao.updateNoteAttachments(sourceNote.id, encoded, now)
+                    _searchResults.value = _searchResults.value.map {
+                        if (it.id == sourceNote.id) it.copy(attachmentsJson = encoded, updatedAt = now) else it
+                    }
+                    _userMessage.value = if (restored.isVideo) "视频已还原至原笔记" else "照片已还原至原笔记"
+                } else {
+                    val targetDate = restored.sourceNoteDate
+                        ?.takeIf { runCatching { LocalDate.parse(it) }.isSuccess }
+                        ?: _selectedDate.value.format(dateFormatter)
+                    val existingForDate = noteDao.getActiveNotesByDateOnce(targetDate)
+                    val nextOrder = (existingForDate.maxOfOrNull { it.orderIndex } ?: -1) + 1
+                    val newNote = NoteEntity(
+                        content = "",
+                        dateString = targetDate,
+                        bulletType = BulletType.SQUARE,
+                        orderIndex = nextOrder,
+                        attachmentsJson = NoteImageStore.encodeAttachments(listOf(att)),
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                    noteDao.insertNote(newNote)
+                    _userMessage.value = if (sourceNote?.isDeleted == true) {
+                        "原笔记已在回收站，已新建笔记还原至 $targetDate"
+                    } else {
+                        "原笔记已不存在，已新建笔记还原至 $targetDate"
+                    }
+                }
+
+                NoteImageStore.notifyImagesUpdated()
+                if (restored.isVideo) {
+                    NoteVideoStore.notifyVideosUpdated()
+                }
+                backupMutex.withLock {
+                    backupIfChangedLocked(app)
+                }
+                restoredAny = true
+            }
+            if (restoredAny) {
+                notifyLocalDataChangedForSync()
+            }
+        }
+    }
+
+    /** 立即彻底删除 72 小时临时回收区中的单张照片或视频（同步清理外部备份目录中的对应临时文件）。 */
+    fun permanentlyDeleteTrashedMedia(itemId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val deleted = MediaTrashStore.permanentlyDeleteItem(app, itemId) ?: return@launch
+            if (BackupManager.hasBackupFolder(app)) {
+                val snapshot = contentWriteMutex.withLock { noteDao.getAllNotesForBackup() }
+                backupMutex.withLock {
+                    if (deleted.isVideo) {
+                        runCatching { BackupManager.syncVideosToBackupFolder(app, snapshot) }
+                    } else {
+                        runCatching { BackupManager.syncImagesToBackupFolder(app, snapshot) }
+                    }
+                }
+            }
+            _userMessage.value = if (deleted.isVideo) "已彻底删除该视频" else "已彻底删除该照片"
+        }
+    }
+
+    /** 一键彻底清空 72 小时临时回收区中的全部照片与视频（同时清理外部备份目录的临时备份文件夹）。 */
+    fun emptyTrashedMedia() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val removedCount = MediaTrashStore.emptyAll(app)
+            if (BackupManager.hasBackupFolder(app)) {
+                val snapshot = contentWriteMutex.withLock { noteDao.getAllNotesForBackup() }
+                backupMutex.withLock {
+                    runCatching { BackupManager.syncImagesToBackupFolder(app, snapshot) }
+                    runCatching { BackupManager.syncVideosToBackupFolder(app, snapshot) }
+                }
+            }
+            if (removedCount > 0) {
+                _userMessage.value = "临时回收的照片与视频已清空"
             }
         }
     }

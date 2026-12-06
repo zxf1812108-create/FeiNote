@@ -208,6 +208,7 @@ fun BulletNotesScreen(
     var showAllTodayStars by remember { mutableStateOf(false) }
     var sessionExemptStarIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val trashNotes by viewModel.trashNotes.collectAsState()
+    val trashedMedia by viewModel.trashedMedia.collectAsState()
     val keywordHintIndex by viewModel.keywordHintIndex.collectAsState()
     val editingNoteId by viewModel.editingNoteId.collectAsState()
     val memoryCurveConfig by viewModel.memoryCurveConfig.collectAsState()
@@ -1727,6 +1728,7 @@ fun BulletNotesScreen(
         }
         TrashBinDialog(
             trashNotes = trashNotes,
+            trashedMedia = trashedMedia,
             onDismiss = {
                 showTrashDialog = false
             },
@@ -1735,6 +1737,15 @@ fun BulletNotesScreen(
             },
             onEmptyTrash = {
                 viewModel.emptyTrash()
+            },
+            onRestoreMedia = { itemId ->
+                viewModel.restoreTrashedMedia(itemId)
+            },
+            onDeleteMedia = { itemId ->
+                viewModel.permanentlyDeleteTrashedMedia(itemId)
+            },
+            onEmptyMediaTrash = {
+                viewModel.emptyTrashedMedia()
             }
         )
     }

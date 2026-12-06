@@ -65,7 +65,7 @@ object LanWebServer {
     private const val IDLE_TIMEOUT_MS = 30 * 60_000L
     private const val MAX_PIN_FAILURES = 5
     private const val LOCKOUT_DURATION_MS = 5 * 60_000L
-    private const val TRASH_RETENTION_MS = 3L * 24L * 60L * 60L * 1000L
+    private const val TRASH_RETENTION_MS = 72L * 60L * 60L * 1000L
 
     private val gson = Gson()
     private val secureRandom = SecureRandom()

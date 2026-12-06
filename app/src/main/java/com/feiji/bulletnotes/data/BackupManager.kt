@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileInputStream
 import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
@@ -43,6 +44,7 @@ object BackupManager {
 
     private const val IMAGES_SUBDIR_NAME = "图片"
     private const val VIDEOS_SUBDIR_NAME = "视频"
+    private const val MEDIA_TRASH_SUBDIR_NAME = "临时备份（72小时）"
     private const val NOMEDIA_FILE_NAME = ".nomedia"
     private const val TEMP_RENAME_PREFIX = ".__feiji_tmp_"
 
@@ -497,15 +499,16 @@ object BackupManager {
         if (!hasBackupFolder(context)) return@withContext 0
         try {
             val root = tree(context)
+            MediaTrashStore.purgeExpired(context)
             val desiredByInternalFile = buildDesiredImageMirrorMap(context, allNotes)
             val previousMap = loadImageMirrorMap(context, root)
+            val trashedImages = MediaTrashStore.getTrashedImagesByInternalFile(context)
 
-            if (desiredByInternalFile.isEmpty() && previousMap.isEmpty()) {
-                return@withContext 0
-            }
-
-            val imagesDir = findImagesDir(context, root, createIfMissing = desiredByInternalFile.isNotEmpty())
-                ?: return@withContext 0
+            val imagesDir = findImagesDir(
+                context = context,
+                root = root,
+                createIfMissing = desiredByInternalFile.isNotEmpty() || trashedImages.isNotEmpty()
+            ) ?: return@withContext 0
             val entries = queryDirEntries(context, root, imagesDir.docId)
             ensureNoMediaFile(context, imagesDir, entries)
 
@@ -620,16 +623,40 @@ object BackupManager {
                 }
             }
 
-            // 阶段 3：清理已被彻底删除/改名遗留的受管图片与临时文件，绝不删除用户自放的无关文件
+            // 阶段 3：已被笔记删除的受管图片若仍在 72 小时临时回收区，则移入「图片/临时备份（72小时）/」；否则直接清理
             val desiredNames = currentMapped.values.toSet()
             val managedOldNames = previousMap.values.toSet()
+            val previousInternalBySafName = HashMap<String, String>(previousMap.size)
+            for ((internalFile, safName) in previousMap) {
+                previousInternalBySafName[safName] = internalFile
+            }
+            val removedToTrash = LinkedHashMap<String, Pair<SafEntry, TrashedMediaItem>>()
             for ((name, doc) in filesByName.toList()) {
-                val shouldRemove = (name in managedOldNames && name !in desiredNames) ||
-                    name.startsWith(TEMP_RENAME_PREFIX)
-                if (shouldRemove && deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                val isRemovedManaged = name in managedOldNames && name !in desiredNames
+                val isTempFile = name.startsWith(TEMP_RENAME_PREFIX)
+                if (isRemovedManaged) {
+                    val internalFile = previousInternalBySafName[name]
+                    val trashedItem = internalFile?.let { trashedImages[it] }
+                    if (trashedItem != null) {
+                        removedToTrash[trashedItem.internalFile] = doc to trashedItem
+                    } else if (deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                        changes++
+                    }
+                } else if (isTempFile && deleteSafDocument(context, doc.uri, imagesDir.uri)) {
                     changes++
                 }
             }
+
+            // 阶段 4：同步「图片/临时备份（72小时）/」（零拷贝移动 + 补齐刚导入即删图片 + 清理过期/已还原/已清空记录）
+            changes += syncMediaTrashSubdirLocked(
+                context = context,
+                root = root,
+                parentDir = imagesDir,
+                parentEntries = entries,
+                trashedByInternalFile = trashedImages,
+                removedSafDocsToMove = removedToTrash,
+                isVideo = false
+            )
 
             saveImageMirrorMap(context, root, currentMapped)
             changes
@@ -722,18 +749,16 @@ object BackupManager {
         if (!hasBackupFolder(context)) return@withContext 0
         try {
             val root = tree(context)
+            MediaTrashStore.purgeExpired(context)
             val desiredByInternalFile = buildDesiredVideoMirrorMap(context, allNotes)
             val previousMap = loadVideoMirrorMap(context, root)
-
-            if (desiredByInternalFile.isEmpty() && previousMap.isEmpty()) {
-                return@withContext 0
-            }
+            val trashedVideos = MediaTrashStore.getTrashedVideosByInternalFile(context)
 
             val videosDir = findSubDir(
                 context = context,
                 root = root,
                 subDirName = VIDEOS_SUBDIR_NAME,
-                createIfMissing = desiredByInternalFile.isNotEmpty()
+                createIfMissing = desiredByInternalFile.isNotEmpty() || trashedVideos.isNotEmpty()
             ) ?: return@withContext 0
             val entries = queryDirEntries(context, root, videosDir.docId)
             ensureNoMediaFile(context, videosDir, entries)
@@ -867,16 +892,40 @@ object BackupManager {
                 }
             }
 
-            // 阶段 3：清理已删除受管视频与残留临时文件
+            // 阶段 3：已被笔记删除的受管视频若仍在 72 小时临时回收区，则优先零拷贝移入「视频/临时备份（72小时）/」；否则直接清理
             val desiredNames = currentMapped.values.toSet()
             val managedOldNames = previousMap.values.toSet()
+            val previousInternalBySafName = HashMap<String, String>(previousMap.size)
+            for ((internalFile, safName) in previousMap) {
+                previousInternalBySafName[safName] = internalFile
+            }
+            val removedToTrash = LinkedHashMap<String, Pair<SafEntry, TrashedMediaItem>>()
             for ((name, doc) in filesByName.toList()) {
-                val shouldRemove = (name in managedOldNames && name !in desiredNames) ||
-                    name.startsWith(TEMP_RENAME_PREFIX)
-                if (shouldRemove && deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                val isRemovedManaged = name in managedOldNames && name !in desiredNames
+                val isTempFile = name.startsWith(TEMP_RENAME_PREFIX)
+                if (isRemovedManaged) {
+                    val internalFile = previousInternalBySafName[name]
+                    val trashedItem = internalFile?.let { trashedVideos[it] }
+                    if (trashedItem != null) {
+                        removedToTrash[trashedItem.internalFile] = doc to trashedItem
+                    } else if (deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                        changes++
+                    }
+                } else if (isTempFile && deleteSafDocument(context, doc.uri, videosDir.uri)) {
                     changes++
                 }
             }
+
+            // 阶段 4：同步「视频/临时备份（72小时）/」（优先原生 SAF 零拷贝移动 + 补齐刚导入即删视频 + 清理过期/已还原/已清空记录）
+            changes += syncMediaTrashSubdirLocked(
+                context = context,
+                root = root,
+                parentDir = videosDir,
+                parentEntries = entries,
+                trashedByInternalFile = trashedVideos,
+                removedSafDocsToMove = removedToTrash,
+                isVideo = true
+            )
 
             saveVideoMirrorMap(context, root, currentMapped)
             changes
@@ -1121,6 +1170,202 @@ object BackupManager {
             size = 0L,
             uri = createdUri
         )
+    }
+
+    private fun findChildSubDir(
+        context: Context,
+        root: Uri,
+        parentDir: SafEntry,
+        subDirName: String,
+        existingParentEntries: List<SafEntry>?,
+        createIfMissing: Boolean
+    ): SafEntry? {
+        val entries = existingParentEntries ?: queryDirEntries(context, root, parentDir.docId)
+        val existing = entries.firstOrNull {
+            it.mimeType == DocumentsContract.Document.MIME_TYPE_DIR && it.name == subDirName
+        }
+        if (existing != null) return existing
+        if (!createIfMissing) return null
+
+        val createdUri = runCatching {
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDir.uri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                subDirName
+            )
+        }.getOrNull() ?: return null
+        val createdDocId = runCatching { DocumentsContract.getDocumentId(createdUri) }.getOrNull() ?: return null
+        return SafEntry(
+            docId = createdDocId,
+            name = subDirName,
+            mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+            size = 0L,
+            uri = createdUri
+        )
+    }
+
+    /**
+     * 同步「图片/临时备份（72小时）/」或「视频/临时备份（72小时）/」：
+     * 1. 若有刚从父目录移除且进入回收区的受管文件，优先用 DocumentsContract.moveDocument 原生零拷贝移入；
+     * 2. 若某条回收记录刚导入还没备份到父目录就被删，则直接从私有 .trash/ 流式补齐写入；
+     * 3. 自动清理超过 72 小时、已还原或已手动清空的托管临时备份文件，绝不触碰用户自放文件与 .nomedia。
+     */
+    private fun syncMediaTrashSubdirLocked(
+        context: Context,
+        root: Uri,
+        parentDir: SafEntry,
+        parentEntries: List<SafEntry>,
+        trashedByInternalFile: Map<String, TrashedMediaItem>,
+        removedSafDocsToMove: Map<String, Pair<SafEntry, TrashedMediaItem>>,
+        isVideo: Boolean
+    ): Int {
+        val trashDir = findChildSubDir(
+            context = context,
+            root = root,
+            parentDir = parentDir,
+            subDirName = MEDIA_TRASH_SUBDIR_NAME,
+            existingParentEntries = parentEntries,
+            createIfMissing = trashedByInternalFile.isNotEmpty()
+        ) ?: return 0
+
+        val trashEntries = queryDirEntries(context, root, trashDir.docId)
+        ensureNoMediaFile(context, trashDir, trashEntries)
+
+        val resolver = context.contentResolver
+        val trashFilesByName = LinkedHashMap<String, SafEntry>(trashEntries.size)
+        for (entry in trashEntries) {
+            if (entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) continue
+            if (entry.name == NOMEDIA_FILE_NAME) continue
+            trashFilesByName[entry.name] = entry
+        }
+
+        var changes = 0
+        val keptSafTrashNames = HashSet<String>()
+
+        fun allocateUniqueTrashName(baseName: String): String {
+            if (!trashFilesByName.containsKey(baseName) && baseName !in keptSafTrashNames) {
+                return baseName
+            }
+            val dotIdx = baseName.lastIndexOf('.')
+            val stem = if (dotIdx > 0) baseName.substring(0, dotIdx) else baseName
+            val ext = if (dotIdx > 0) baseName.substring(dotIdx) else ""
+            for (idx in 2..999) {
+                val candidate = "${stem}_$idx$ext"
+                if (!trashFilesByName.containsKey(candidate) && candidate !in keptSafTrashNames) {
+                    return candidate
+                }
+            }
+            return "${stem}_${System.currentTimeMillis()}$ext"
+        }
+
+        fun streamCopyLocalToTrashDir(localFile: File, desiredName: String): String? {
+            val mime = if (isVideo) "video/mp4" else NoteImageStore.mimeTypeForFilename(desiredName)
+            val tempName = "$TEMP_RENAME_PREFIX${System.nanoTime()}_${desiredName.takeLast(32)}"
+            val tempUri = runCatching {
+                DocumentsContract.createDocument(resolver, trashDir.uri, mime, tempName)
+            }.getOrNull() ?: return null
+            val wroteOk = runCatching {
+                resolver.openOutputStream(tempUri, "wt")?.use { output ->
+                    localFile.inputStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                        }
+                        output.flush()
+                    }
+                } ?: error("无法打开临时备份输出流")
+                true
+            }.getOrDefault(false)
+            if (!wroteOk) {
+                deleteSafDocument(context, tempUri, trashDir.uri)
+                return null
+            }
+            val finalUri = runCatching {
+                DocumentsContract.renameDocument(resolver, tempUri, desiredName)
+            }.getOrNull()
+            if (finalUri == null) {
+                deleteSafDocument(context, tempUri, trashDir.uri)
+                return null
+            }
+            return queryDisplayName(context, finalUri) ?: desiredName
+        }
+
+        // 先处理仍在 72 小时有效回收期内的每一条媒体记录
+        for ((internalFile, item) in trashedByInternalFile) {
+            val existingRecorded = item.safBackupName
+            val existingEntry = existingRecorded?.let { trashFilesByName[it] }
+            if (existingRecorded != null && existingEntry != null &&
+                (item.sizeBytes <= 0L || existingEntry.size == item.sizeBytes)
+            ) {
+                // 已完好存在于外部「临时备份（72小时）/」中；若父目录恰巧有残留旧副本直接清理
+                removedSafDocsToMove[internalFile]?.first?.let { oldDoc ->
+                    if (deleteSafDocument(context, oldDoc.uri, parentDir.uri)) {
+                        changes++
+                    }
+                }
+                keptSafTrashNames.add(existingRecorded)
+                continue
+            }
+
+            val targetTrashName = allocateUniqueTrashName(MediaTrashStore.buildSafTrashFilename(item))
+            var syncedName: String? = null
+
+            // 1) 优先尝试 SAF 原生 moveDocument（同分区零拷贝秒移，避免大视频二次复制）
+            val removedPair = removedSafDocsToMove[internalFile]
+            if (removedPair != null) {
+                val oldDoc = removedPair.first
+                val movedUri = runCatching {
+                    DocumentsContract.moveDocument(resolver, oldDoc.uri, parentDir.uri, trashDir.uri)
+                }.getOrNull()
+                if (movedUri != null) {
+                    val renamedUri = runCatching {
+                        DocumentsContract.renameDocument(resolver, movedUri, targetTrashName)
+                    }.getOrNull() ?: movedUri
+                    syncedName = queryDisplayName(context, renamedUri) ?: targetTrashName
+                    changes++
+                }
+            }
+
+            // 2) 若 ROM 不支持 moveDocument 或刚导入未备份即删，则从私有 .trash/ 流式补齐写入
+            if (syncedName == null) {
+                val localTrashedFile = MediaTrashStore.resolveTrashedMediaFile(context, item)
+                if (localTrashedFile != null && localTrashedFile.isFile) {
+                    syncedName = streamCopyLocalToTrashDir(localTrashedFile, targetTrashName)
+                    if (syncedName != null) {
+                        changes++
+                    }
+                }
+                if (removedPair != null && deleteSafDocument(context, removedPair.first.uri, parentDir.uri)) {
+                    changes++
+                }
+            }
+
+            if (syncedName != null) {
+                keptSafTrashNames.add(syncedName)
+                MediaTrashStore.updateSafBackupName(context, item.id, syncedName)
+                trashFilesByName[syncedName] = SafEntry(
+                    docId = syncedName,
+                    name = syncedName,
+                    mimeType = if (isVideo) "video/mp4" else NoteImageStore.mimeTypeForFilename(syncedName),
+                    size = item.sizeBytes,
+                    uri = trashDir.uri
+                )
+            }
+        }
+
+        // 清理外部「临时备份（72小时）/」中已过期、已还原或已清空的托管临时备份文件与残留临时文件
+        for ((name, doc) in trashFilesByName.toList()) {
+            val isStaleManaged = MediaTrashStore.isManagedSafTrashFilename(name) && name !in keptSafTrashNames
+            val isTemp = name.startsWith(TEMP_RENAME_PREFIX)
+            if ((isStaleManaged || isTemp) && deleteSafDocument(context, doc.uri, trashDir.uri)) {
+                changes++
+            }
+        }
+
+        return changes
     }
 
     private fun ensureNoMediaFile(context: Context, imagesDir: SafEntry, existingEntries: List<SafEntry>) {
