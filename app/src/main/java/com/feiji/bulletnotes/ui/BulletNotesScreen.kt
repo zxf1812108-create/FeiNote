@@ -179,6 +179,7 @@ import java.time.format.DateTimeFormatter
 fun BulletNotesScreen(
     viewModel: NoteViewModel,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onLookupWord: (String) -> Unit = {},
     weatherOpenEventId: Int = 0
 ) {
     val isEInkTheme = LocalIsEInkTheme.current
@@ -264,6 +265,8 @@ fun BulletNotesScreen(
     val imageImportCompleted by viewModel.imageImportCompleted.collectAsState()
     val autoDeleteOriginalPhotos by viewModel.autoDeleteOriginalPhotos.collectAsState()
     val autoDeleteOriginalVideos by viewModel.autoDeleteOriginalVideos.collectAsState()
+    val isBrowseMode by viewModel.isBrowseMode.collectAsState()
+    val tapBottomToSwitchDate by viewModel.tapBottomToSwitchDate.collectAsState()
     val pendingOriginalPhotoDelete by viewModel.pendingOriginalPhotoDelete.collectAsState()
     var noteToChangeDate by remember { mutableStateOf<NoteEntity?>(null) }
     var noteToReview by remember { mutableStateOf<NoteEntity?>(null) }
@@ -1455,7 +1458,9 @@ fun BulletNotesScreen(
                                         showDatePicker = true
                                     }
                                 },
-                                canDrag = !isSearchMode,
+                                canDrag = !isSearchMode && !isBrowseMode,
+                                isBrowseMode = isBrowseMode,
+                                onLookupWord = onLookupWord,
                                 onToggleExpand = { shouldExpand ->
                                     if (shouldExpand) {
                                         closeEditor()
@@ -1708,7 +1713,7 @@ fun BulletNotesScreen(
 
                         item(key = "date_nav_footer") {
                             val canNavigateDate =
-                                expandedNoteId == null && draggingNoteId == null
+                                tapBottomToSwitchDate && expandedNoteId == null && draggingNoteId == null
                             DateNavFooter(
                                 totalHeight = dateNavFooterHeight,
                                 canNavigateDate = canNavigateDate,
@@ -1878,6 +1883,13 @@ fun BulletNotesScreen(
             onSetAutoDeleteOriginalPhotos = { viewModel.setAutoDeleteOriginalPhotos(it) },
             autoDeleteOriginalVideos = autoDeleteOriginalVideos,
             onSetAutoDeleteOriginalVideos = { viewModel.setAutoDeleteOriginalVideos(it) },
+            isBrowseMode = isBrowseMode,
+            onSetBrowseMode = { browse ->
+                if (browse) closeEditor()
+                viewModel.setBrowseMode(browse)
+            },
+            tapBottomToSwitchDate = tapBottomToSwitchDate,
+            onSetTapBottomToSwitchDate = { viewModel.setTapBottomToSwitchDate(it) },
             onSelectThemeMode = onSelectThemeMode,
             onStartLanServer = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -2255,6 +2267,8 @@ fun BulletNoteRow(
     isEditing: Boolean,
     isExpanded: Boolean,
     canDrag: Boolean,
+    isBrowseMode: Boolean = false,
+    onLookupWord: (String) -> Unit = {},
     listState: LazyListState,
     listViewportBounds: Rect?,
     keywordHintIndex: KeywordHintIndex,
@@ -2690,13 +2704,23 @@ fun BulletNoteRow(
                                         }
                                     },
                                     onLongPressEdit = { pressLocalOffset ->
-                                        val rawOffset = latestHitTester.value.findRawOffsetAt(
-                                            containerCoords = dragCoordinates,
-                                            localInContainer = pressLocalOffset,
-                                            fallbackLength = latestNoteContent.value.length
-                                        )
-                                        pendingTapCursorOffset = rawOffset
-                                        onEnterEdit()
+                                        if (isBrowseMode) {
+                                            val lookupTarget = latestHitTester.value.findLookupWordAt(
+                                                containerCoords = dragCoordinates,
+                                                localInContainer = pressLocalOffset
+                                            )
+                                            if (!lookupTarget.isNullOrBlank()) {
+                                                onLookupWord(lookupTarget)
+                                            }
+                                        } else {
+                                            val rawOffset = latestHitTester.value.findRawOffsetAt(
+                                                containerCoords = dragCoordinates,
+                                                localInContainer = pressLocalOffset,
+                                                fallbackLength = latestNoteContent.value.length
+                                            )
+                                            pendingTapCursorOffset = rawOffset
+                                            onEnterEdit()
+                                        }
                                     },
                                     onDragStart = { downLocalOffset ->
                                         lastDragRoot = dragCoordinates
@@ -3168,6 +3192,8 @@ fun BulletNoteRow(
                 displayDateFormatter = displayDateFormatter,
                 isExpanded = expandedHintNoteId == currentHintNote.id,
                 isEditingHint = editingHintNoteId == currentHintNote.id,
+                isBrowseMode = isBrowseMode,
+                onLookupWord = onLookupWord,
                 onNavigatePage = { delta ->
                     if (displayedHintNotes.size > 1) {
                         finishHintCardEditing(restoreMainFocus = false)
@@ -3294,6 +3320,8 @@ private fun KeywordHintCard(
     displayDateFormatter: DateTimeFormatter,
     isExpanded: Boolean,
     isEditingHint: Boolean,
+    isBrowseMode: Boolean = false,
+    onLookupWord: (String) -> Unit = {},
     onNavigatePage: (Int) -> Unit,
     onDismiss: () -> Unit,
     onBulletClick: () -> Unit,
@@ -3634,13 +3662,23 @@ private fun KeywordHintCard(
                                         }
                                     },
                                     onLongPressEdit = { pressLocalOffset ->
-                                        val rawOffset = latestHintHitTester.value.findRawOffsetAt(
-                                            containerCoords = hintContentCoords,
-                                            localInContainer = pressLocalOffset,
-                                            fallbackLength = latestHintContent.value.length
-                                        )
-                                        pendingHintTapCursorOffset = rawOffset
-                                        onEnterEdit()
+                                        if (isBrowseMode) {
+                                            val lookupTarget = latestHintHitTester.value.findLookupWordAt(
+                                                containerCoords = hintContentCoords,
+                                                localInContainer = pressLocalOffset
+                                            )
+                                            if (!lookupTarget.isNullOrBlank()) {
+                                                onLookupWord(lookupTarget)
+                                            }
+                                        } else {
+                                            val rawOffset = latestHintHitTester.value.findRawOffsetAt(
+                                                containerCoords = hintContentCoords,
+                                                localInContainer = pressLocalOffset,
+                                                fallbackLength = latestHintContent.value.length
+                                            )
+                                            pendingHintTapCursorOffset = rawOffset
+                                            onEnterEdit()
+                                        }
                                     }
                                 )
                         } else {
@@ -4085,8 +4123,8 @@ private fun SearchSortOrderIcon(
  * 新增笔记提示条下方的日期切换区：
  * - 顶部保留 22dp 防误触缓冲带，避免点偏新增条时意外翻页；
  * - 下方按 左 40%（前一天）/ 中 20%（无操作安全区）/ 右 40%（后一天）分区；
- * - 隐藏底部左右箭头图标，保持界面简洁；纯浏览态下点击左右区域可翻页；
- * - 展开态或编辑态下点击任意位置仅收起展开/编辑状态而不翻页。
+ * - 仅在开启「点击下方空白屏幕切换日期」且处于纯浏览态（非编辑、非展开、非拖拽）时，显示极淡的左右箭头并响应翻页；
+ * - 关闭开关时隐藏箭头且左右区域不触发翻页；展开态下点击任意位置仅收起展开笔记而不翻页。
  */
 @Composable
 private fun DateNavFooter(
@@ -4097,6 +4135,8 @@ private fun DateNavFooter(
     onNextDay: () -> Unit,
     onDismissActiveState: () -> Unit
 ) {
+    val chevronColor = hintMutedColor()
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -4140,7 +4180,16 @@ private fun DateNavFooter(
                             Modifier
                         }
                     )
-            )
+                    .padding(bottom = 22.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                if (canNavigateDate) {
+                    DateNavChevron(
+                        pointingRight = false,
+                        color = chevronColor
+                    )
+                }
+            }
 
             // 中间 20% 无操作安全死区，避免中线附近误判方向。
             Spacer(
@@ -4164,8 +4213,52 @@ private fun DateNavFooter(
                             Modifier
                         }
                     )
-            )
+                    .padding(bottom = 22.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                if (canNavigateDate) {
+                    DateNavChevron(
+                        pointingRight = true,
+                        color = chevronColor
+                    )
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun DateNavChevron(
+    pointingRight: Boolean,
+    color: Color
+) {
+    Canvas(modifier = Modifier.size(24.dp)) {
+        val strokeWidth = 2.dp.toPx()
+        val midY = size.height / 2f
+        val topY = size.height * 0.18f
+        val bottomY = size.height * 0.82f
+        val leftX = size.width * 0.32f
+        val rightX = size.width * 0.68f
+        val path = Path().apply {
+            if (pointingRight) {
+                moveTo(leftX, topY)
+                lineTo(rightX, midY)
+                lineTo(leftX, bottomY)
+            } else {
+                moveTo(rightX, topY)
+                lineTo(leftX, midY)
+                lineTo(rightX, bottomY)
+            }
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(
+                width = strokeWidth,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
     }
 }
 

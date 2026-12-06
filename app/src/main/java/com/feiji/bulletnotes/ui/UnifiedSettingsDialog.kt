@@ -46,6 +46,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -92,7 +94,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.feiji.bulletnotes.data.AppLockManager
 import com.feiji.bulletnotes.data.BackupManager
-import com.feiji.bulletnotes.data.DailyWeatherManager
 import com.feiji.bulletnotes.data.LanWebDavServer
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MdxDictionaryManager
@@ -116,7 +117,8 @@ import kotlin.math.roundToInt
 private enum class SettingsTab(val label: String) {
     LAN("直连"),
     SECURITY("安全"),
-    TOOLS("工具")
+    TOOLS("工具"),
+    CONTROL("控制")
 }
 
 private enum class SecuritySubMode(val label: String) {
@@ -133,8 +135,7 @@ private enum class ToolsSubMode(val label: String) {
 
 /**
  * 长按回收站弹出的统一「设置」弹窗：
- * - 顶部提供浅色/深色/墨水屏主题即时切换与关闭按钮；
- * - 内部通过 3 段清晰一级标签整合「直连（默认）」「安全（同步 / 备份 / 加密）」「工具（记忆 / 词典 / 媒体）」，消除功能交叉与多层弹窗跳转。
+ * - 内部通过 4 段清晰一级标签整合「直连（默认）」「安全（同步 / 备份 / 加密）」「工具（记忆 / 词典 / 媒体）」「控制（颜色模式 / 编辑浏览 / 底部切换日期）」，消除功能交叉与多层弹窗跳转。
  */
 @Composable
 fun UnifiedSettingsDialog(
@@ -148,6 +149,10 @@ fun UnifiedSettingsDialog(
     onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
     autoDeleteOriginalVideos: Boolean,
     onSetAutoDeleteOriginalVideos: (Boolean) -> Unit,
+    isBrowseMode: Boolean,
+    onSetBrowseMode: (Boolean) -> Unit,
+    tapBottomToSwitchDate: Boolean,
+    onSetTapBottomToSwitchDate: (Boolean) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onStartLanServer: () -> Unit,
     onStopLanServer: () -> Unit,
@@ -219,7 +224,7 @@ fun UnifiedSettingsDialog(
                     .fillMaxSize()
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                // 顶部标题栏：标题 + 浅色/深色/墨水屏主题即时切换 + 关闭
+                // 顶部标题栏：标题 + 关闭
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -231,34 +236,6 @@ fun UnifiedSettingsDialog(
                         color = contentColor,
                         modifier = Modifier.weight(1f)
                     )
-
-                    // 浅色 / 深色 / 墨水屏 极简三段切换控件
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surface)
-                            .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
-                            .padding(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ThemeSwitchSegment(
-                            label = "浅色",
-                            selected = currentThemeMode == AppThemeMode.LIGHT,
-                            onClick = { onSelectThemeMode(AppThemeMode.LIGHT) }
-                        )
-                        ThemeSwitchSegment(
-                            label = "深色",
-                            selected = currentThemeMode == AppThemeMode.DARK,
-                            onClick = { onSelectThemeMode(AppThemeMode.DARK) }
-                        )
-                        ThemeSwitchSegment(
-                            label = "墨水屏",
-                            selected = currentThemeMode == AppThemeMode.EINK,
-                            onClick = { onSelectThemeMode(AppThemeMode.EINK) }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(4.dp))
 
                     IconButton(
                         onClick = onDismiss,
@@ -388,17 +365,17 @@ fun UnifiedSettingsDialog(
                             autoDeleteOriginalVideos = autoDeleteOriginalVideos,
                             onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos
                         )
+
+                        SettingsTab.CONTROL -> ControlSettingsTabContent(
+                            currentThemeMode = currentThemeMode,
+                            onSelectThemeMode = onSelectThemeMode,
+                            isBrowseMode = isBrowseMode,
+                            onSetBrowseMode = onSetBrowseMode,
+                            tapBottomToSwitchDate = tapBottomToSwitchDate,
+                            onSetTapBottomToSwitchDate = onSetTapBottomToSwitchDate
+                        )
                     }
                 }
-
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = DailyWeatherManager.ATTRIBUTION_TEXT,
-                    fontSize = 10.5.sp,
-                    color = mutedText.copy(alpha = if (isEInkTheme) 1f else 0.72f),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         }
         }
@@ -413,16 +390,201 @@ fun UnifiedSettingsDialog(
 }
 
 @Composable
+private fun ControlSettingsTabContent(
+    currentThemeMode: AppThemeMode,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
+    isBrowseMode: Boolean,
+    onSetBrowseMode: (Boolean) -> Unit,
+    tapBottomToSwitchDate: Boolean,
+    onSetTapBottomToSwitchDate: (Boolean) -> Unit
+) {
+    val isEInkTheme = LocalIsEInkTheme.current
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
+    val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 1. 颜色模式切换（浅色 / 深色 / 墨水屏）
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "颜色模式",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (isEInkTheme) 0f else 0.55f))
+                        .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                        .padding(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ThemeSwitchSegment(
+                        label = "浅色",
+                        selected = currentThemeMode == AppThemeMode.LIGHT,
+                        onClick = { onSelectThemeMode(AppThemeMode.LIGHT) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ThemeSwitchSegment(
+                        label = "深色",
+                        selected = currentThemeMode == AppThemeMode.DARK,
+                        onClick = { onSelectThemeMode(AppThemeMode.DARK) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ThemeSwitchSegment(
+                        label = "墨水屏",
+                        selected = currentThemeMode == AppThemeMode.EINK,
+                        onClick = { onSelectThemeMode(AppThemeMode.EINK) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // 2. 编辑 / 浏览开关
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "编辑 / 浏览",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (isEInkTheme) 0f else 0.55f))
+                        .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                        .padding(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ThemeSwitchSegment(
+                        label = "编辑",
+                        selected = !isBrowseMode,
+                        onClick = { onSetBrowseMode(false) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ThemeSwitchSegment(
+                        label = "浏览",
+                        selected = isBrowseMode,
+                        onClick = { onSetBrowseMode(true) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    text = if (isBrowseMode) {
+                        "当前为浏览状态：长按笔记不再进入编辑模式，而是查询长按处单词或汉字的意思。"
+                    } else {
+                        "当前为编辑状态：长按笔记进入编辑或拖动排序，保持原有操作方式不变。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 17.sp,
+                    color = mutedText
+                )
+            }
+        }
+
+        // 3. 点击下方空白屏幕切换日期开关
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onSetTapBottomToSwitchDate(!tapBottomToSwitchDate) }
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "点击下方空白屏幕切换日期",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = tapBottomToSwitchDate,
+                        onCheckedChange = { enabled -> onSetTapBottomToSwitchDate(enabled) },
+                        colors = if (isEInkTheme) {
+                            SwitchDefaults.colors(
+                                checkedThumbColor = MaterialTheme.colorScheme.surface,
+                                checkedTrackColor = MaterialTheme.colorScheme.onSurface,
+                                checkedBorderColor = MaterialTheme.colorScheme.onSurface,
+                                uncheckedThumbColor = MaterialTheme.colorScheme.onSurface,
+                                uncheckedTrackColor = MaterialTheme.colorScheme.surface,
+                                uncheckedBorderColor = MaterialTheme.colorScheme.outline
+                            )
+                        } else {
+                            SwitchDefaults.colors()
+                        }
+                    )
+                }
+                Text(
+                    text = if (tapBottomToSwitchDate) {
+                        "已开启：点击笔记列表下方空白区域的左右两侧可切换日期，并在屏幕下端显示左右箭头。"
+                    } else {
+                        "已关闭：点击笔记列表下方空白区域的左右两侧不再调整日期，同时隐藏底部左右箭头。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 17.sp,
+                    color = mutedText
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ThemeSwitchSegment(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
     Box(
-        modifier = Modifier
+        modifier = modifier
+            .height(32.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(
                 when {
@@ -443,12 +605,12 @@ private fun ThemeSwitchSegment(
                 }
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            fontSize = 11.5.sp,
+            fontSize = 12.sp,
             maxLines = 1,
             softWrap = false,
             fontWeight = when {

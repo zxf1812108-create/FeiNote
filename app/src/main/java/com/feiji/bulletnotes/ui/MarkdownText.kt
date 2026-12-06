@@ -503,6 +503,174 @@ class MarkdownHitTester {
             is Segment.AttachmentTile -> target.rawOffset
         }.coerceIn(0, safeLen)
     }
+
+    /**
+     * 浏览模式下长按查词坐标命中：
+     * - 命中英文/拉丁字母时，自动向两侧扩展返回完整单词（保留内部撇号与连字符如 don't / well-known）；
+     * - 命中中文汉字（含扩展区代理对）时，精准返回长按位置的单个汉字；
+     * - 避开右半字偏移误差，并对紧邻标点/空格做 ±1 字符容错；点击空白或图片区域返回 null。
+     */
+    fun findLookupWordAt(
+        containerCoords: LayoutCoordinates?,
+        localInContainer: Offset
+    ): String? {
+        if (containerCoords == null || !containerCoords.isAttached) return null
+
+        var bestSegment: Segment? = null
+        var bestLocal = Offset.Zero
+        var bestVerticalDistance = Float.POSITIVE_INFINITY
+
+        for (segment in segments.values) {
+            if (segment is Segment.ImageBlock || segment is Segment.AttachmentTile) continue
+            val segCoords = segment.coordinates
+            if (!segCoords.isAttached) continue
+            val local = runCatching {
+                segCoords.localPositionOf(containerCoords, localInContainer)
+            }.getOrNull() ?: continue
+            val width = segCoords.size.width.toFloat().coerceAtLeast(1f)
+            val height = segCoords.size.height.toFloat().coerceAtLeast(1f)
+            if (local.x < -14f || local.x > width + 14f) continue
+            val verticalDistance = when {
+                local.y < 0f -> -local.y
+                local.y > height -> local.y - height
+                else -> 0f
+            }
+            if (verticalDistance <= 8f && verticalDistance < bestVerticalDistance) {
+                bestVerticalDistance = verticalDistance
+                bestSegment = segment
+                bestLocal = local
+                if (verticalDistance == 0f) break
+            }
+        }
+
+        val target = bestSegment ?: return null
+        val (layout, fullText, visibleLimit) = when (target) {
+            is Segment.FormattedText -> Triple(
+                target.layout,
+                target.formatted.annotatedString.text,
+                target.maxTransformedOffset
+            )
+            is Segment.InlineText -> Triple(
+                target.layout,
+                target.parsed.displayText,
+                target.parsed.displayText.length
+            )
+            is Segment.CodeText -> {
+                val codeText = target.layout.layoutInput.text.text
+                Triple(target.layout, codeText, codeText.length)
+            }
+            else -> return null
+        }
+
+        if (fullText.isEmpty() || layout.lineCount == 0) return null
+        val maxY = (target.coordinates.size.height.toFloat() - 1f).coerceAtLeast(0f)
+        val clampedY = bestLocal.y.coerceIn(0f, maxY)
+        val line = layout.getLineForVerticalPosition(clampedY).coerceIn(0, layout.lineCount - 1)
+        val lineLeft = layout.getLineLeft(line)
+        val lineRight = layout.getLineRight(line)
+        if (bestLocal.x < lineLeft - 14f || bestLocal.x > lineRight + 14f) return null
+
+        val clampedX = if (lineRight >= lineLeft) {
+            bestLocal.x.coerceIn(lineLeft, lineRight)
+        } else {
+            bestLocal.x.coerceAtLeast(0f)
+        }
+        val lineStart = layout.getLineStart(line).coerceIn(0, fullText.length)
+        val rawLineEnd = layout.getLineEnd(line, visibleEnd = true)
+            .coerceAtMost(visibleLimit)
+            .coerceAtMost(fullText.length)
+        if (lineStart >= rawLineEnd) return null
+
+        val lineCenterY = (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
+        val transOffset = layout.getOffsetForPosition(Offset(clampedX, lineCenterY))
+            .coerceIn(lineStart, rawLineEnd)
+
+        val charIdx = when {
+            transOffset >= rawLineEnd -> rawLineEnd - 1
+            transOffset > lineStart -> {
+                val box = runCatching { layout.getBoundingBox(transOffset) }.getOrNull()
+                if (box != null && clampedX < box.left) transOffset - 1 else transOffset
+            }
+            else -> transOffset
+        }.coerceIn(lineStart, rawLineEnd - 1)
+
+        return extractLookupTokenAt(fullText, charIdx, lineStart, rawLineEnd)
+    }
+
+    private fun extractLookupTokenAt(
+        text: String,
+        charIdx: Int,
+        lineStart: Int,
+        lineEndExclusive: Int
+    ): String? {
+        extractTokenAtExactIndex(text, charIdx)?.let { return it }
+        if (charIdx - 1 >= lineStart) {
+            extractTokenAtExactIndex(text, charIdx - 1)?.let { return it }
+        }
+        if (charIdx + 1 < lineEndExclusive) {
+            extractTokenAtExactIndex(text, charIdx + 1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun extractTokenAtExactIndex(text: String, idx: Int): String? {
+        if (idx !in text.indices) return null
+        if (isLookupWordCharAt(text, idx)) {
+            var start = idx
+            while (start > 0 && isLookupWordCharAt(text, start - 1)) {
+                start--
+            }
+            var end = idx + 1
+            while (end < text.length && isLookupWordCharAt(text, end)) {
+                end++
+            }
+            val token = text.substring(start, end).trim('\'', '\u2019', '-')
+            return token.takeIf { it.any { c -> isLookupLatinLetter(c) } }
+        }
+
+        // 处理 UTF-16 代理对（支持 CJK 扩展 B/C/D 等生僻汉字）
+        val cpStart = if (Character.isLowSurrogate(text[idx]) && idx > 0 && Character.isHighSurrogate(text[idx - 1])) {
+            idx - 1
+        } else {
+            idx
+        }
+        val cp = Character.codePointAt(text, cpStart)
+        if (isLookupCjkOrIdeograph(cp)) {
+            val charCount = Character.charCount(cp)
+            return text.substring(cpStart, (cpStart + charCount).coerceAtMost(text.length))
+        }
+        return null
+    }
+
+    private fun isLookupLatinLetter(ch: Char): Boolean {
+        return (ch in 'a'..'z') ||
+            (ch in 'A'..'Z') ||
+            (ch in '\u00C0'..'\u024F' && ch != '\u00D7' && ch != '\u00F7')
+    }
+
+    private fun isLookupWordCharAt(text: String, idx: Int): Boolean {
+        if (idx !in text.indices) return false
+        val ch = text[idx]
+        if (isLookupLatinLetter(ch)) return true
+        if (ch == '\'' || ch == '\u2019' || ch == '-') {
+            val left = idx - 1
+            val right = idx + 1
+            return left in text.indices &&
+                right in text.indices &&
+                isLookupLatinLetter(text[left]) &&
+                isLookupLatinLetter(text[right])
+        }
+        return false
+    }
+
+    private fun isLookupCjkOrIdeograph(codePoint: Int): Boolean {
+        return Character.isIdeographic(codePoint) ||
+            codePoint in 0x4E00..0x9FFF ||
+            codePoint in 0x3400..0x4DBF ||
+            codePoint in 0xF900..0xFAFF ||
+            codePoint in 0x3040..0x30FF ||
+            codePoint in 0xAC00..0xD7AF
+    }
 }
 
 fun openSafeMarkdownUrl(context: Context, url: String) {

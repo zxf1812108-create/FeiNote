@@ -99,7 +99,8 @@ class MainActivity : FragmentActivity() {
                             onSelectThemeMode = { selectedMode ->
                                 themeMode = selectedMode
                                 ThemePreferences.saveThemeMode(this@MainActivity, selectedMode)
-                            }
+                            },
+                            onLookupWord = { word -> lookupWord = word }
                         )
                     }
                     lookupWord?.let { word ->
@@ -225,7 +226,8 @@ class MainActivity : FragmentActivity() {
 private fun BackupSetupPrompt(
     viewModel: NoteViewModel,
     weatherOpenEventId: Int,
-    onSelectThemeMode: (AppThemeMode) -> Unit
+    onSelectThemeMode: (AppThemeMode) -> Unit,
+    onLookupWord: (String) -> Unit
 ) {
     val needsSetup by viewModel.needsBackupSetup.collectAsState()
     val folderInvalidated by viewModel.backupFolderInvalidated.collectAsState()
@@ -240,6 +242,7 @@ private fun BackupSetupPrompt(
     BulletNotesScreen(
         viewModel = viewModel,
         onSelectThemeMode = onSelectThemeMode,
+        onLookupWord = onLookupWord,
         weatherOpenEventId = weatherOpenEventId
     )
     if (needsSetup) {

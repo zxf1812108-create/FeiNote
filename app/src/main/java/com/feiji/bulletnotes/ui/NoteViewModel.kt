@@ -69,6 +69,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val PREFS_NAME = "feiji_bullet_notes_prefs"
         private const val KEY_LAST_STAR_ROLLOVER_DATE = "star_rollover_date_v1"
+        private const val KEY_BROWSE_MODE = "control_browse_mode_v1"
+        private const val KEY_TAP_BOTTOM_SWITCH_DATE = "control_tap_bottom_switch_date_v1"
         private const val TRASH_RETENTION_MS = 72L * 60L * 60L * 1000L
     }
 
@@ -129,6 +131,38 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoDeleteOriginalVideos(enabled: Boolean) {
         NoteVideoStore.setAutoDeleteOriginalVideosEnabled(getApplication(), enabled)
         _autoDeleteOriginalVideos.value = enabled
+    }
+
+    // 控制项：编辑/浏览模式（false = 编辑模式[默认]，true = 浏览模式：长按查词不进入编辑）
+    private val _isBrowseMode = MutableStateFlow(
+        application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BROWSE_MODE, false)
+    )
+    val isBrowseMode: StateFlow<Boolean> = _isBrowseMode.asStateFlow()
+
+    fun setBrowseMode(browseMode: Boolean) {
+        getApplication<Application>()
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_BROWSE_MODE, browseMode)
+            .apply()
+        _isBrowseMode.value = browseMode
+    }
+
+    // 控制项：是否允许点击笔记列表下方空白屏幕左右两侧切换日期（默认开启，开启时显示底部左右箭头）
+    private val _tapBottomToSwitchDate = MutableStateFlow(
+        application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TAP_BOTTOM_SWITCH_DATE, true)
+    )
+    val tapBottomToSwitchDate: StateFlow<Boolean> = _tapBottomToSwitchDate.asStateFlow()
+
+    fun setTapBottomToSwitchDate(enabled: Boolean) {
+        getApplication<Application>()
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TAP_BOTTOM_SWITCH_DATE, enabled)
+            .apply()
+        _tapBottomToSwitchDate.value = enabled
     }
 
     // 搜索结果：包含未删除且符合当前筛选图标与关键词条件的笔记，支持按日期由旧到新 / 由新到旧排序。
