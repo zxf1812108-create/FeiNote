@@ -62,27 +62,27 @@ enum class PdfPagePreset(
     PHONE(
         label = "手机屏幕",
         fileTag = "手机版",
-        subtitle = "390 × 694 竖屏阅读 · 双列等宽图文混排",
+        subtitle = "390 × 694 竖屏阅读 · 单列大图图文混排",
         pageWidthPt = 390,
         pageHeightPt = 694,
         marginHorizontalPt = 20f,
         marginTopPt = 26f,
         marginBottomPt = 28f,
         bodyFontSizePt = 12.5f,
-        maxGridColumns = 2,
-        maxDecodeEdgePx = 1080
+        maxGridColumns = 1,
+        maxDecodeEdgePx = 1280
     ),
     DESKTOP(
         label = "电脑屏幕",
         fileTag = "电脑版",
-        subtitle = "A4 横版（842 × 595）· 三列等宽画廊",
+        subtitle = "A4 横版（842 × 595）· 双列等宽画廊",
         pageWidthPt = 842,
         pageHeightPt = 595,
         marginHorizontalPt = 38f,
         marginTopPt = 32f,
         marginBottomPt = 30f,
         bodyFontSizePt = 11.5f,
-        maxGridColumns = 3,
+        maxGridColumns = 2,
         maxDecodeEdgePx = 1440
     )
 }
@@ -444,9 +444,9 @@ object PhotoNotesPdfExporter {
             val slotWidth = ((standardGridWidth - gap * (columns - 1)) / columns).coerceAtLeast(48f)
             val maxSingleHeight = (usableHeight - 10f).coerceAtLeast(180f)
             val maxSlotHeight = if (preset == PdfPagePreset.PHONE) {
-                min(maxSingleHeight, 300f)
+                min(maxSingleHeight, 480f)
             } else {
-                min(maxSingleHeight, 330f)
+                min(maxSingleHeight, 400f)
             }
 
             fun measureUniformPhotoSize(photo: PhotoMeta): Pair<Float, Float> {
@@ -466,7 +466,7 @@ object PhotoNotesPdfExporter {
                 return drawW to drawH
             }
 
-            // 将照片按固定列数分组：超长截屏独立占行；其余严格按 maxGridColumns（手机 2 列 / 电脑 3 列）成行
+            // 将照片按固定列数分组：超长截屏独立占行；其余严格按 maxGridColumns（手机 1 列 / 电脑 2 列）成行
             val rows = mutableListOf<List<PhotoMeta>>()
             var idx = 0
             while (idx < metas.size) {
