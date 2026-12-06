@@ -32,6 +32,7 @@ import com.feiji.bulletnotes.ui.DictionaryVolumeKeyDispatcher
 import com.feiji.bulletnotes.ui.MdxWebViewPool
 import com.feiji.bulletnotes.ui.MinimalTextToolbarHost
 import com.feiji.bulletnotes.ui.NoteViewModel
+import com.feiji.bulletnotes.ui.theme.AppFontScale
 import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.FeiJiTheme
 import com.feiji.bulletnotes.ui.theme.ThemePreferences
@@ -79,8 +80,11 @@ class MainActivity : FragmentActivity() {
             var themeMode by rememberSaveable {
                 mutableStateOf(ThemePreferences.resolveThemeMode(this@MainActivity, systemDarkTheme))
             }
+            var fontScale by rememberSaveable {
+                mutableStateOf(ThemePreferences.resolveFontScale(this@MainActivity))
+            }
             var lookupWord by remember { mutableStateOf<String?>(null) }
-            FeiJiTheme(themeMode = themeMode) {
+            FeiJiTheme(themeMode = themeMode, fontScale = fontScale) {
                 if (isAppLocked) {
                     AppLockScreen(
                         errorMessage = lockErrorMessage,
@@ -99,6 +103,10 @@ class MainActivity : FragmentActivity() {
                             onSelectThemeMode = { selectedMode ->
                                 themeMode = selectedMode
                                 ThemePreferences.saveThemeMode(this@MainActivity, selectedMode)
+                            },
+                            onSelectFontScale = { selectedScale ->
+                                fontScale = selectedScale
+                                ThemePreferences.saveFontScale(this@MainActivity, selectedScale)
                             },
                             onLookupWord = { word -> lookupWord = word }
                         )
@@ -227,6 +235,7 @@ private fun BackupSetupPrompt(
     viewModel: NoteViewModel,
     weatherOpenEventId: Int,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSelectFontScale: (AppFontScale) -> Unit,
     onLookupWord: (String) -> Unit
 ) {
     val needsSetup by viewModel.needsBackupSetup.collectAsState()
@@ -242,6 +251,7 @@ private fun BackupSetupPrompt(
     BulletNotesScreen(
         viewModel = viewModel,
         onSelectThemeMode = onSelectThemeMode,
+        onSelectFontScale = onSelectFontScale,
         onLookupWord = onLookupWord,
         weatherOpenEventId = weatherOpenEventId
     )

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.feiji.bulletnotes.data.NoteEntity
+import com.feiji.bulletnotes.ui.theme.CappedFontScaleScope
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import java.time.Instant
 import java.time.LocalDate
@@ -164,43 +165,45 @@ fun NoteAlarmDialog(
 
                 Spacer(Modifier.height(16.dp))
 
-                // 居中大号时间显示（可点击小时/分钟切换表盘）
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    TimeSegmentChip(
-                        text = hourDisplay,
-                        active = dialMode == AlarmDialMode.Hour,
-                        hasValue = selectedHour != null,
-                        onClick = { dialMode = AlarmDialMode.Hour }
-                    )
-                    Text(
-                        text = ":",
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Light,
-                        color = if (isEInk) mutedColor else contentColor.copy(alpha = 0.45f),
-                        modifier = Modifier.padding(horizontal = 8.dp)
-                    )
-                    TimeSegmentChip(
-                        text = minuteDisplay,
-                        active = dialMode == AlarmDialMode.Minute,
-                        hasValue = selectedMinute != null,
-                        onClick = { dialMode = AlarmDialMode.Minute }
+                // 居中大号时间显示与模拟表盘（强几何约束，高档位上限封顶避免数字重叠）
+                CappedFontScaleScope(maxScale = 1.15f) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        TimeSegmentChip(
+                            text = hourDisplay,
+                            active = dialMode == AlarmDialMode.Hour,
+                            hasValue = selectedHour != null,
+                            onClick = { dialMode = AlarmDialMode.Hour }
+                        )
+                        Text(
+                            text = ":",
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Light,
+                            color = if (isEInk) mutedColor else contentColor.copy(alpha = 0.45f),
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        )
+                        TimeSegmentChip(
+                            text = minuteDisplay,
+                            active = dialMode == AlarmDialMode.Minute,
+                            hasValue = selectedMinute != null,
+                            onClick = { dialMode = AlarmDialMode.Minute }
+                        )
+                    }
+
+                    Spacer(Modifier.height(20.dp))
+
+                    // 极简黑白模拟表盘
+                    MinimalistClockDial(
+                        mode = dialMode,
+                        selectedHour = selectedHour,
+                        selectedMinute = selectedMinute,
+                        onSelectHour = { hour -> selectedHour = hour },
+                        onHourSelectionFinished = { dialMode = AlarmDialMode.Minute },
+                        onSelectMinute = { minute -> selectedMinute = minute }
                     )
                 }
-
-                Spacer(Modifier.height(20.dp))
-
-                // 极简黑白模拟表盘
-                MinimalistClockDial(
-                    mode = dialMode,
-                    selectedHour = selectedHour,
-                    selectedMinute = selectedMinute,
-                    onSelectHour = { hour -> selectedHour = hour },
-                    onHourSelectionFinished = { dialMode = AlarmDialMode.Minute },
-                    onSelectMinute = { minute -> selectedMinute = minute }
-                )
 
                 Spacer(Modifier.height(16.dp))
 

@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.feiji.bulletnotes.MainActivity
+import com.feiji.bulletnotes.ui.theme.CappedFontScaleScope
 import com.feiji.bulletnotes.ui.theme.FeiJiTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import com.feiji.bulletnotes.ui.theme.ThemePreferences
@@ -75,6 +76,9 @@ class NoteAlarmActivity : ComponentActivity() {
             val themeMode = remember(systemDark) {
                 ThemePreferences.resolveThemeMode(this@NoteAlarmActivity, systemDark)
             }
+            val fontScale = remember {
+                ThemePreferences.resolveFontScale(this@NoteAlarmActivity)
+            }
             val liveInfo by NoteAlarmService.ringingAlarm.collectAsState()
             var seenActiveService by remember { mutableStateOf(liveInfo != null) }
 
@@ -87,7 +91,7 @@ class NoteAlarmActivity : ComponentActivity() {
             }
 
             val displayInfo = liveInfo ?: initialInfoState.value
-            FeiJiTheme(themeMode = themeMode) {
+            FeiJiTheme(themeMode = themeMode, fontScale = fontScale) {
                 NoteAlarmRingingScreen(
                     info = displayInfo,
                     onDismissAlarm = {
@@ -254,13 +258,17 @@ private fun NoteAlarmRingingScreen(
                 }
 
                 Spacer(Modifier.height(14.dp))
-                Text(
-                    text = timeText,
-                    fontSize = 56.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 2.sp,
-                    color = contentColor
-                )
+                CappedFontScaleScope(maxScale = 1.15f) {
+                    Text(
+                        text = timeText,
+                        fontSize = 56.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 2.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        color = contentColor
+                    )
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = dateText,
@@ -305,7 +313,7 @@ private fun NoteAlarmRingingScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .heightIn(min = 54.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(if (isEInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary)
                         .then(

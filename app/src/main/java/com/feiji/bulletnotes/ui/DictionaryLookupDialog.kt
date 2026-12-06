@@ -112,6 +112,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import com.feiji.bulletnotes.data.MdxDictionaryEngine
 import com.feiji.bulletnotes.data.MdxDictionaryManager
+import com.feiji.bulletnotes.ui.theme.LocalFontScale
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +120,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /**
  * 音量键翻页分发器：
@@ -1149,6 +1151,8 @@ fun DictionaryLookupDialog(
                                 val initialScroll = pendingRestoreScrollY
                                 val initialAnchor = pendingAnchor
 
+                                val appFontScale = LocalFontScale.current
+                                val webFontSizePx = (14f * appFontScale.scale).roundToInt().coerceIn(12, 22)
                                 val documentHtml = remember(
                                     activeResult,
                                     isDark,
@@ -1156,6 +1160,7 @@ fun DictionaryLookupDialog(
                                     bgHex,
                                     fgHex,
                                     borderHex,
+                                    webFontSizePx,
                                     initialScroll,
                                     initialAnchor,
                                     currentContentToken
@@ -1170,6 +1175,7 @@ fun DictionaryLookupDialog(
                                         fgHex = fgHex,
                                         mutedHex = mutedHex,
                                         borderHex = borderHex,
+                                        fontSizePx = webFontSizePx,
                                         initialScrollY = initialScroll,
                                         initialAnchor = initialAnchor,
                                         initialEditing = blockingPaging,
@@ -1432,6 +1438,7 @@ private fun buildIsolatedMdxDocument(
     fgHex: String,
     mutedHex: String,
     borderHex: String,
+    fontSizePx: Int,
     initialScrollY: Int,
     initialAnchor: String?,
     initialEditing: Boolean,
@@ -1452,7 +1459,7 @@ private fun buildIsolatedMdxDocument(
     val shadowMuted = if (useDarkInvert) "#666666" else mutedHex
     val shadowBorder = if (useDarkInvert) "#DCDCDC" else borderHex
 
-    // 强制统一释义区所有元素的字号与行高（比正文 16sp 小 2px -> 14px，行高统一 1.65）
+    // 强制统一释义区所有元素的字号与行高（随全局字体设置同比缩放，行高统一 1.65）
     val shadowBaseCss = """
         :host {
             display: block;
@@ -1473,7 +1480,7 @@ private fun buildIsolatedMdxDocument(
 
     val uniformOverrideCss = """
         :host, *, *::before, *::after {
-            font-size: 14px !important;
+            font-size: ${fontSizePx}px !important;
             line-height: 1.65 !important;
             box-sizing: border-box !important;
             max-width: 100% !important;

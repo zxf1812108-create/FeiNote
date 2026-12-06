@@ -106,10 +106,12 @@ import com.feiji.bulletnotes.data.PhotoNotesPdfExporter
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.WebDavBackupManager
+import com.feiji.bulletnotes.ui.theme.AppFontScale
 import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
 import com.feiji.bulletnotes.ui.theme.EInkOnlineDot
 import com.feiji.bulletnotes.ui.theme.LightOnlineGreen
+import com.feiji.bulletnotes.ui.theme.LocalFontScale
 import com.feiji.bulletnotes.ui.theme.LocalIsDarkTheme
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import com.feiji.bulletnotes.ui.theme.LocalThemeMode
@@ -163,6 +165,7 @@ fun UnifiedSettingsDialog(
     tapBottomToSwitchDate: Boolean,
     onSetTapBottomToSwitchDate: (Boolean) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSelectFontScale: (AppFontScale) -> Unit,
     onStartLanServer: () -> Unit,
     onStopLanServer: () -> Unit,
     onRefreshLanPin: () -> Unit,
@@ -276,7 +279,7 @@ fun UnifiedSettingsDialog(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(34.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(
                                     when {
@@ -296,7 +299,8 @@ fun UnifiedSettingsDialog(
                                         Modifier
                                     }
                                 )
-                                .clickable { activeTab = tab },
+                                .clickable { activeTab = tab }
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Row(
@@ -382,6 +386,7 @@ fun UnifiedSettingsDialog(
                         SettingsTab.CONTROL -> ControlSettingsTabContent(
                             currentThemeMode = currentThemeMode,
                             onSelectThemeMode = onSelectThemeMode,
+                            onSelectFontScale = onSelectFontScale,
                             isBrowseMode = isBrowseMode,
                             onSetBrowseMode = onSetBrowseMode,
                             tapBottomToSwitchDate = tapBottomToSwitchDate,
@@ -406,11 +411,13 @@ fun UnifiedSettingsDialog(
 private fun ControlSettingsTabContent(
     currentThemeMode: AppThemeMode,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSelectFontScale: (AppFontScale) -> Unit,
     isBrowseMode: Boolean,
     onSetBrowseMode: (Boolean) -> Unit,
     tapBottomToSwitchDate: Boolean,
     onSetTapBottomToSwitchDate: (Boolean) -> Unit
 ) {
+    val currentFontScale = LocalFontScale.current
     val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
@@ -472,7 +479,70 @@ private fun ControlSettingsTabContent(
             }
         }
 
-        // 2. 编辑 / 浏览开关
+        // 2. 字体大小设置（小 / 标准 / 较大 / 大 / 特大）
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "字体大小",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor
+                    )
+                    Text(
+                        text = "${currentFontScale.label} · ${(currentFontScale.scale * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = mutedText
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (isEInkTheme) 0f else 0.55f))
+                        .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                        .padding(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AppFontScale.entries.forEach { option ->
+                        ThemeSwitchSegment(
+                            label = option.label,
+                            selected = currentFontScale == option,
+                            onClick = { onSelectFontScale(option) },
+                            modifier = Modifier.weight(1f),
+                            horizontalPadding = 2.dp
+                        )
+                    }
+                }
+                Text(
+                    text = "预览效果：飞记让每一条灵感与照片记录都清晰易读。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = contentColor
+                )
+                Text(
+                    text = "仅本机生效，覆盖应用内全部界面与词典释义（不影响导出的 PDF 排版）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 17.sp,
+                    color = mutedText
+                )
+            }
+        }
+
+        // 3. 编辑 / 浏览开关
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(10.dp),
@@ -590,14 +660,15 @@ private fun ThemeSwitchSegment(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 8.dp
 ) {
     val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
     Box(
         modifier = modifier
-            .height(32.dp)
+            .heightIn(min = 32.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(
                 when {
@@ -618,7 +689,7 @@ private fun ThemeSwitchSegment(
                 }
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = horizontalPadding, vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -682,7 +753,7 @@ private fun LanConnectTabContent(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(31.dp)
+                        .heightIn(min = 31.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(
                             when {
@@ -1307,7 +1378,7 @@ private fun SecurityTabContent(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(31.dp)
+                        .heightIn(min = 31.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(
                             when {
@@ -1843,7 +1914,7 @@ private fun SecurityEncryptionSubTabContent(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(30.dp)
+                                    .heightIn(min = 30.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(
                                         when {
@@ -2367,7 +2438,7 @@ private fun ToolsTabContent(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(31.dp)
+                        .heightIn(min = 31.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(
                             when {
@@ -2750,7 +2821,7 @@ private fun MediaSettingsTabContent(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(38.dp)
+                            .heightIn(min = 38.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(primaryBg)
                             .then(
@@ -2816,7 +2887,7 @@ private fun MediaSettingsTabContent(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(32.dp)
+                                        .heightIn(min = 32.dp)
                                         .clip(RoundedCornerShape(7.dp))
                                         .background(MaterialTheme.colorScheme.surface)
                                         .border(
@@ -2839,7 +2910,8 @@ private fun MediaSettingsTabContent(
                                                     Toast.LENGTH_SHORT
                                                 ).show()
                                             }
-                                        },
+                                        }
+                                        .padding(vertical = 4.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -2853,7 +2925,7 @@ private fun MediaSettingsTabContent(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(32.dp)
+                                        .heightIn(min = 32.dp)
                                         .clip(RoundedCornerShape(7.dp))
                                         .background(MaterialTheme.colorScheme.surface)
                                         .border(
@@ -2879,7 +2951,8 @@ private fun MediaSettingsTabContent(
                                                     Toast.LENGTH_SHORT
                                                 ).show()
                                             }
-                                        },
+                                        }
+                                        .padding(vertical = 4.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(

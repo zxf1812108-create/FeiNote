@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.feiji.bulletnotes.ui.theme.CappedFontScaleScope
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import java.time.LocalDate
 import java.time.YearMonth
@@ -151,68 +152,72 @@ fun DatePickerHelper(
                     while (size < 42) add(null) // 固定为6行，避免不同月份改变弹窗高度
                 }
 
-                cells.chunked(7).forEach { week ->
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        week.forEach { date ->
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(46.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (date != null) {
-                                    val isSelected = date == initialDate
-                                    val isToday = date == LocalDate.now()
-                                    Column(
-                                        modifier = Modifier
-                                            .size(width = 38.dp, height = 44.dp)
-                                            .clickable { onDatePicked(date) },
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center
-                                    ) {
-                                        Box(
+                CappedFontScaleScope(maxScale = 1.15f) {
+                    cells.chunked(7).forEach { week ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            week.forEach { date ->
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (date != null) {
+                                        val isSelected = date == initialDate
+                                        val isToday = date == LocalDate.now()
+                                        Column(
                                             modifier = Modifier
-                                                .size(30.dp)
-                                                .then(
-                                                    when {
-                                                        isSelected && isEInk -> Modifier
-                                                            .clip(CircleShape)
-                                                            .border(
-                                                                width = 1.8.dp,
-                                                                color = MaterialTheme.colorScheme.outline,
-                                                                shape = CircleShape
-                                                            )
-                                                        isSelected -> Modifier
-                                                            .clip(CircleShape)
-                                                            .background(MaterialTheme.colorScheme.primary)
-                                                        isToday -> Modifier.border(
-                                                            width = 1.dp,
-                                                            color = if (isEInk) MaterialTheme.colorScheme.outlineVariant else MaterialTheme.colorScheme.primary,
-                                                            shape = CircleShape
-                                                        )
-                                                        else -> Modifier
-                                                    }
-                                                ),
-                                            contentAlignment = Alignment.Center
+                                                .size(width = 40.dp, height = 46.dp)
+                                                .clickable { onDatePicked(date) },
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Center
                                         ) {
-                                            Text(
-                                                text = date.dayOfMonth.toString(),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isSelected && !isEInk) MaterialTheme.colorScheme.onPrimary
-                                                else MaterialTheme.colorScheme.onSurface
-                                            )
-                                        }
-                                        Spacer(Modifier.height(2.dp))
-                                        if (date in noteDates) {
                                             Box(
                                                 modifier = Modifier
-                                                    .size(4.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.onSurface)
-                                            )
-                                        } else {
-                                            Spacer(Modifier.size(4.dp))
+                                                    .size(32.dp)
+                                                    .then(
+                                                        when {
+                                                            isSelected && isEInk -> Modifier
+                                                                .clip(CircleShape)
+                                                                .border(
+                                                                    width = 1.8.dp,
+                                                                    color = MaterialTheme.colorScheme.outline,
+                                                                    shape = CircleShape
+                                                                )
+                                                            isSelected -> Modifier
+                                                                .clip(CircleShape)
+                                                                .background(MaterialTheme.colorScheme.primary)
+                                                            isToday -> Modifier.border(
+                                                                width = 1.dp,
+                                                                color = if (isEInk) MaterialTheme.colorScheme.outlineVariant else MaterialTheme.colorScheme.primary,
+                                                                shape = CircleShape
+                                                            )
+                                                            else -> Modifier
+                                                        }
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = date.dayOfMonth.toString(),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (isSelected && !isEInk) MaterialTheme.colorScheme.onPrimary
+                                                    else MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+                                            Spacer(Modifier.height(2.dp))
+                                            if (date in noteDates) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(4.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.onSurface)
+                                                )
+                                            } else {
+                                                Spacer(Modifier.size(4.dp))
+                                            }
                                         }
                                     }
                                 }
@@ -294,7 +299,7 @@ fun DatePickerHelper(
                                     Column(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(42.dp)
+                                            .heightIn(min = 42.dp)
                                             .clip(RoundedCornerShape(10.dp))
                                             .then(
                                                 when {
@@ -409,7 +414,7 @@ fun DatePickerHelper(
                                     Column(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(44.dp)
+                                            .heightIn(min = 44.dp)
                                             .clip(RoundedCornerShape(10.dp))
                                             .then(
                                                 when {

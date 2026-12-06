@@ -6,7 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -111,7 +111,7 @@ fun ToolbarMorningWeatherSlot(
     }
 
     Box(
-        modifier = modifier.height(36.dp),
+        modifier = modifier.heightIn(min = 36.dp),
         contentAlignment = Alignment.CenterEnd
     ) {
         val weather = visibleWeather

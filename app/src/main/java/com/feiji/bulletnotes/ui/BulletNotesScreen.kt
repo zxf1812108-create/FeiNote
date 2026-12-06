@@ -158,6 +158,7 @@ import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.NoteImageAttachment
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.WebDavBackupManager
+import com.feiji.bulletnotes.ui.theme.AppFontScale
 import com.feiji.bulletnotes.ui.theme.AppThemeMode
 import com.feiji.bulletnotes.ui.theme.DarkOnlineGreen
 import com.feiji.bulletnotes.ui.theme.LightOnlineGreen
@@ -179,6 +180,7 @@ import java.time.format.DateTimeFormatter
 fun BulletNotesScreen(
     viewModel: NoteViewModel,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSelectFontScale: (AppFontScale) -> Unit,
     onLookupWord: (String) -> Unit = {},
     weatherOpenEventId: Int = 0
 ) {
@@ -1898,6 +1900,7 @@ fun BulletNotesScreen(
             tapBottomToSwitchDate = tapBottomToSwitchDate,
             onSetTapBottomToSwitchDate = { viewModel.setTapBottomToSwitchDate(it) },
             onSelectThemeMode = onSelectThemeMode,
+            onSelectFontScale = onSelectFontScale,
             onStartLanServer = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(
@@ -3107,7 +3110,7 @@ fun BulletNoteRow(
                         modifier = Modifier
                             .padding(start = 6.dp)
                             .offset(y = bulletVerticalOffset)
-                            .height(28.dp)
+                            .heightIn(min = 28.dp)
                             .clip(RoundedCornerShape(4.dp))
                             .then(
                                 if (allowAlarm) {
@@ -3155,7 +3158,7 @@ fun BulletNoteRow(
                 ) {
                     Row(
                         modifier = Modifier
-                            .height(26.dp)
+                            .heightIn(min = 26.dp)
                             .clip(RoundedCornerShape(4.dp))
                             .then(
                                 if (allowAlarm) {
