@@ -62,7 +62,7 @@ enum class PdfPagePreset(
     PHONE(
         label = "手机屏幕",
         fileTag = "手机版",
-        subtitle = "390 × 694 竖屏阅读 · 单/双列图文混排",
+        subtitle = "390 × 694 竖屏阅读 · 双列等宽图文混排",
         pageWidthPt = 390,
         pageHeightPt = 694,
         marginHorizontalPt = 20f,
@@ -75,7 +75,7 @@ enum class PdfPagePreset(
     DESKTOP(
         label = "电脑屏幕",
         fileTag = "电脑版",
-        subtitle = "A4 横版（842 × 595）· 宽屏多列画廊",
+        subtitle = "A4 横版（842 × 595）· 三列等宽画廊",
         pageWidthPt = 842,
         pageHeightPt = 595,
         marginHorizontalPt = 38f,
@@ -142,7 +142,7 @@ object PhotoNotesPdfExporter {
             get() = (displayWidth.coerceAtLeast(1).toFloat() / displayHeight.coerceAtLeast(1).toFloat())
                 .coerceIn(0.18f, 5.5f)
         val isTallScreenshot: Boolean
-            get() = displayHeight.toFloat() / displayWidth.coerceAtLeast(1).toFloat() > 2.05f
+            get() = displayHeight.toFloat() / displayWidth.coerceAtLeast(1).toFloat() > 2.6f
     }
 
     private sealed class TextBlock {
@@ -429,22 +429,44 @@ object PhotoNotesPdfExporter {
             c.drawRoundRect(dest, cornerRadius, cornerRadius, borderPaint)
         }
 
+        val standardTextIndentLeft = leftMargin + 14f
+        val standardGridWidth = (rightMargin - standardTextIndentLeft).coerceAtLeast(100f)
+
         fun renderPhotoGrid(photoFiles: List<File>, indentLeft: Float) {
             val metas = photoFiles.mapNotNull { readPhotoMeta(it) }
             if (metas.isEmpty()) return
 
             val gridLeft = indentLeft
-            val gridWidth = (rightMargin - gridLeft).coerceAtLeast(100f)
+            val availableGridWidth = (rightMargin - gridLeft).coerceAtLeast(100f)
+            val columns = preset.maxGridColumns.coerceAtLeast(1)
             val gap = if (preset == PdfPagePreset.PHONE) 6f else 8f
+            // 统一以固定列槽宽计算每张照片尺寸，避免尾行单张或少图笔记被拉大，确保整份 PDF 中同款照片尺寸完全一致
+            val slotWidth = ((standardGridWidth - gap * (columns - 1)) / columns).coerceAtLeast(48f)
             val maxSingleHeight = (usableHeight - 10f).coerceAtLeast(180f)
-            val maxGridRowHeight = if (preset == PdfPagePreset.PHONE) {
-                min(usableHeight * 0.44f, 260f)
+            val maxSlotHeight = if (preset == PdfPagePreset.PHONE) {
+                min(maxSingleHeight, 300f)
             } else {
-                min(usableHeight * 0.54f, 275f)
+                min(maxSingleHeight, 330f)
             }
-            val minGridRowHeight = if (preset == PdfPagePreset.PHONE) 90f else 110f
 
-            // 将照片按行分组：超长截屏独立占行；其余按 maxGridColumns（手机 2 列 / 电脑 3 列）组合
+            fun measureUniformPhotoSize(photo: PhotoMeta): Pair<Float, Float> {
+                val aspect = photo.aspectRatio
+                val maxW = min(availableGridWidth, slotWidth)
+                val maxH = if (photo.isTallScreenshot) maxSingleHeight else maxSlotHeight
+                var drawW = maxW
+                var drawH = drawW / aspect
+                if (drawH > maxH) {
+                    drawH = maxH
+                    drawW = drawH * aspect
+                }
+                if (drawW > availableGridWidth) {
+                    drawW = availableGridWidth
+                    drawH = drawW / aspect
+                }
+                return drawW to drawH
+            }
+
+            // 将照片按固定列数分组：超长截屏独立占行；其余严格按 maxGridColumns（手机 2 列 / 电脑 3 列）成行
             val rows = mutableListOf<List<PhotoMeta>>()
             var idx = 0
             while (idx < metas.size) {
@@ -455,79 +477,26 @@ object PhotoNotesPdfExporter {
                     continue
                 }
                 val batch = mutableListOf<PhotoMeta>()
-                while (idx < metas.size && batch.size < preset.maxGridColumns && !metas[idx].isTallScreenshot) {
+                while (idx < metas.size && batch.size < columns && !metas[idx].isTallScreenshot) {
                     batch.add(metas[idx])
                     idx += 1
                 }
-                // 电脑版如果有 4 张连续图，拆成 2+2 比 3+1 更均衡美观
-                if (preset == PdfPagePreset.DESKTOP && batch.size == 3 && idx == metas.size - 1 && !metas[idx].isTallScreenshot) {
-                    rows.add(batch.subList(0, 2).toList())
-                    rows.add(listOf(batch[2], metas[idx]))
-                    idx += 1
-                } else {
-                    rows.add(batch)
-                }
+                rows.add(batch)
             }
 
             for ((rowIdx, row) in rows.withIndex()) {
-                if (row.size == 1) {
-                    val photo = row[0]
-                    val aspect = photo.aspectRatio
-                    val maxSingleW = if (preset == PdfPagePreset.DESKTOP) {
-                        min(gridWidth, if (aspect < 0.85f) gridWidth * 0.42f else gridWidth * 0.68f)
-                    } else {
-                        gridWidth
-                    }
-                    val maxSingleH = if (photo.isTallScreenshot) {
-                        maxSingleHeight
-                    } else if (preset == PdfPagePreset.DESKTOP) {
-                        min(maxSingleHeight, 330f)
-                    } else {
-                        min(maxSingleHeight, 360f)
-                    }
+                val measured = row.map { photo -> photo to measureUniformPhotoSize(photo) }
+                val rowHeight = measured.maxOf { (_, size) -> size.second }
 
-                    var drawW = maxSingleW
-                    var drawH = drawW / aspect
-                    if (drawH > maxSingleH) {
-                        drawH = maxSingleH
-                        drawW = drawH * aspect
-                    }
-                    if (drawW > gridWidth) {
-                        drawW = gridWidth
-                        drawH = drawW / aspect
-                    }
-                    ensureSpace(drawH + 2f)
-                    val activeCanvas = canvas ?: return
-                    val leftX = if (preset == PdfPagePreset.PHONE && drawW < gridWidth * 0.92f) {
-                        gridLeft + (gridWidth - drawW) / 2f
-                    } else {
-                        gridLeft
-                    }
-                    drawPhotoInRect(activeCanvas, photo, RectF(leftX, cursorY, leftX + drawW, cursorY + drawH))
-                    cursorY += drawH
-                } else {
-                    // 等高自适应排布：同排所有照片高度一致且各自严格保持原始宽高比，零裁切零变形
-                    val totalGap = gap * (row.size - 1)
-                    val aspectSum = row.sumOf { it.aspectRatio.toDouble() }.toFloat().coerceAtLeast(0.5f)
-                    val naturalRowH = (gridWidth - totalGap) / aspectSum
-                    val rowH = naturalRowH.coerceIn(minGridRowHeight, maxGridRowHeight)
-                    val scaleDown = if (rowH * aspectSum + totalGap > gridWidth) {
-                        (gridWidth - totalGap) / (rowH * aspectSum)
-                    } else {
-                        1f
-                    }
-                    val finalRowH = rowH * scaleDown
-
-                    ensureSpace(finalRowH + 2f)
-                    val activeCanvas = canvas ?: return
-                    var x = gridLeft
-                    for (photo in row) {
-                        val w = finalRowH * photo.aspectRatio
-                        drawPhotoInRect(activeCanvas, photo, RectF(x, cursorY, x + w, cursorY + finalRowH))
-                        x += w + gap
-                    }
-                    cursorY += finalRowH
+                ensureSpace(rowHeight + 2f)
+                val activeCanvas = canvas ?: return
+                var x = gridLeft
+                for ((photo, size) in measured) {
+                    val (drawW, drawH) = size
+                    drawPhotoInRect(activeCanvas, photo, RectF(x, cursorY, x + drawW, cursorY + drawH))
+                    x += drawW + gap
                 }
+                cursorY += rowHeight
 
                 if (rowIdx < rows.lastIndex) {
                     cursorY += gap
