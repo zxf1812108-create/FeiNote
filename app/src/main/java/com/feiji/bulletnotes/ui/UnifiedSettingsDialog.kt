@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,6 +46,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -98,6 +101,8 @@ import com.feiji.bulletnotes.data.LanWebDavServer
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.data.MemoryCurveConfig
+import com.feiji.bulletnotes.data.PdfPagePreset
+import com.feiji.bulletnotes.data.PhotoNotesPdfExporter
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.WebDavBackupManager
@@ -149,6 +154,10 @@ fun UnifiedSettingsDialog(
     onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
     autoDeleteOriginalVideos: Boolean,
     onSetAutoDeleteOriginalVideos: (Boolean) -> Unit,
+    pdfExportState: NoteViewModel.PdfExportUiState,
+    onRefreshPhotoNotesExportSummary: () -> Unit,
+    onExportPhotoNotesPdf: (Uri, PdfPagePreset, Boolean) -> Unit,
+    onCancelPhotoNotesPdfExport: () -> Unit,
     isBrowseMode: Boolean,
     onSetBrowseMode: (Boolean) -> Unit,
     tapBottomToSwitchDate: Boolean,
@@ -363,7 +372,11 @@ fun UnifiedSettingsDialog(
                             autoDeleteOriginalPhotos = autoDeleteOriginalPhotos,
                             onSetAutoDeleteOriginalPhotos = onSetAutoDeleteOriginalPhotos,
                             autoDeleteOriginalVideos = autoDeleteOriginalVideos,
-                            onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos
+                            onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos,
+                            pdfExportState = pdfExportState,
+                            onRefreshPhotoNotesExportSummary = onRefreshPhotoNotesExportSummary,
+                            onExportPhotoNotesPdf = onExportPhotoNotesPdf,
+                            onCancelPhotoNotesPdfExport = onCancelPhotoNotesPdfExport
                         )
 
                         SettingsTab.CONTROL -> ControlSettingsTabContent(
@@ -2327,7 +2340,11 @@ private fun ToolsTabContent(
     autoDeleteOriginalPhotos: Boolean,
     onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
     autoDeleteOriginalVideos: Boolean,
-    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit
+    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit,
+    pdfExportState: NoteViewModel.PdfExportUiState,
+    onRefreshPhotoNotesExportSummary: () -> Unit,
+    onExportPhotoNotesPdf: (Uri, PdfPagePreset, Boolean) -> Unit,
+    onCancelPhotoNotesPdfExport: () -> Unit
 ) {
     val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
@@ -2408,7 +2425,11 @@ private fun ToolsTabContent(
                     autoDeleteOriginalPhotos = autoDeleteOriginalPhotos,
                     onSetAutoDeleteOriginalPhotos = onSetAutoDeleteOriginalPhotos,
                     autoDeleteOriginalVideos = autoDeleteOriginalVideos,
-                    onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos
+                    onSetAutoDeleteOriginalVideos = onSetAutoDeleteOriginalVideos,
+                    pdfExportState = pdfExportState,
+                    onRefreshPhotoNotesExportSummary = onRefreshPhotoNotesExportSummary,
+                    onExportPhotoNotesPdf = onExportPhotoNotesPdf,
+                    onCancelPhotoNotesPdfExport = onCancelPhotoNotesPdfExport
                 )
             }
         }
@@ -2420,11 +2441,32 @@ private fun MediaSettingsTabContent(
     autoDeleteOriginalPhotos: Boolean,
     onSetAutoDeleteOriginalPhotos: (Boolean) -> Unit,
     autoDeleteOriginalVideos: Boolean,
-    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit
+    onSetAutoDeleteOriginalVideos: (Boolean) -> Unit,
+    pdfExportState: NoteViewModel.PdfExportUiState,
+    onRefreshPhotoNotesExportSummary: () -> Unit,
+    onExportPhotoNotesPdf: (Uri, PdfPagePreset, Boolean) -> Unit,
+    onCancelPhotoNotesPdfExport: () -> Unit
 ) {
+    val context = LocalContext.current
+    val isEInkTheme = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
+
+    var selectedPreset by remember { mutableStateOf(PdfPagePreset.PHONE) }
+    var sortAscending by remember { mutableStateOf(true) }
+
+    val createPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri != null) {
+            onExportPhotoNotesPdf(uri, selectedPreset, sortAscending)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        onRefreshPhotoNotesExportSummary()
+    }
 
     Column(
         modifier = Modifier
@@ -2496,6 +2538,361 @@ private fun MediaSettingsTabContent(
                     lineHeight = 17.sp,
                     color = mutedText
                 )
+            }
+        }
+
+        // 导出照片笔记（PDF 图文混排）
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hairlineBorder)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "导出照片笔记（PDF）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+
+                val summaryText = when {
+                    pdfExportState.isLoadingSummary && pdfExportState.summary.noteCount == 0 ->
+                        "正在统计含照片的笔记…"
+                    pdfExportState.summary.noteCount == 0 ->
+                        "暂无包含照片的笔记可导出（仅导出含本地照片的未删除笔记）"
+                    else ->
+                        "共 ${pdfExportState.summary.noteCount} 条含照片笔记 · ${pdfExportState.summary.photoCount} 张照片（图文混排，自动忽略纯文字与视频）"
+                }
+                Text(
+                    text = summaryText,
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 17.sp,
+                    color = mutedText
+                )
+
+                // 文档尺寸切换：手机屏幕 / 电脑屏幕（A4 横版）
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "文档尺寸",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = contentColor
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+                                    alpha = if (isEInkTheme) 0f else 0.55f
+                                )
+                            )
+                            .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                            .padding(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ThemeSwitchSegment(
+                            label = PdfPagePreset.PHONE.label,
+                            selected = selectedPreset == PdfPagePreset.PHONE,
+                            onClick = {
+                                if (!pdfExportState.isExporting) {
+                                    selectedPreset = PdfPagePreset.PHONE
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ThemeSwitchSegment(
+                            label = PdfPagePreset.DESKTOP.label,
+                            selected = selectedPreset == PdfPagePreset.DESKTOP,
+                            onClick = {
+                                if (!pdfExportState.isExporting) {
+                                    selectedPreset = PdfPagePreset.DESKTOP
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Text(
+                        text = selectedPreset.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontSize = 11.5.sp,
+                        color = mutedText
+                    )
+                }
+
+                // 排序方式切换：由旧到新 / 由新到旧
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "排序方式",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = contentColor
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+                                    alpha = if (isEInkTheme) 0f else 0.55f
+                                )
+                            )
+                            .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                            .padding(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ThemeSwitchSegment(
+                            label = "由旧到新",
+                            selected = sortAscending,
+                            onClick = {
+                                if (!pdfExportState.isExporting) {
+                                    sortAscending = true
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ThemeSwitchSegment(
+                            label = "由新到旧",
+                            selected = !sortAscending,
+                            onClick = {
+                                if (!pdfExportState.isExporting) {
+                                    sortAscending = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                if (pdfExportState.isExporting) {
+                    val progress = pdfExportState.progress
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (progress != null && progress.totalNotes > 0) {
+                            val fraction = (progress.processedNotes.toFloat() / progress.totalNotes.toFloat())
+                                .coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { fraction },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = if (isEInkTheme) contentColor else MaterialTheme.colorScheme.primary,
+                                trackColor = hairlineBorder
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = if (isEInkTheme) contentColor else MaterialTheme.colorScheme.primary,
+                                trackColor = hairlineBorder
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            val statusText = if (progress != null && progress.totalNotes > 0) {
+                                "正在排版 ${progress.processedNotes}/${progress.totalNotes} 条 · 已生成 ${progress.currentPage} 页"
+                            } else {
+                                "正在准备导出 PDF…"
+                            }
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = mutedText,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.dp, hairlineBorder, RoundedCornerShape(6.dp))
+                                    .clickable { onCancelPhotoNotesPdfExport() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "取消",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = contentColor
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val canExport = !pdfExportState.isLoadingSummary && pdfExportState.summary.noteCount > 0
+                    val primaryBg = when {
+                        !canExport -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+                            alpha = if (isEInkTheme) 0f else 0.5f
+                        )
+                        isEInkTheme -> MaterialTheme.colorScheme.surface
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    val primaryTextColor = when {
+                        !canExport -> mutedText
+                        isEInkTheme -> contentColor
+                        else -> MaterialTheme.colorScheme.onPrimary
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(primaryBg)
+                            .then(
+                                if (isEInkTheme || !canExport) {
+                                    Modifier.border(
+                                        width = if (isEInkTheme && canExport) 1.2.dp else 1.dp,
+                                        color = if (isEInkTheme && canExport) {
+                                            MaterialTheme.colorScheme.outline
+                                        } else {
+                                            hairlineBorder
+                                        },
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .clickable(enabled = canExport) {
+                                val defaultName = PhotoNotesPdfExporter.buildDefaultFilename(selectedPreset)
+                                createPdfLauncher.launch(defaultName)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "选择保存位置并导出 PDF",
+                            fontSize = 13.sp,
+                            fontWeight = if (isEInkTheme && canExport) FontWeight.Bold else FontWeight.SemiBold,
+                            color = primaryTextColor
+                        )
+                    }
+
+                    pdfExportState.errorMessage?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isEInkTheme) contentColor else MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    pdfExportState.lastResult?.let { result ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+                                        alpha = if (isEInkTheme) 0f else 0.45f
+                                    )
+                                )
+                                .border(1.dp, hairlineBorder, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "已导出（${result.preset.label}）：共 ${result.pageCount} 页 · ${result.noteCount} 条笔记 · ${result.photoCount} 张照片",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = mutedText
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(32.dp)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .border(
+                                            width = if (isEInkTheme) 1.2.dp else 1.dp,
+                                            color = if (isEInkTheme) MaterialTheme.colorScheme.outline else hairlineBorder,
+                                            shape = RoundedCornerShape(7.dp)
+                                        )
+                                        .clickable {
+                                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(result.uri, "application/pdf")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            val opened = runCatching {
+                                                context.startActivity(viewIntent)
+                                            }.isSuccess
+                                            if (!opened) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "未找到可用的 PDF 阅读器",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "打开查看",
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isEInkTheme) FontWeight.Bold else FontWeight.Medium,
+                                        color = contentColor
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(32.dp)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .border(
+                                            width = if (isEInkTheme) 1.2.dp else 1.dp,
+                                            color = if (isEInkTheme) MaterialTheme.colorScheme.outline else hairlineBorder,
+                                            shape = RoundedCornerShape(7.dp)
+                                        )
+                                        .clickable {
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/pdf"
+                                                putExtra(Intent.EXTRA_STREAM, result.uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            val shared = runCatching {
+                                                context.startActivity(
+                                                    Intent.createChooser(shareIntent, "分享 PDF")
+                                                )
+                                            }.isSuccess
+                                            if (!shared) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "无法调起系统分享",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "分享",
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isEInkTheme) FontWeight.Bold else FontWeight.Medium,
+                                        color = contentColor
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

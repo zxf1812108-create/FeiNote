@@ -20,8 +20,14 @@ import com.feiji.bulletnotes.data.MemoryCurveConfig
 import com.feiji.bulletnotes.data.MemoryCurvePreferences
 import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.NoteImageAttachment
+import android.provider.DocumentsContract
 import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.data.NoteVideoStore
+import com.feiji.bulletnotes.data.PdfExportProgress
+import com.feiji.bulletnotes.data.PdfExportResult
+import com.feiji.bulletnotes.data.PdfPagePreset
+import com.feiji.bulletnotes.data.PhotoNotesExportSummary
+import com.feiji.bulletnotes.data.PhotoNotesPdfExporter
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
 import com.feiji.bulletnotes.data.TrashedMediaItem
@@ -163,6 +169,98 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             .putBoolean(KEY_TAP_BOTTOM_SWITCH_DATE, enabled)
             .apply()
         _tapBottomToSwitchDate.value = enabled
+    }
+
+    data class PdfExportUiState(
+        val summary: PhotoNotesExportSummary = PhotoNotesExportSummary(),
+        val isLoadingSummary: Boolean = false,
+        val isExporting: Boolean = false,
+        val progress: PdfExportProgress? = null,
+        val lastResult: PdfExportResult? = null,
+        val errorMessage: String? = null
+    )
+
+    private val _pdfExportState = MutableStateFlow(PdfExportUiState())
+    val pdfExportState: StateFlow<PdfExportUiState> = _pdfExportState.asStateFlow()
+    private var pdfExportJob: Job? = null
+
+    fun refreshPhotoNotesExportSummary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            _pdfExportState.value = _pdfExportState.value.copy(isLoadingSummary = true)
+            val allNotes = contentWriteMutex.withLock { noteDao.getAllNotesForBackup() }
+            val summary = PhotoNotesPdfExporter.computeSummary(app, allNotes)
+            _pdfExportState.value = _pdfExportState.value.copy(
+                summary = summary,
+                isLoadingSummary = false
+            )
+        }
+    }
+
+    fun exportPhotoNotesPdf(
+        targetUri: Uri,
+        preset: PdfPagePreset,
+        sortAscending: Boolean
+    ) {
+        if (_pdfExportState.value.isExporting) {
+            _userMessage.value = "正在导出 PDF，请稍候"
+            return
+        }
+        pdfExportJob?.cancel()
+        pdfExportJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            _pdfExportState.value = _pdfExportState.value.copy(
+                isExporting = true,
+                progress = null,
+                errorMessage = null
+            )
+            try {
+                val allNotes = contentWriteMutex.withLock { noteDao.getAllNotesForBackup() }
+                val summary = PhotoNotesPdfExporter.computeSummary(app, allNotes)
+                _pdfExportState.value = _pdfExportState.value.copy(
+                    summary = summary,
+                    progress = PdfExportProgress(0, summary.noteCount, 0)
+                )
+                val result = PhotoNotesPdfExporter.exportToUri(
+                    context = app,
+                    allNotes = allNotes,
+                    targetUri = targetUri,
+                    preset = preset,
+                    sortAscending = sortAscending,
+                    onProgress = { progress ->
+                        _pdfExportState.value = _pdfExportState.value.copy(progress = progress)
+                    }
+                )
+                _pdfExportState.value = _pdfExportState.value.copy(
+                    isExporting = false,
+                    progress = null,
+                    lastResult = result,
+                    errorMessage = null
+                )
+                _userMessage.value = "PDF 导出完成（共 ${result.pageCount} 页，${result.photoCount} 张照片）"
+            } catch (e: CancellationException) {
+                runCatching { DocumentsContract.deleteDocument(app.contentResolver, targetUri) }
+                _pdfExportState.value = _pdfExportState.value.copy(
+                    isExporting = false,
+                    progress = null
+                )
+                _userMessage.value = "已取消 PDF 导出"
+            } catch (e: Exception) {
+                runCatching { DocumentsContract.deleteDocument(app.contentResolver, targetUri) }
+                val err = e.message?.takeIf { it.isNotBlank() } ?: "PDF 导出失败，请重试"
+                _pdfExportState.value = _pdfExportState.value.copy(
+                    isExporting = false,
+                    progress = null,
+                    errorMessage = err
+                )
+                _userMessage.value = err
+            }
+        }
+    }
+
+    fun cancelPhotoNotesPdfExport() {
+        pdfExportJob?.cancel()
+        pdfExportJob = null
     }
 
     // 搜索结果：包含未删除且符合当前筛选图标与关键词条件的笔记，支持按日期由旧到新 / 由新到旧排序。
@@ -2439,6 +2537,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        pdfExportJob?.cancel()
         activeVideoImportHandle?.cancel()
         videoImportJob?.cancel()
         webDavForegroundSyncLoop?.cancel()

@@ -265,6 +265,7 @@ fun BulletNotesScreen(
     val imageImportCompleted by viewModel.imageImportCompleted.collectAsState()
     val autoDeleteOriginalPhotos by viewModel.autoDeleteOriginalPhotos.collectAsState()
     val autoDeleteOriginalVideos by viewModel.autoDeleteOriginalVideos.collectAsState()
+    val pdfExportState by viewModel.pdfExportState.collectAsState()
     val isBrowseMode by viewModel.isBrowseMode.collectAsState()
     val tapBottomToSwitchDate by viewModel.tapBottomToSwitchDate.collectAsState()
     val pendingOriginalPhotoDelete by viewModel.pendingOriginalPhotoDelete.collectAsState()
@@ -1883,6 +1884,12 @@ fun BulletNotesScreen(
             onSetAutoDeleteOriginalPhotos = { viewModel.setAutoDeleteOriginalPhotos(it) },
             autoDeleteOriginalVideos = autoDeleteOriginalVideos,
             onSetAutoDeleteOriginalVideos = { viewModel.setAutoDeleteOriginalVideos(it) },
+            pdfExportState = pdfExportState,
+            onRefreshPhotoNotesExportSummary = { viewModel.refreshPhotoNotesExportSummary() },
+            onExportPhotoNotesPdf = { uri, preset, sortAscending ->
+                viewModel.exportPhotoNotesPdf(uri, preset, sortAscending)
+            },
+            onCancelPhotoNotesPdfExport = { viewModel.cancelPhotoNotesPdfExport() },
             isBrowseMode = isBrowseMode,
             onSetBrowseMode = { browse ->
                 if (browse) closeEditor()
