@@ -521,20 +521,62 @@ object BackupManager {
             }
 
             var changes = 0
+            val ownedByInternal = HashMap<String, String>(previousMap.size)
+            for ((internalFile, safName) in previousMap) {
+                if (filesByName.containsKey(safName)) {
+                    ownedByInternal[safName] = internalFile
+                }
+            }
 
-            // 阶段 1：处理可读名变更（例如退出编辑触发 @公园 重命名或拖动调整图片顺序）
+            // 阶段 1：优先移走/清理已不再被引用的旧受管图片与残留临时文件，腾出目标文件名槽位（避免删除 1 号后 2->1 重命名冲突）
+            val removedToTrash = LinkedHashMap<String, Pair<SafEntry, TrashedMediaItem>>()
+            for ((internalFile, prevName) in previousMap) {
+                if (internalFile in desiredByInternalFile) continue
+                val doc = filesByName[prevName] ?: continue
+                val trashedItem = trashedImages[internalFile]
+                if (trashedItem != null) {
+                    removedToTrash[internalFile] = doc to trashedItem
+                    filesByName.remove(prevName)
+                    ownedByInternal.remove(prevName)
+                } else if (deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                    filesByName.remove(prevName)
+                    ownedByInternal.remove(prevName)
+                    changes++
+                }
+            }
+            for ((name, doc) in filesByName.toList()) {
+                if (name.startsWith(TEMP_RENAME_PREFIX) && deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                    filesByName.remove(name)
+                    ownedByInternal.remove(name)
+                    changes++
+                }
+            }
+            // 同步「图片/临时备份（72小时）/」：优先用 moveDocument 零拷贝移走已删图片，立即释放原名槽位，并清理过期/已还原/已清空记录
+            changes += syncMediaTrashSubdirLocked(
+                context = context,
+                root = root,
+                parentDir = imagesDir,
+                parentEntries = entries,
+                trashedByInternalFile = trashedImages,
+                removedSafDocsToMove = removedToTrash,
+                isVideo = false
+            )
+
+            // 阶段 2：无冲突两阶段重命名（覆盖顺延补号、拖拽调序、增删 @标签、修改日期）
             val pendingRenames = LinkedHashMap<String, String>() // internalFile -> currentSafName
+            val pendingTargetNames = HashSet<String>()
             for ((internalFile, desiredName) in desiredByInternalFile) {
                 val prevName = previousMap[internalFile] ?: continue
                 if (prevName != desiredName && filesByName.containsKey(prevName)) {
                     pendingRenames[internalFile] = prevName
+                    pendingTargetNames.add(desiredName)
                 }
             }
 
-            // 1a：若目标名已被占用（例如 公园1 与 公园2 互换顺序），先将旧文件移到临时名解除冲突
+            // 2a：将所有参与冲突链或目标名被占用的文件先挪到临时名，彻底消除环状/级联重命名冲突
             for ((internalFile, currentName) in pendingRenames.toMap()) {
                 val desiredName = desiredByInternalFile[internalFile] ?: continue
-                if (filesByName.containsKey(desiredName)) {
+                if (currentName in pendingTargetNames || filesByName.containsKey(desiredName)) {
                     val doc = filesByName[currentName] ?: continue
                     val tempName = "$TEMP_RENAME_PREFIX$internalFile"
                     val renamedUri = runCatching {
@@ -544,13 +586,15 @@ object BackupManager {
                         val actualName = queryDisplayName(context, renamedUri) ?: tempName
                         val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
                         filesByName.remove(currentName)
+                        ownedByInternal.remove(currentName)
                         filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                        ownedByInternal[actualName] = internalFile
                         pendingRenames[internalFile] = actualName
                     }
                 }
             }
 
-            // 1b：执行最终重命名
+            // 2b：执行最终连续编号重命名（零拷贝秒改）
             for ((internalFile, currentName) in pendingRenames) {
                 val desiredName = desiredByInternalFile[internalFile] ?: continue
                 if (filesByName.containsKey(desiredName)) continue
@@ -562,25 +606,29 @@ object BackupManager {
                     val actualName = queryDisplayName(context, renamedUri) ?: desiredName
                     val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
                     filesByName.remove(currentName)
+                    ownedByInternal.remove(currentName)
                     filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                    ownedByInternal[actualName] = internalFile
                     changes++
                 }
             }
 
-            // 阶段 2：写入缺失或体积不一致的压缩图片（覆盖新增插入、同 Wi-Fi 同步及历史存量补齐）
+            // 阶段 3：写入缺失或体积不一致的压缩图片（覆盖新增插入、同 Wi-Fi 同步及历史存量补齐）
             val currentMapped = LinkedHashMap<String, String>(desiredByInternalFile.size)
             for ((internalFile, desiredName) in desiredByInternalFile) {
                 val localFile = NoteImageStore.resolveSafeImageFile(context, internalFile) ?: continue
                 if (!localFile.isFile || localFile.length() <= 0L) continue
 
                 val existing = filesByName[desiredName]
-                val ownedByOtherInternal = previousMap.any { (k, v) -> v == desiredName && k != internalFile }
+                val currentOwner = ownedByInternal[desiredName]
+                val ownedByOtherInternal = currentOwner != null && currentOwner != internalFile
                 val alreadyUpToDate = existing != null &&
                     existing.size == localFile.length() &&
                     !ownedByOtherInternal
 
                 if (alreadyUpToDate) {
                     currentMapped[internalFile] = desiredName
+                    ownedByInternal[desiredName] = internalFile
                     continue
                 }
 
@@ -617,46 +665,20 @@ object BackupManager {
                             size = localFile.length(),
                             uri = targetUri
                         )
+                        ownedByInternal[actualName] = internalFile
                         currentMapped[internalFile] = actualName
                         changes++
                     }
                 }
             }
 
-            // 阶段 3：已被笔记删除的受管图片若仍在 72 小时临时回收区，则移入「图片/临时备份（72小时）/」；否则直接清理
-            val desiredNames = currentMapped.values.toSet()
-            val managedOldNames = previousMap.values.toSet()
-            val previousInternalBySafName = HashMap<String, String>(previousMap.size)
-            for ((internalFile, safName) in previousMap) {
-                previousInternalBySafName[safName] = internalFile
-            }
-            val removedToTrash = LinkedHashMap<String, Pair<SafEntry, TrashedMediaItem>>()
+            // 阶段 4：兜底清理任何残留未提交的临时中转文件，绝不触碰用户自放文件
             for ((name, doc) in filesByName.toList()) {
-                val isRemovedManaged = name in managedOldNames && name !in desiredNames
-                val isTempFile = name.startsWith(TEMP_RENAME_PREFIX)
-                if (isRemovedManaged) {
-                    val internalFile = previousInternalBySafName[name]
-                    val trashedItem = internalFile?.let { trashedImages[it] }
-                    if (trashedItem != null) {
-                        removedToTrash[trashedItem.internalFile] = doc to trashedItem
-                    } else if (deleteSafDocument(context, doc.uri, imagesDir.uri)) {
-                        changes++
-                    }
-                } else if (isTempFile && deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                if (name.startsWith(TEMP_RENAME_PREFIX) && deleteSafDocument(context, doc.uri, imagesDir.uri)) {
+                    filesByName.remove(name)
                     changes++
                 }
             }
-
-            // 阶段 4：同步「图片/临时备份（72小时）/」（零拷贝移动 + 补齐刚导入即删图片 + 清理过期/已还原/已清空记录）
-            changes += syncMediaTrashSubdirLocked(
-                context = context,
-                root = root,
-                parentDir = imagesDir,
-                parentEntries = entries,
-                trashedByInternalFile = trashedImages,
-                removedSafDocsToMove = removedToTrash,
-                isVideo = false
-            )
 
             saveImageMirrorMap(context, root, currentMapped)
             changes
@@ -772,18 +794,60 @@ object BackupManager {
             }
 
             var changes = 0
+            val ownedByInternal = HashMap<String, String>(previousMap.size)
+            for ((internalFile, safName) in previousMap) {
+                if (filesByName.containsKey(safName)) {
+                    ownedByInternal[safName] = internalFile
+                }
+            }
 
-            // 阶段 1：处理可读名变更（如 @标签 重命名）
+            // 阶段 1：优先移走/清理已不再被引用的旧受管视频与残留临时文件，释放目标文件名槽位，避免大视频顺延改名冲突
+            val removedToTrash = LinkedHashMap<String, Pair<SafEntry, TrashedMediaItem>>()
+            for ((internalFile, prevName) in previousMap) {
+                if (internalFile in desiredByInternalFile) continue
+                val doc = filesByName[prevName] ?: continue
+                val trashedItem = trashedVideos[internalFile]
+                if (trashedItem != null) {
+                    removedToTrash[internalFile] = doc to trashedItem
+                    filesByName.remove(prevName)
+                    ownedByInternal.remove(prevName)
+                } else if (deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                    filesByName.remove(prevName)
+                    ownedByInternal.remove(prevName)
+                    changes++
+                }
+            }
+            for ((name, doc) in filesByName.toList()) {
+                if (name.startsWith(TEMP_RENAME_PREFIX) && deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                    filesByName.remove(name)
+                    ownedByInternal.remove(name)
+                    changes++
+                }
+            }
+            // 同步「视频/临时备份（72小时）/」（优先原生 SAF 零拷贝移动 + 补齐刚导入即删视频 + 清理过期/已还原/已清空记录）
+            changes += syncMediaTrashSubdirLocked(
+                context = context,
+                root = root,
+                parentDir = videosDir,
+                parentEntries = entries,
+                trashedByInternalFile = trashedVideos,
+                removedSafDocsToMove = removedToTrash,
+                isVideo = true
+            )
+
+            // 阶段 2：无冲突两阶段重命名（覆盖顺延补号、增删 @标签、修改日期、笔记排序，零复制大视频）
             val pendingRenames = LinkedHashMap<String, String>()
+            val pendingTargetNames = HashSet<String>()
             for ((internalFile, desiredName) in desiredByInternalFile) {
                 val prevName = previousMap[internalFile] ?: continue
                 if (prevName != desiredName && filesByName.containsKey(prevName)) {
                     pendingRenames[internalFile] = prevName
+                    pendingTargetNames.add(desiredName)
                 }
             }
             for ((internalFile, currentName) in pendingRenames.toMap()) {
                 val desiredName = desiredByInternalFile[internalFile] ?: continue
-                if (filesByName.containsKey(desiredName)) {
+                if (currentName in pendingTargetNames || filesByName.containsKey(desiredName)) {
                     val doc = filesByName[currentName] ?: continue
                     val tempName = "$TEMP_RENAME_PREFIX$internalFile"
                     val renamedUri = runCatching {
@@ -793,7 +857,9 @@ object BackupManager {
                         val actualName = queryDisplayName(context, renamedUri) ?: tempName
                         val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
                         filesByName.remove(currentName)
+                        ownedByInternal.remove(currentName)
                         filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                        ownedByInternal[actualName] = internalFile
                         pendingRenames[internalFile] = actualName
                     }
                 }
@@ -809,25 +875,29 @@ object BackupManager {
                     val actualName = queryDisplayName(context, renamedUri) ?: desiredName
                     val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault(doc.docId)
                     filesByName.remove(currentName)
+                    ownedByInternal.remove(currentName)
                     filesByName[actualName] = doc.copy(docId = newDocId, name = actualName, uri = renamedUri)
+                    ownedByInternal[actualName] = internalFile
                     changes++
                 }
             }
 
-            // 阶段 2：增量流式写入缺失或大小不一致的视频（临时名写入完成后再原子改名）
+            // 阶段 3：增量流式写入缺失或大小不一致的视频（临时名写入完成后再原子改名）
             val currentMapped = LinkedHashMap<String, String>(desiredByInternalFile.size)
             for ((internalFile, desiredName) in desiredByInternalFile) {
                 val localFile = NoteVideoStore.resolveSafeVideoFile(context, internalFile) ?: continue
                 if (!localFile.isFile || localFile.length() <= 0L) continue
 
                 val existing = filesByName[desiredName]
-                val ownedByOtherInternal = previousMap.any { (k, v) -> v == desiredName && k != internalFile }
+                val currentOwner = ownedByInternal[desiredName]
+                val ownedByOtherInternal = currentOwner != null && currentOwner != internalFile
                 val alreadyUpToDate = existing != null &&
                     existing.size == localFile.length() &&
                     !ownedByOtherInternal
 
                 if (alreadyUpToDate) {
                     currentMapped[internalFile] = desiredName
+                    ownedByInternal[desiredName] = internalFile
                     continue
                 }
 
@@ -835,12 +905,14 @@ object BackupManager {
                 if (existing != null) {
                     deleteSafDocument(context, existing.uri, videosDir.uri)
                     filesByName.remove(desiredName)
+                    ownedByInternal.remove(desiredName)
                 }
 
                 val tempName = "$TEMP_RENAME_PREFIX$internalFile"
                 filesByName[tempName]?.let { staleTmp ->
                     deleteSafDocument(context, staleTmp.uri, videosDir.uri)
                     filesByName.remove(tempName)
+                    ownedByInternal.remove(tempName)
                 }
 
                 val tempUri = runCatching {
@@ -884,6 +956,7 @@ object BackupManager {
                             size = localFile.length(),
                             uri = finalUri
                         )
+                        ownedByInternal[actualName] = internalFile
                         currentMapped[internalFile] = actualName
                         changes++
                     } else {
@@ -892,40 +965,13 @@ object BackupManager {
                 }
             }
 
-            // 阶段 3：已被笔记删除的受管视频若仍在 72 小时临时回收区，则优先零拷贝移入「视频/临时备份（72小时）/」；否则直接清理
-            val desiredNames = currentMapped.values.toSet()
-            val managedOldNames = previousMap.values.toSet()
-            val previousInternalBySafName = HashMap<String, String>(previousMap.size)
-            for ((internalFile, safName) in previousMap) {
-                previousInternalBySafName[safName] = internalFile
-            }
-            val removedToTrash = LinkedHashMap<String, Pair<SafEntry, TrashedMediaItem>>()
+            // 阶段 4：兜底清理任何残留未提交的临时中转文件
             for ((name, doc) in filesByName.toList()) {
-                val isRemovedManaged = name in managedOldNames && name !in desiredNames
-                val isTempFile = name.startsWith(TEMP_RENAME_PREFIX)
-                if (isRemovedManaged) {
-                    val internalFile = previousInternalBySafName[name]
-                    val trashedItem = internalFile?.let { trashedVideos[it] }
-                    if (trashedItem != null) {
-                        removedToTrash[trashedItem.internalFile] = doc to trashedItem
-                    } else if (deleteSafDocument(context, doc.uri, videosDir.uri)) {
-                        changes++
-                    }
-                } else if (isTempFile && deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                if (name.startsWith(TEMP_RENAME_PREFIX) && deleteSafDocument(context, doc.uri, videosDir.uri)) {
+                    filesByName.remove(name)
                     changes++
                 }
             }
-
-            // 阶段 4：同步「视频/临时备份（72小时）/」（优先原生 SAF 零拷贝移动 + 补齐刚导入即删视频 + 清理过期/已还原/已清空记录）
-            changes += syncMediaTrashSubdirLocked(
-                context = context,
-                root = root,
-                parentDir = videosDir,
-                parentEntries = entries,
-                trashedByInternalFile = trashedVideos,
-                removedSafDocsToMove = removedToTrash,
-                isVideo = true
-            )
 
             saveVideoMirrorMap(context, root, currentMapped)
             changes
@@ -1020,22 +1066,28 @@ object BackupManager {
         allNotes: Collection<NoteEntity>
     ): LinkedHashMap<String, String> {
         val orderedNotes = allNotes.sortedWith(
-            compareBy<NoteEntity> { it.dateString }.thenBy { it.orderIndex }.thenBy { it.id }
+            compareBy<NoteEntity> { it.isDeleted }
+                .thenBy { it.dateString }
+                .thenBy { it.orderIndex }
+                .thenBy { it.createdAt }
+                .thenBy { it.id }
         )
         val desired = LinkedHashMap<String, String>()
+        val prefixCounters = HashMap<String, Int>()
         val usedNames = HashSet<String>()
 
         for (note in orderedNotes) {
+            val basePrefix = NoteImageStore.computeAttachmentNamePrefix(note.dateString, note.content)
             for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
                 if (att.isVideo) continue
                 if (att.file in desired) continue
                 val localFile = NoteImageStore.resolveSafeImageFile(context, att.file) ?: continue
                 if (!localFile.isFile || localFile.length() <= 0L) continue
-                val safeBaseName = ensureImageExtension(
-                    NoteImageStore.sanitizeDisplayName(att.name).ifBlank { att.file },
-                    att.file
-                )
-                val uniqueName = disambiguateDisplayName(safeBaseName, usedNames)
+                val ext = att.file.substringAfterLast('.', "jpg").lowercase()
+                val nextSeq = (prefixCounters[basePrefix] ?: 0) + 1
+                prefixCounters[basePrefix] = nextSeq
+                val sequentialName = ensureImageExtension("$basePrefix$nextSeq.$ext", att.file)
+                val uniqueName = disambiguateDisplayName(sequentialName, usedNames)
                 desired[att.file] = uniqueName
                 usedNames.add(uniqueName)
             }
@@ -1058,20 +1110,27 @@ object BackupManager {
         allNotes: Collection<NoteEntity>
     ): LinkedHashMap<String, String> {
         val orderedNotes = allNotes.sortedWith(
-            compareBy<NoteEntity> { it.dateString }.thenBy { it.orderIndex }.thenBy { it.id }
+            compareBy<NoteEntity> { it.isDeleted }
+                .thenBy { it.dateString }
+                .thenBy { it.orderIndex }
+                .thenBy { it.createdAt }
+                .thenBy { it.id }
         )
         val desired = LinkedHashMap<String, String>()
+        val prefixCounters = HashMap<String, Int>()
         val usedNames = HashSet<String>()
 
         for (note in orderedNotes) {
+            val basePrefix = NoteImageStore.computeAttachmentNamePrefix(note.dateString, note.content)
             for (att in NoteImageStore.parseAttachments(note.attachmentsJson)) {
                 if (!att.isVideo) continue
                 if (att.file in desired) continue
                 val localFile = NoteVideoStore.resolveSafeVideoFile(context, att.file) ?: continue
                 if (!localFile.isFile || localFile.length() <= 0L) continue
-                val rawName = NoteImageStore.sanitizeDisplayName(att.name).ifBlank { att.file }
-                val safeBaseName = if (rawName.endsWith(".mp4", ignoreCase = true)) rawName else "$rawName.mp4"
-                val uniqueName = disambiguateDisplayName(safeBaseName, usedNames)
+                val nextSeq = (prefixCounters[basePrefix] ?: 0) + 1
+                prefixCounters[basePrefix] = nextSeq
+                val sequentialName = "$basePrefix$nextSeq.mp4"
+                val uniqueName = disambiguateDisplayName(sequentialName, usedNames)
                 desired[att.file] = uniqueName
                 usedNames.add(uniqueName)
             }

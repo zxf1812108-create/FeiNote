@@ -44,8 +44,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.layout.size
@@ -197,12 +201,9 @@ fun BulletNotesScreen(
     var searchText by remember { mutableStateOf("") }
     var searchFieldValue by remember { mutableStateOf(TextFieldValue("")) }
     val searchSmartSelection = remember { SmartSelectionController() }
-    // 单击搜索图标限定搜索方框或圆点笔记，长按搜索图标限定搜索五角星笔记。
-    val squareOrDotSearchFilter = remember {
-        setOf(BulletType.SQUARE, BulletType.CHECKED, BulletType.BULLET_DOT)
-    }
-    val starSearchFilter = remember { setOf(BulletType.STAR) }
-    var searchBulletFilter by remember { mutableStateOf(squareOrDotSearchFilter) }
+    // 搜索筛选图标：依次在方框、圆点、五角星、照片视频之间循环切换；默认方框 + 日期由旧到新。
+    var searchFilter by remember { mutableStateOf(SearchNoteFilter.SQUARE) }
+    var searchSortAscending by remember { mutableStateOf(true) }
     // 今天日期浏览模式下默认只显示最前面的 1 条五角星笔记，其余折叠并提供极淡展开入口。
     val maxCollapsedTodayStars = 1
     var showAllTodayStars by remember { mutableStateOf(false) }
@@ -876,20 +877,21 @@ fun BulletNotesScreen(
         pendingNewNoteScrollFromId = null
     }
 
-    // 进入搜索界面后，立即让搜索框获取焦点并弹出键盘进入编辑状态。
-    LaunchedEffect(isSearchMode) {
+    // 切换搜索笔记类型或日期排序时立即刷新并回到列表顶部。
+    LaunchedEffect(isSearchMode, searchFilter, searchSortAscending) {
         if (isSearchMode) {
-            withFrameNanos { }
-            searchFocusRequester.requestFocus()
-            keyboardController?.show()
+            viewModel.searchNotes(searchText, searchFilter, searchSortAscending)
+            listState.scrollToItem(0)
         }
     }
 
-    // 搜索词变化后稍作等待再检索，避免每输入一个字符都立即读取全库。
-    LaunchedEffect(isSearchMode, searchText, searchBulletFilter) {
+    // 搜索词变化后稍作等待再检索，避免每输入一个字符都立即读取全库；清空时立即列出当前类型全部笔记。
+    LaunchedEffect(isSearchMode, searchText) {
         if (isSearchMode) {
-            delay(180)
-            viewModel.searchNotes(searchText, searchBulletFilter)
+            if (searchText.isNotEmpty()) {
+                delay(160)
+            }
+            viewModel.searchNotes(searchText, searchFilter, searchSortAscending)
         }
     }
 
@@ -980,6 +982,12 @@ fun BulletNotesScreen(
                 ) {
                     if (isSearchMode) {
                         val indicatorColor = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
+                        val filterLabel = when (searchFilter) {
+                            SearchNoteFilter.SQUARE -> "方框笔记"
+                            SearchNoteFilter.BULLET_DOT -> "圆点笔记"
+                            SearchNoteFilter.STAR -> "五角星笔记"
+                            SearchNoteFilter.MEDIA -> "照片视频"
+                        }
                         Surface(
                             modifier = Modifier
                                 .width(44.dp)
@@ -987,11 +995,12 @@ fun BulletNotesScreen(
                                 .clickable {
                                     closeEditor()
                                     focusManager.clearFocus()
+                                    keyboardController?.hide()
                                     isSearchMode = false
                                     pendingReorderPreDragIds = null
                                     searchText = ""
-                                    viewModel.searchNotes("", null)
-                                    viewModel.returnToToday()
+                                    searchFieldValue = TextFieldValue("")
+                                    viewModel.clearSearch()
                                 },
                             color = Color.Transparent
                         ) {
@@ -1010,6 +1019,26 @@ fun BulletNotesScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        // 笔记类型切换按钮：方框 -> 圆点 -> 五角星 -> 照片视频循环切换
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .semantics {
+                                    contentDescription = "切换笔记类型，当前：$filterLabel"
+                                }
+                                .clickable {
+                                    closeEditor()
+                                    searchFilter = searchFilter.next()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            SearchFilterTypeIcon(
+                                filter = searchFilter,
+                                color = indicatorColor
+                            )
                         }
                         if (searchFieldValue.text != searchText) {
                             searchFieldValue = TextFieldValue(searchText, TextRange(searchText.length))
@@ -1038,7 +1067,7 @@ fun BulletNotesScreen(
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(start = 8.dp)
+                                .padding(start = 6.dp)
                                 .focusRequester(searchFocusRequester)
                                 .border(
                                     1.dp,
@@ -1065,6 +1094,15 @@ fun BulletNotesScreen(
                                                 }
                                             )
                                     ) {
+                                        if (searchText.isEmpty()) {
+                                            Text(
+                                                text = "搜索$filterLabel",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = hintMutedColor(),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                         innerTextField()
                                     }
                                     if (searchText.isNotEmpty()) {
@@ -1076,9 +1114,7 @@ fun BulletNotesScreen(
                                                 .clickable {
                                                     searchText = ""
                                                     searchFieldValue = TextFieldValue("")
-                                                    viewModel.searchNotes("", searchBulletFilter)
-                                                    searchFocusRequester.requestFocus()
-                                                    keyboardController?.show()
+                                                    viewModel.searchNotes("", searchFilter, searchSortAscending)
                                                 },
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -1093,49 +1129,29 @@ fun BulletNotesScreen(
                                 }
                             }
                         )
-                        // 统一固定 8dp 间距 + 28dp 符号槽位，与右侧 40dp 垃圾箱图标（含 8dp 左内边距）左右视觉间距完全对称。
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        // 排序按钮：点击在日期由旧到新 / 由新到旧之间切换
                         Box(
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .semantics {
+                                    contentDescription = if (searchSortAscending) {
+                                        "日期排序：由旧到新，点击切换为由新到旧"
+                                    } else {
+                                        "日期排序：由新到旧，点击切换为由旧到新"
+                                    }
+                                }
+                                .clickable {
+                                    closeEditor()
+                                    searchSortAscending = !searchSortAscending
+                                },
                             contentAlignment = Alignment.Center
                         ) {
-                            if (searchBulletFilter == starSearchFilter) {
-                                Canvas(modifier = Modifier.size(18.dp)) {
-                                    val scale = size.width / 18f
-                                    val starPath = Path().apply {
-                                        moveTo(9f * scale, 0f)
-                                        lineTo(11.1f * scale, 6.2f * scale)
-                                        lineTo(17.7f * scale, 6.5f * scale)
-                                        lineTo(12.6f * scale, 10.6f * scale)
-                                        lineTo(14.4f * scale, 17.2f * scale)
-                                        lineTo(9f * scale, 13.4f * scale)
-                                        lineTo(3.6f * scale, 17.2f * scale)
-                                        lineTo(5.4f * scale, 10.6f * scale)
-                                        lineTo(0.3f * scale, 6.5f * scale)
-                                        lineTo(6.9f * scale, 6.2f * scale)
-                                        close()
-                                    }
-                                    drawPath(path = starPath, color = indicatorColor)
-                                }
-                            } else {
-                                // 方框内套一个实心圆点，表示当前搜索范围为方框或圆点笔记。
-                                Box(
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .border(
-                                            1.5.dp,
-                                            indicatorColor,
-                                            RoundedCornerShape(3.dp)
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .background(indicatorColor, CircleShape)
-                                    )
-                                }
-                            }
+                            SearchSortOrderIcon(
+                                ascending = searchSortAscending,
+                                color = indicatorColor
+                            )
                         }
                     } else {
                         // 固定宽度（44dp），确保“返回”与搜索图标切换时右侧日期标签位置完全不动。
@@ -1150,20 +1166,24 @@ fun BulletNotesScreen(
                                         if (!isToday) {
                                             viewModel.returnToToday()
                                         } else {
-                                            searchBulletFilter = squareOrDotSearchFilter
-                                            isSearchMode = true
+                                            searchFilter = SearchNoteFilter.SQUARE
+                                            searchSortAscending = true
                                             searchText = ""
-                                            viewModel.searchNotes("", squareOrDotSearchFilter)
+                                            searchFieldValue = TextFieldValue("")
+                                            isSearchMode = true
+                                            viewModel.searchNotes("", SearchNoteFilter.SQUARE, true)
                                         }
                                     },
                                     onLongClick = {
                                         if (isToday) {
                                             closeEditor()
                                             pendingReorderPreDragIds = null
-                                            searchBulletFilter = starSearchFilter
-                                            isSearchMode = true
+                                            searchFilter = SearchNoteFilter.STAR
+                                            searchSortAscending = true
                                             searchText = ""
-                                            viewModel.searchNotes("", starSearchFilter)
+                                            searchFieldValue = TextFieldValue("")
+                                            isSearchMode = true
+                                            viewModel.searchNotes("", SearchNoteFilter.STAR, true)
                                         }
                                     }
                                 ),
@@ -1257,38 +1277,40 @@ fun BulletNotesScreen(
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .onGloballyPositioned {
-                                trashBounds = it.boundsInRoot()
-                            }
-                            .clip(CircleShape)
-                            .background(
-                                if (hoveringTrash) {
-                                    MaterialTheme.colorScheme.background
-                                } else {
-                                    Color.Transparent
+                    if (!isSearchMode) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .onGloballyPositioned {
+                                    trashBounds = it.boundsInRoot()
                                 }
+                                .clip(CircleShape)
+                                .background(
+                                    if (hoveringTrash) {
+                                        MaterialTheme.colorScheme.background
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                )
+                                .combinedClickable(
+                                    onClick = {
+                                        closeEditor()
+                                        showTrashDialog = true
+                                    },
+                                    onLongClick = {
+                                        closeEditor()
+                                        showSettingsDialog = true
+                                        viewModel.loadBackupFiles()
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Outlined.Delete,
+                                contentDescription = "回收站",
+                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
                             )
-                            .combinedClickable(
-                                onClick = {
-                                    closeEditor()
-                                    showTrashDialog = true
-                                },
-                                onLongClick = {
-                                    closeEditor()
-                                    showSettingsDialog = true
-                                    viewModel.loadBackupFiles()
-                                }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Outlined.Delete,
-                            contentDescription = "回收站",
-                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
-                        )
+                        }
                     }
                 }
             }
@@ -1343,8 +1365,19 @@ fun BulletNotesScreen(
                 keyboardOptions = KeyboardOptions.Default
             )
 
-            if (isSearchMode && (searchText.isBlank() || displayNotes.isEmpty())) {
-                // 搜索界面未输入关键词或无匹配结果时保持空白，不显示新增提示条或日期翻页区。
+            if (isSearchMode && displayNotes.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (searchText.isBlank()) "暂无符合条件的笔记" else "未找到匹配的笔记",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = hintMutedColor()
+                    )
+                }
             } else {
                 LazyColumn(
                     state = listState,
@@ -3914,11 +3947,160 @@ private fun AddNoteHintRow(
 }
 
 /**
+ * 搜索栏笔记类型切换图标：方框 / 圆点 / 五角星 / 照片视频。
+ */
+@Composable
+private fun SearchFilterTypeIcon(
+    filter: SearchNoteFilter,
+    color: Color
+) {
+    when (filter) {
+        SearchNoteFilter.SQUARE -> {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .border(
+                        width = 1.6.dp,
+                        color = color,
+                        shape = RoundedCornerShape(3.dp)
+                    )
+            )
+        }
+        SearchNoteFilter.BULLET_DOT -> {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(color = color, shape = CircleShape)
+            )
+        }
+        SearchNoteFilter.STAR -> {
+            Canvas(modifier = Modifier.size(18.dp)) {
+                val scale = size.width / 18f
+                val starPath = Path().apply {
+                    moveTo(9f * scale, 0.5f * scale)
+                    lineTo(11.1f * scale, 6.4f * scale)
+                    lineTo(17.5f * scale, 6.7f * scale)
+                    lineTo(12.5f * scale, 10.7f * scale)
+                    lineTo(14.3f * scale, 17.0f * scale)
+                    lineTo(9f * scale, 13.3f * scale)
+                    lineTo(3.7f * scale, 17.0f * scale)
+                    lineTo(5.5f * scale, 10.7f * scale)
+                    lineTo(0.5f * scale, 6.7f * scale)
+                    lineTo(6.9f * scale, 6.4f * scale)
+                    close()
+                }
+                drawPath(path = starPath, color = color)
+            }
+        }
+        SearchNoteFilter.MEDIA -> {
+            // 照片视频复合图标：左上方露出一角相片叠层边框，前景圆角画框内置播放三角
+            Canvas(modifier = Modifier.size(19.dp)) {
+                val s = size.width / 19f
+                val stroke = 1.5.dp.toPx()
+                val backCard = Path().apply {
+                    moveTo(1.8f * s, 12.2f * s)
+                    lineTo(1.8f * s, 4.4f * s)
+                    quadraticTo(1.8f * s, 2.5f * s, 3.7f * s, 2.5f * s)
+                    lineTo(13.2f * s, 2.5f * s)
+                }
+                drawPath(
+                    path = backCard,
+                    color = color,
+                    style = Stroke(
+                        width = stroke,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(4.4f * s, 5.4f * s),
+                    size = Size(12.8f * s, 11.0f * s),
+                    cornerRadius = CornerRadius(2.4f * s, 2.4f * s),
+                    style = Stroke(width = stroke)
+                )
+                val playTriangle = Path().apply {
+                    moveTo(9.2f * s, 8.3f * s)
+                    lineTo(13.6f * s, 10.9f * s)
+                    lineTo(9.2f * s, 13.5f * s)
+                    close()
+                }
+                drawPath(path = playTriangle, color = color)
+            }
+        }
+    }
+}
+
+/**
+ * 搜索栏日期排序按钮图标：
+ * - ascending = true：日期由旧到新（升序：↑ + 短中长三条横线）
+ * - ascending = false：日期由新到旧（降序：↓ + 长中短三条横线）
+ */
+@Composable
+private fun SearchSortOrderIcon(
+    ascending: Boolean,
+    color: Color
+) {
+    Canvas(modifier = Modifier.size(18.dp)) {
+        val s = size.width / 18f
+        val stroke = 1.55.dp.toPx()
+        val arrowX = 4.6f * s
+        val topY = 3.2f * s
+        val bottomY = 14.8f * s
+
+        drawLine(
+            color = color,
+            start = Offset(arrowX, topY),
+            end = Offset(arrowX, bottomY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        val arrowHead = Path().apply {
+            if (ascending) {
+                moveTo(2.0f * s, 6.0f * s)
+                lineTo(arrowX, topY)
+                lineTo(7.2f * s, 6.0f * s)
+            } else {
+                moveTo(2.0f * s, 12.0f * s)
+                lineTo(arrowX, bottomY)
+                lineTo(7.2f * s, 12.0f * s)
+            }
+        }
+        drawPath(
+            path = arrowHead,
+            color = color,
+            style = Stroke(
+                width = stroke,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+
+        val barStartX = 9.4f * s
+        val barWidths = if (ascending) {
+            listOf(3.4f * s, 5.4f * s, 7.2f * s)
+        } else {
+            listOf(7.2f * s, 5.4f * s, 3.4f * s)
+        }
+        val barYs = listOf(4.6f * s, 9.0f * s, 13.4f * s)
+        for (i in barYs.indices) {
+            drawLine(
+                color = color,
+                start = Offset(barStartX, barYs[i]),
+                end = Offset(barStartX + barWidths[i], barYs[i]),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+/**
  * 新增笔记提示条下方的日期切换区：
  * - 顶部保留 22dp 防误触缓冲带，避免点偏新增条时意外翻页；
  * - 下方按 左 40%（前一天）/ 中 20%（无操作安全区）/ 右 40%（后一天）分区；
- * - 仅在纯浏览态（非编辑、非展开、非拖拽）显示极淡的左右提示箭头并响应翻页；
- * - 展开态下隐藏箭头，点击任意位置仅收起展开笔记而不翻页。
+ * - 隐藏底部左右箭头图标，保持界面简洁；纯浏览态下点击左右区域可翻页；
+ * - 展开态或编辑态下点击任意位置仅收起展开/编辑状态而不翻页。
  */
 @Composable
 private fun DateNavFooter(
@@ -3929,8 +4111,6 @@ private fun DateNavFooter(
     onNextDay: () -> Unit,
     onDismissActiveState: () -> Unit
 ) {
-    val chevronColor = hintMutedColor()
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -3974,16 +4154,7 @@ private fun DateNavFooter(
                             Modifier
                         }
                     )
-                    .padding(bottom = 22.dp),
-                contentAlignment = Alignment.BottomCenter
-            ) {
-                if (canNavigateDate) {
-                    DateNavChevron(
-                        pointingRight = false,
-                        color = chevronColor
-                    )
-                }
-            }
+            )
 
             // 中间 20% 无操作安全死区，避免中线附近误判方向。
             Spacer(
@@ -4007,52 +4178,8 @@ private fun DateNavFooter(
                             Modifier
                         }
                     )
-                    .padding(bottom = 22.dp),
-                contentAlignment = Alignment.BottomCenter
-            ) {
-                if (canNavigateDate) {
-                    DateNavChevron(
-                        pointingRight = true,
-                        color = chevronColor
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DateNavChevron(
-    pointingRight: Boolean,
-    color: Color
-) {
-    Canvas(modifier = Modifier.size(24.dp)) {
-        val strokeWidth = 2.dp.toPx()
-        val midY = size.height / 2f
-        val topY = size.height * 0.18f
-        val bottomY = size.height * 0.82f
-        val leftX = size.width * 0.32f
-        val rightX = size.width * 0.68f
-        val path = Path().apply {
-            if (pointingRight) {
-                moveTo(leftX, topY)
-                lineTo(rightX, midY)
-                lineTo(leftX, bottomY)
-            } else {
-                moveTo(rightX, topY)
-                lineTo(leftX, midY)
-                lineTo(rightX, bottomY)
-            }
-        }
-        drawPath(
-            path = path,
-            color = color,
-            style = Stroke(
-                width = strokeWidth,
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
             )
-        )
+        }
     }
 }
 

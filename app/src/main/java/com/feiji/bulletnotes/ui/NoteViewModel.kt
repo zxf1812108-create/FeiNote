@@ -50,6 +50,20 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+enum class SearchNoteFilter {
+    SQUARE,
+    BULLET_DOT,
+    STAR,
+    MEDIA;
+
+    fun next(): SearchNoteFilter = when (this) {
+        SQUARE -> BULLET_DOT
+        BULLET_DOT -> STAR
+        STAR -> MEDIA
+        MEDIA -> SQUARE
+    }
+}
+
 class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
@@ -117,40 +131,111 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         _autoDeleteOriginalVideos.value = enabled
     }
 
-    // 搜索结果：仅包含未删除、符合指定标识符集合且正文匹配关键词的笔记。
+    // 搜索结果：包含未删除且符合当前筛选图标与关键词条件的笔记，支持按日期由旧到新 / 由新到旧排序。
     private val _searchResults = MutableStateFlow<List<NoteEntity>>(emptyList())
     val searchResults: StateFlow<List<NoteEntity>> = _searchResults.asStateFlow()
+    @Volatile private var isSearchSessionActive: Boolean = false
     @Volatile private var activeSearchKeywords: List<String> = emptyList()
-    @Volatile private var activeSearchBulletTypes: Set<BulletType>? = null
+    @Volatile private var activeSearchFilter: SearchNoteFilter = SearchNoteFilter.SQUARE
+    @Volatile private var activeSearchSortAscending: Boolean = true
 
-    /** 按正文检索全部有效笔记；空格分隔多个词，要求每个词都出现在正文中，并可按标识符类型集合限定搜索范围。 */
-    fun searchNotes(keyword: String, bulletTypes: Set<BulletType>? = null) {
+    private fun noteMatchesFilter(note: NoteEntity, filter: SearchNoteFilter): Boolean {
+        if (note.isDeleted) return false
+        return when (filter) {
+            SearchNoteFilter.SQUARE ->
+                note.bulletType == BulletType.SQUARE || note.bulletType == BulletType.CHECKED
+            SearchNoteFilter.BULLET_DOT ->
+                note.bulletType == BulletType.BULLET_DOT
+            SearchNoteFilter.STAR ->
+                note.bulletType == BulletType.STAR
+            SearchNoteFilter.MEDIA ->
+                NoteImageStore.parseAttachments(note.attachmentsJson).isNotEmpty() ||
+                    note.content.contains(NoteImageStore.SCHEME)
+        }
+    }
+
+    private fun noteMatchesSearch(
+        note: NoteEntity,
+        keywords: List<String>,
+        filter: SearchNoteFilter
+    ): Boolean {
+        if (!noteMatchesFilter(note, filter)) return false
+        if (keywords.isEmpty()) return true
+        val strippedContent = MarkdownParser.stripMarkdownForSearch(note.content)
+        val attachmentNames = NoteImageStore.parseAttachments(note.attachmentsJson)
+            .joinToString(" ") { it.name }
+        val searchable = if (attachmentNames.isBlank()) strippedContent else "$strippedContent $attachmentNames"
+        return keywords.all { word -> searchable.contains(word, ignoreCase = true) }
+    }
+
+    private fun searchComparator(sortAscending: Boolean): Comparator<NoteEntity> =
+        if (sortAscending) {
+            compareBy<NoteEntity> { it.dateString }.thenBy { it.orderIndex }.thenBy { it.id }
+        } else {
+            compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex }.thenBy { it.id }
+        }
+
+    private fun filterAndSortSearchNotes(
+        allNotes: List<NoteEntity>,
+        keywords: List<String>,
+        filter: SearchNoteFilter,
+        sortAscending: Boolean
+    ): List<NoteEntity> {
+        return allNotes
+            .asSequence()
+            .filter { noteMatchesSearch(it, keywords, filter) }
+            .sortedWith(searchComparator(sortAscending))
+            .toList()
+    }
+
+    private suspend fun refreshActiveSearchResultsLocked() {
+        if (!isSearchSessionActive) return
+        val keywords = activeSearchKeywords
+        val filter = activeSearchFilter
+        val sortAsc = activeSearchSortAscending
+        val allNotes = noteDao.getAllNotesForBackup()
+        if (isSearchSessionActive &&
+            activeSearchKeywords == keywords &&
+            activeSearchFilter == filter &&
+            activeSearchSortAscending == sortAsc
+        ) {
+            _searchResults.value = filterAndSortSearchNotes(allNotes, keywords, filter, sortAsc)
+        }
+    }
+
+    /** 退出搜索界面时清空会话状态。 */
+    fun clearSearch() {
+        isSearchSessionActive = false
+        activeSearchKeywords = emptyList()
+        _searchResults.value = emptyList()
+    }
+
+    /**
+     * 按笔记类型、关键词与日期排序检索全部有效笔记：
+     * - 关键词为空时，直接列出与当前类型图标对应的全部有效笔记；
+     * - 空格分隔多个词，要求每个词都出现在正文或附件名称中；
+     * - sortAscending = true 表示日期由旧到新（默认），false 表示由新到旧。
+     */
+    fun searchNotes(
+        keyword: String,
+        filter: SearchNoteFilter = SearchNoteFilter.SQUARE,
+        sortAscending: Boolean = true
+    ) {
         val queryWords = keyword.trim()
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
+        isSearchSessionActive = true
         activeSearchKeywords = queryWords
-        activeSearchBulletTypes = bulletTypes
-        if (queryWords.isEmpty()) {
-            _searchResults.value = emptyList()
-            return
-        }
+        activeSearchFilter = filter
+        activeSearchSortAscending = sortAscending
         viewModelScope.launch(Dispatchers.IO) {
             val allNotes = noteDao.getAllNotesForBackup()
-            if (activeSearchKeywords == queryWords && activeSearchBulletTypes == bulletTypes) {
-                _searchResults.value = allNotes
-                    .asSequence()
-                    .filter { note ->
-                        if (note.isDeleted || (bulletTypes != null && note.bulletType !in bulletTypes)) {
-                            false
-                        } else {
-                            val searchable = MarkdownParser.stripMarkdownForSearch(note.content)
-                            queryWords.all { word ->
-                                searchable.contains(word, ignoreCase = true)
-                            }
-                        }
-                    }
-                    .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
-                    .toList()
+            if (isSearchSessionActive &&
+                activeSearchKeywords == queryWords &&
+                activeSearchFilter == filter &&
+                activeSearchSortAscending == sortAscending
+            ) {
+                _searchResults.value = filterAndSortSearchNotes(allNotes, queryWords, filter, sortAscending)
             }
         }
     }
@@ -491,21 +576,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             if (notesChanged) {
                 NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
             }
-            if (notesChanged && activeSearchKeywords.isNotEmpty()) {
-                val keywords = activeSearchKeywords
-                val bulletTypes = activeSearchBulletTypes
-                val allNotes = noteDao.getAllNotesForBackup()
-                if (activeSearchKeywords == keywords && activeSearchBulletTypes == bulletTypes) {
-                    _searchResults.value = allNotes
-                        .asSequence()
-                        .filter { note ->
-                            !note.isDeleted &&
-                                (bulletTypes == null || note.bulletType in bulletTypes) &&
-                                keywords.all { word -> note.content.contains(word, ignoreCase = true) }
-                        }
-                        .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
-                        .toList()
-                }
+            if (notesChanged && isSearchSessionActive) {
+                refreshActiveSearchResultsLocked()
             }
             if (notesChanged || settingsChanged) {
                 if (!fromWifi) {
@@ -863,6 +935,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
      */
     private suspend fun backupIfChangedLocked(app: Application) {
         if (!BackupManager.hasBackupFolder(app)) return
+        normalizeAllAttachmentNamesLocked()
         val allNotes = noteDao.getAllNotesForBackup()
         val current = BackupManager.snapshotJson(app, allNotes)
         if (current != lastSnapshot) {
@@ -938,6 +1011,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             // 启动时记录当前数据作为比较基线并一次性补齐历史存量图片/视频到外部目录；退出编辑时立即备份，另每 5 分钟兜底检查。
             contentWriteMutex.withLock {
                 backupMutex.withLock {
+                    normalizeAllAttachmentNamesLocked()
                     val allNotes = noteDao.getAllNotesForBackup()
                     lastSnapshot = BackupManager.snapshotJson(app, allNotes)
                     runCatching { BackupManager.syncImagesToBackupFolder(app, allNotes) }
@@ -1100,21 +1174,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (movedAny) {
-                if (activeSearchKeywords.isNotEmpty()) {
-                    val keywords = activeSearchKeywords
-                    val bulletTypes = activeSearchBulletTypes
-                    val allNotes = noteDao.getAllNotesForBackup()
-                    if (activeSearchKeywords == keywords && activeSearchBulletTypes == bulletTypes) {
-                        _searchResults.value = allNotes
-                            .asSequence()
-                            .filter { note ->
-                                !note.isDeleted &&
-                                    (bulletTypes == null || note.bulletType in bulletTypes) &&
-                                    keywords.all { word -> note.content.contains(word, ignoreCase = true) }
-                            }
-                            .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
-                            .toList()
-                    }
+                contentWriteMutex.withLock {
+                    normalizeAllAttachmentNamesLocked()
+                }
+                if (isSearchSessionActive) {
+                    refreshActiveSearchResultsLocked()
                 }
                 notifyLocalDataChangedForSync()
             }
@@ -1193,10 +1257,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                             noteDao.deletePermanentlyWithTombstone(previousId)
                             NoteAlarmScheduler.cancelAlarm(app, previousId)
                             _searchResults.value = _searchResults.value.filterNot { it.id == previousId }
-                        } else if (currentAttachments.isNotEmpty()) {
-                            applyTrailingAtTagRenameLocked(previous, currentAttachments)
                         }
                     }
+                    // 统一整理全局图片/视频连续编号（覆盖新增/删减/重排/增删改@标签等所有场景）
+                    normalizeAllAttachmentNamesLocked()
+                    refreshActiveSearchResultsLocked()
                     // 保持正文写入锁直到备份导出完成，避免备份到编辑过程中的半成品。
                     backupMutex.withLock {
                         backupIfChangedLocked(app)
@@ -1209,7 +1274,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * 结束关键字提示卡片内某条关联笔记的原地编辑：
-     * 等待正文串行写入完成、清理空内容、按末尾 @标签刷新图片命名并触发备份与同步。
+     * 等待正文串行写入完成、清理空内容、按全局连续规则刷新图片/视频命名并触发备份与同步。
      */
     fun finishInlineNoteEdit(noteId: Long) {
         val pendingContentWrite = latestContentWriteJob
@@ -1224,10 +1289,10 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         noteDao.deletePermanentlyWithTombstone(noteId)
                         NoteAlarmScheduler.cancelAlarm(app, noteId)
                         _searchResults.value = _searchResults.value.filterNot { it.id == noteId }
-                    } else if (currentAttachments.isNotEmpty()) {
-                        applyTrailingAtTagRenameLocked(edited, currentAttachments)
                     }
                 }
+                normalizeAllAttachmentNamesLocked()
+                refreshActiveSearchResultsLocked()
                 backupMutex.withLock {
                     backupIfChangedLocked(app)
                 }
@@ -1236,29 +1301,22 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun applyTrailingAtTagRenameLocked(
-        note: NoteEntity,
-        currentAttachments: List<NoteImageAttachment>
-    ) {
+    /**
+     * 全局整理所有笔记的图片与视频附件显示名称：
+     * 1. 图片与视频分目录独立编号，相同前缀均严格从 1 开始连续编号（无跳号、无重号）；
+     * 2. 同一笔记内多张图片的编号顺序与笔记中的排列顺序严格一致；
+     * 3. 仅当某条笔记的 attachmentsJson 确实发生变化时才写库，避免无意义的同步时间戳抖动。
+     */
+    private suspend fun normalizeAllAttachmentNamesLocked(now: Long = System.currentTimeMillis()): Boolean {
         val allNotes = noteDao.getAllNotesForBackup()
-        val otherNames = allNotes
-            .asSequence()
-            .filter { it.id != note.id }
-            .flatMap { NoteImageStore.parseAttachments(it.attachmentsJson).asSequence() }
-            .map { it.name }
-            .toList()
-        val renamed = NoteImageStore.renameAttachmentsForTrailingTagIfNeeded(
-            dateString = note.dateString,
-            content = note.content,
-            attachments = currentAttachments,
-            otherNotesAttachmentNames = otherNames
-        ) ?: return
-        val newJson = NoteImageStore.encodeAttachments(renamed)
-        val now = System.currentTimeMillis()
-        noteDao.updateNoteAttachments(note.id, newJson, now)
-        _searchResults.value = _searchResults.value.map {
-            if (it.id == note.id) it.copy(attachmentsJson = newJson, updatedAt = now) else it
+        val changed = NoteImageStore.normalizeAllAttachmentNames(allNotes, now)
+        if (changed.isEmpty()) return false
+        noteDao.updateNotes(changed)
+        if (_searchResults.value.isNotEmpty()) {
+            val changedById = changed.associateBy { it.id }
+            _searchResults.value = _searchResults.value.map { changedById[it.id] ?: it }
         }
+        return true
     }
 
     /**
@@ -1306,10 +1364,17 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 noteDao.updateNote(updated)
                 NoteAlarmScheduler.syncNoteAlarm(app, updated)
+                val renamedMedia = normalizeAllAttachmentNamesLocked(now)
+                val latestAfterNormalize = noteDao.getNoteById(updated.id) ?: updated
                 _searchResults.value = _searchResults.value
-                    .map { if (it.id == updated.id) updated else it }
-                    .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
-                movedNote = updated
+                    .map { if (it.id == latestAfterNormalize.id) latestAfterNormalize else it }
+                    .sortedWith(searchComparator(activeSearchSortAscending))
+                if (renamedMedia) {
+                    backupMutex.withLock {
+                        backupIfChangedLocked(app)
+                    }
+                }
+                movedNote = latestAfterNormalize
             }
             if (movedNote != null) {
                 if (newDate != _selectedDate.value) {
@@ -1415,9 +1480,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 noteDao.updateNote(updated)
                 NoteAlarmScheduler.syncNoteAlarm(app, updated)
+                normalizeAllAttachmentNamesLocked(now)
+                val latestAfterNormalize = noteDao.getNoteById(updated.id) ?: updated
                 _searchResults.value = _searchResults.value
-                    .map { if (it.id == updated.id) updated else it }
-                    .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
+                    .map { if (it.id == latestAfterNormalize.id) latestAfterNormalize else it }
+                    .sortedWith(searchComparator(activeSearchSortAscending))
                 backupMutex.withLock {
                     backupIfChangedLocked(app)
                 }
@@ -1458,9 +1525,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 noteDao.updateNote(restored)
                 NoteAlarmScheduler.syncNoteAlarm(app, restored)
+                normalizeAllAttachmentNamesLocked(now)
+                val latestAfterNormalize = noteDao.getNoteById(restored.id) ?: restored
                 _searchResults.value = _searchResults.value
-                    .map { if (it.id == restored.id) restored else it }
-                    .sortedWith(compareByDescending<NoteEntity> { it.dateString }.thenBy { it.orderIndex })
+                    .map { if (it.id == latestAfterNormalize.id) latestAfterNormalize else it }
+                    .sortedWith(searchComparator(activeSearchSortAscending))
                 backupMutex.withLock {
                     backupIfChangedLocked(app)
                 }
@@ -1491,13 +1560,14 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 _searchResults.value = _searchResults.value.map {
                     if (it.id == id) it.copy(content = newContent, updatedAt = now) else it
                 }.filter { note ->
-                    val hasAtt = NoteImageStore.parseAttachments(note.attachmentsJson).isNotEmpty()
-                    if (note.content.isBlank() && !hasAtt) {
-                        false
+                    if (note.id == _editingNoteId.value) {
+                        true
                     } else {
-                        val searchable = MarkdownParser.stripMarkdownForSearch(note.content)
-                        activeSearchKeywords.all { word ->
-                            searchable.contains(word, ignoreCase = true)
+                        val hasAtt = NoteImageStore.parseAttachments(note.attachmentsJson).isNotEmpty()
+                        if (note.content.isBlank() && !hasAtt) {
+                            false
+                        } else {
+                            noteMatchesSearch(note, activeSearchKeywords, activeSearchFilter)
                         }
                     }
                 }
@@ -1659,11 +1729,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                             val existingNames = linkedSetOf<String>()
                             for (n in noteDao.getAllNotesForBackup()) {
                                 for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
-                                    existingNames.add(att.name)
+                                    if (!att.isVideo) existingNames.add(att.name)
                                 }
                             }
                             for (att in currentAttachments) {
-                                existingNames.add(att.name)
+                                if (!att.isVideo) existingNames.add(att.name)
                             }
 
                             val added = ArrayList<NoteImageAttachment>(importedResults.size)
@@ -1672,7 +1742,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                                 val displayName = NoteImageStore.nextDefaultAttachmentName(
                                     dateString = latest.dateString,
                                     existingNames = existingNames,
-                                    extension = file.substringAfterLast('.', "jpg")
+                                    extension = file.substringAfterLast('.', "jpg"),
+                                    content = latest.content
                                 )
                                 existingNames.add(displayName)
                                 added.add(NoteImageAttachment(file = file, name = displayName))
@@ -1692,12 +1763,9 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                                 updatedAttachments = updated
                             )
 
-                            // 若用户在压缩期间已经退出编辑态，立即补做 @标签重命名与备份/同步
+                            // 若用户在压缩期间已经退出编辑态，立即补做全局连续编号整理与备份/同步
                             if (_editingNoteId.value != targetNoteId) {
-                                applyTrailingAtTagRenameLocked(
-                                    latest.copy(attachmentsJson = encoded, updatedAt = now),
-                                    updated
-                                )
+                                normalizeAllAttachmentNamesLocked(now)
                                 backupMutex.withLock {
                                     backupIfChangedLocked(app)
                                 }
@@ -1886,13 +1954,14 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     val existingNames = linkedSetOf<String>()
                     for (n in noteDao.getAllNotesForBackup()) {
                         for (att in NoteImageStore.parseAttachments(n.attachmentsJson)) {
-                            existingNames.add(att.name)
+                            if (att.isVideo) existingNames.add(att.name)
                         }
                     }
                     val displayName = NoteImageStore.nextDefaultAttachmentName(
                         dateString = latest.dateString,
                         existingNames = existingNames,
-                        extension = "mp4"
+                        extension = "mp4",
+                        content = latest.content
                     )
                     val videoAttachment = NoteImageAttachment(
                         file = imported.file,
@@ -1918,10 +1987,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     )
 
                     if (_editingNoteId.value != targetNoteId) {
-                        applyTrailingAtTagRenameLocked(
-                            latest.copy(attachmentsJson = encoded, updatedAt = now),
-                            updated
-                        )
+                        normalizeAllAttachmentNamesLocked(now)
                         backupMutex.withLock {
                             backupIfChangedLocked(app)
                         }
@@ -2037,7 +2103,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
         if (updatedList.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            noteDao.updateNotes(updatedList)
+            val app = getApplication<Application>()
+            contentWriteMutex.withLock {
+                noteDao.updateNotes(updatedList)
+                val renamed = normalizeAllAttachmentNamesLocked(now)
+                if (renamed) {
+                    backupMutex.withLock {
+                        backupIfChangedLocked(app)
+                    }
+                }
+            }
             notifyLocalDataChangedForSync()
         }
     }
@@ -2078,7 +2153,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
         if (updatedList.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            noteDao.updateNotes(updatedList)
+            val app = getApplication<Application>()
+            contentWriteMutex.withLock {
+                noteDao.updateNotes(updatedList)
+                val renamed = normalizeAllAttachmentNamesLocked(now)
+                if (renamed) {
+                    backupMutex.withLock {
+                        backupIfChangedLocked(app)
+                    }
+                }
+            }
             notifyLocalDataChangedForSync()
         }
     }
@@ -2100,6 +2184,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (purgedIds.isNotEmpty() || mediaPurged > 0) {
                     purgedIds.forEach { NoteAlarmScheduler.cancelAlarm(app, it) }
+                    normalizeAllAttachmentNamesLocked(now)
                     backupMutex.withLock {
                         backupIfChangedLocked(app)
                     }
@@ -2127,6 +2212,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     now = now
                 )
                 purgedIds.forEach { NoteAlarmScheduler.cancelAlarm(app, it) }
+                val renamed = normalizeAllAttachmentNamesLocked(now)
+                if (renamed) {
+                    backupMutex.withLock {
+                        backupIfChangedLocked(app)
+                    }
+                }
             }
             _searchResults.value = _searchResults.value.filterNot { it.id == id }
             if (_editingNoteId.value == id) {
@@ -2142,17 +2233,26 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     fun restoreFromTrash(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            noteDao.restoreNote(id)
-            val restored = noteDao.getNoteById(id)
-            val alarmMillis = restored?.alarmTimeMillis
-            if (restored != null && !restored.isDeleted && alarmMillis != null && alarmMillis > System.currentTimeMillis()) {
-                NoteAlarmScheduler.scheduleAlarm(
-                    context = app,
-                    noteId = restored.id,
-                    triggerAtMillis = alarmMillis,
-                    noteContent = restored.content,
-                    noteDateString = restored.dateString
-                )
+            contentWriteMutex.withLock {
+                noteDao.restoreNote(id)
+                val restored = noteDao.getNoteById(id)
+                val alarmMillis = restored?.alarmTimeMillis
+                if (restored != null && !restored.isDeleted && alarmMillis != null && alarmMillis > System.currentTimeMillis()) {
+                    NoteAlarmScheduler.scheduleAlarm(
+                        context = app,
+                        noteId = restored.id,
+                        triggerAtMillis = alarmMillis,
+                        noteContent = restored.content,
+                        noteDateString = restored.dateString
+                    )
+                }
+                val renamed = normalizeAllAttachmentNamesLocked()
+                if (renamed) {
+                    backupMutex.withLock {
+                        backupIfChangedLocked(app)
+                    }
+                }
+                refreshActiveSearchResultsLocked()
             }
             notifyLocalDataChangedForSync()
         }
@@ -2167,6 +2267,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             contentWriteMutex.withLock {
                 noteDao.deletePermanentlyWithTombstone(id)
                 NoteAlarmScheduler.cancelAlarm(app, id)
+                normalizeAllAttachmentNamesLocked()
                 backupMutex.withLock {
                     backupIfChangedLocked(app)
                 }
@@ -2187,6 +2288,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 deletedIds = noteDao.emptyTrashWithTombstones(System.currentTimeMillis())
                 deletedIds.forEach { NoteAlarmScheduler.cancelAlarm(app, it) }
                 if (deletedIds.isNotEmpty()) {
+                    normalizeAllAttachmentNamesLocked()
                     backupMutex.withLock {
                         backupIfChangedLocked(app)
                     }
@@ -2224,9 +2326,6 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     val updatedList = if (existing.any { it.file == att.file }) existing else existing + att
                     val encoded = NoteImageStore.encodeAttachments(updatedList)
                     noteDao.updateNoteAttachments(sourceNote.id, encoded, now)
-                    _searchResults.value = _searchResults.value.map {
-                        if (it.id == sourceNote.id) it.copy(attachmentsJson = encoded, updatedAt = now) else it
-                    }
                     _userMessage.value = if (restored.isVideo) "视频已还原至原笔记" else "照片已还原至原笔记"
                 } else {
                     val targetDate = restored.sourceNoteDate
@@ -2251,6 +2350,8 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                normalizeAllAttachmentNamesLocked(now)
+                refreshActiveSearchResultsLocked()
                 NoteImageStore.notifyImagesUpdated()
                 if (restored.isVideo) {
                     NoteVideoStore.notifyVideosUpdated()

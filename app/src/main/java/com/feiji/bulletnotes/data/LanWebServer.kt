@@ -1059,36 +1059,22 @@ object LanWebServer {
                     dateChanged = true
                 }
 
-                var nextAttachmentsJson = note.attachmentsJson
-                if (hasContentField && existingAttachments.isNotEmpty()) {
-                    val otherNames = noteDao.getAllNotesForBackup()
-                        .asSequence()
-                        .filter { it.id != note.id }
-                        .flatMap { NoteImageStore.parseAttachments(it.attachmentsJson).asSequence() }
-                        .map { it.name }
-                        .toList()
-                    val renamed = NoteImageStore.renameAttachmentsForTrailingTagIfNeeded(
-                        dateString = nextDateStr,
-                        content = nextContent,
-                        attachments = existingAttachments,
-                        otherNotesAttachmentNames = otherNames
-                    )
-                    if (renamed != null) {
-                        nextAttachmentsJson = NoteImageStore.encodeAttachments(renamed)
-                    }
-                }
-
                 val updated = note.copy(
                     content = nextContent,
-                    attachmentsJson = nextAttachmentsJson,
+                    attachmentsJson = note.attachmentsJson,
                     dateString = nextDateStr,
                     orderIndex = nextOrderIndex,
                     alarmTimeMillis = nextAlarmMillis,
                     updatedAt = now
                 )
                 noteDao.updateNote(updated)
-                if (dateChanged || updated.alarmTimeMillis != null) {
-                    NoteAlarmScheduler.syncNoteAlarm(appContext, updated)
+                val normalizedChanged = NoteImageStore.normalizeAllAttachmentNames(noteDao.getAllNotesForBackup(), now)
+                if (normalizedChanged.isNotEmpty()) {
+                    noteDao.updateNotes(normalizedChanged)
+                }
+                val finalUpdated = noteDao.getNoteById(updated.id) ?: updated
+                if (dateChanged || finalUpdated.alarmTimeMillis != null) {
+                    NoteAlarmScheduler.syncNoteAlarm(appContext, finalUpdated)
                 }
                 scheduleLocalBackup(appContext, noteDao)
                 writeJson(
@@ -1096,7 +1082,7 @@ object LanWebServer {
                     200,
                     mapOf(
                         "ok" to true,
-                        "note" to updated,
+                        "note" to finalUpdated,
                         "dateChanged" to dateChanged,
                         "hadActiveAlarm" to (dateChanged && nextAlarmMillis != null)
                     )
@@ -1182,13 +1168,21 @@ object LanWebServer {
 
     private fun scheduleLocalBackup(appContext: Context, noteDao: NoteDao) {
         WifiAutoSyncManager.notifyLocalDataChanged()
-        if (!BackupManager.hasBackupFolder(appContext)) return
         val serverScope = scope ?: return
         backupDebounceJob?.cancel()
         backupDebounceJob = serverScope.launch {
             delay(3_000L)
             runCatching {
-                BackupManager.exportBackup(appContext, noteDao)
+                val changed = NoteImageStore.normalizeAllAttachmentNames(noteDao.getAllNotesForBackup())
+                if (changed.isNotEmpty()) {
+                    noteDao.updateNotes(changed)
+                }
+                if (BackupManager.hasBackupFolder(appContext)) {
+                    BackupManager.exportBackup(appContext, noteDao)
+                    val allNotes = noteDao.getAllNotesForBackup()
+                    BackupManager.syncImagesToBackupFolder(appContext, allNotes)
+                    BackupManager.syncVideosToBackupFolder(appContext, allNotes)
+                }
             }.onFailure { e ->
                 Log.w(TAG, "Debounced local backup after LAN edit failed", e)
             }

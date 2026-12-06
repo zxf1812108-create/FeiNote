@@ -277,30 +277,140 @@ object NoteImageStore {
     }
 
     /**
-     * 按笔记所属日期生成默认不冲突文件名（例如 261128-1.jpg、261128-2.jpg）。
-     * 会扫描当日已有编号并自动顺延，避免同日多张图或跨笔记同名。
+     * 计算某条笔记附件的规范文件名前缀（位于末尾连续编号之前的文本）：
+     * - 无合法末尾 `@标签`：`<yyMMdd>-`（如 `261206-`，拼接编号后为 `261206-1.jpg`）；
+     * - 有合法末尾 `@标签`：
+     *   - 若标签以数字结尾（如 `@2026`、`@第2天`），自动补 `-` 变为 `<yyMMdd>-<tag>-`，
+     *     避免拼接编号后产生 `261206-20261.jpg` 的数字粘连歧义；
+     *   - 否则为 `<yyMMdd>-<tag>`（如 `261206-公园`，拼接编号后为 `261206-公园1.jpg`）。
+     */
+    fun computeAttachmentNamePrefix(dateString: String, content: String): String {
+        val datePrefix = formatDatePrefix(dateString)
+        val tag = extractTrailingAtTag(content) ?: return "$datePrefix-"
+        return if (tag.last().isDigit()) {
+            "$datePrefix-$tag-"
+        } else {
+            "$datePrefix-$tag"
+        }
+    }
+
+    /**
+     * 将可读文件名拆分为 `(末尾数字前的文本前缀, 扩展名)`；若不含末尾数字或前缀为空则返回 null。
+     * 例如：`261206-公园3.jpg` -> `("261206-公园", "jpg")`，`261206-2.mp4` -> `("261206-", "mp4")`。
+     */
+    fun splitTrailingNumberPrefix(displayName: String, fallbackExt: String): Pair<String, String>? {
+        val trimmed = sanitizeDisplayName(displayName)
+        if (trimmed.isEmpty()) return null
+        val dotIdx = trimmed.lastIndexOf('.')
+        val stem = if (dotIdx > 0) trimmed.substring(0, dotIdx) else trimmed
+        val ext = if (dotIdx > 0 && dotIdx < trimmed.lastIndex) {
+            trimmed.substring(dotIdx + 1).lowercase(Locale.ROOT)
+        } else {
+            fallbackExt.lowercase(Locale.ROOT)
+        }
+        val match = Regex("""^(.+?)(\d+)$""").matchEntire(stem) ?: return null
+        val prefix = match.groupValues[1]
+        if (prefix.isEmpty()) return null
+        return prefix to ext
+    }
+
+    /**
+     * 按笔记所属日期与末尾 `@标签` 生成默认不冲突文件名（仅在同媒体类型——图片或视频——中计算）：
+     * - 自动寻找当前未占用的最小正整数或顺延编号，避免与同前缀现有文件冲突。
      */
     fun nextDefaultAttachmentName(
         dateString: String,
         existingNames: Collection<String>,
-        extension: String = "jpg"
+        extension: String = "jpg",
+        content: String = ""
     ): String {
-        val datePrefix = formatDatePrefix(dateString)
-        val pattern = Regex("""^${Regex.escape(datePrefix)}-(\d+)(?:\.[a-zA-Z0-9]+)?$""")
+        val basePrefix = computeAttachmentNamePrefix(dateString, content)
+        val pattern = Regex("""^${Regex.escape(basePrefix)}(\d+)(?:\.[a-zA-Z0-9]+)?$""")
         var maxIndex = 0
         for (rawName in existingNames) {
             val match = pattern.matchEntire(rawName.trim()) ?: continue
             val num = match.groupValues[1].toIntOrNull() ?: continue
             if (num > maxIndex) maxIndex = num
         }
-        return "$datePrefix-${maxIndex + 1}.$extension"
+        return "$basePrefix${maxIndex + 1}.${extension.lowercase(Locale.ROOT)}"
     }
 
     /**
-     * 退出编辑时按末尾 `@标签` 重命名该条笔记的全部附件：
-     * - 例如日期 2026-11-28、末尾为 `@公园`，重命名为 `261128-公园1.jpg`、`261128-公园2.jpg`；
-     * - 会参考其他笔记已有同名标签的最大序号并顺延（不与自身重复递增）；
-     * - 若正文末尾无合法 `@标签` 或名称均无变化，则返回 null。
+     * 全局确定性附件连续编号规范化（分别独立作用于「图片」与「视频」两套命名空间）：
+     * 1. 当末尾数字编号之前的文本前缀相同时，数字编号严格从 1 开始连续递增（1, 2, 3...），零断号、零重号；
+     * 2. 同一笔记内照片严格按当前排列顺序依次分配相邻递增编号，保证与笔记内展示顺序完全一致；
+     * 3. 活跃笔记排在回收站笔记之前（按 dateString ASC -> orderIndex ASC -> createdAt ASC -> id ASC），
+     *    确保活跃笔记始终占据最前排连续序号，且文件夹整体无断号；
+     * 4. 图片（.jpg/.png/.webp）与视频（.mp4）各自独立计数，绝不互相占号；
+     * 5. 仅返回 `attachmentsJson` 实际发生变化的笔记列表，避免无意义的数据库写入与同步抖动。
+     */
+    fun normalizeAllAttachmentNames(
+        allNotes: Collection<NoteEntity>,
+        now: Long = System.currentTimeMillis()
+    ): List<NoteEntity> {
+        if (allNotes.isEmpty()) return emptyList()
+        val orderedNotes = allNotes.sortedWith(
+            compareBy<NoteEntity> { it.isDeleted }
+                .thenBy { it.dateString }
+                .thenBy { it.orderIndex }
+                .thenBy { it.createdAt }
+                .thenBy { it.id }
+        )
+
+        val imageCounters = HashMap<String, Int>()
+        val videoCounters = HashMap<String, Int>()
+        val assignedImageByInternalFile = HashMap<String, String>()
+        val assignedVideoByInternalFile = HashMap<String, String>()
+        val changedNotes = ArrayList<NoteEntity>()
+
+        for (note in orderedNotes) {
+            val attachments = parseAttachments(note.attachmentsJson)
+            if (attachments.isEmpty()) continue
+
+            val basePrefix = computeAttachmentNamePrefix(note.dateString, note.content)
+            var noteChanged = false
+            val updatedAttachments = ArrayList<NoteImageAttachment>(attachments.size)
+
+            for (att in attachments) {
+                val isVideo = att.isVideo
+                val ext = if (isVideo) {
+                    "mp4"
+                } else {
+                    att.file.substringAfterLast('.', "jpg").lowercase(Locale.ROOT)
+                }
+                val assignedMap = if (isVideo) assignedVideoByInternalFile else assignedImageByInternalFile
+                val existingAssigned = assignedMap[att.file]
+                val targetName = if (existingAssigned != null) {
+                    existingAssigned
+                } else {
+                    val counters = if (isVideo) videoCounters else imageCounters
+                    val nextSeq = (counters[basePrefix] ?: 0) + 1
+                    counters[basePrefix] = nextSeq
+                    val generated = "$basePrefix$nextSeq.$ext"
+                    assignedMap[att.file] = generated
+                    generated
+                }
+
+                if (att.name != targetName) {
+                    noteChanged = true
+                    updatedAttachments.add(att.copy(name = targetName))
+                } else {
+                    updatedAttachments.add(att)
+                }
+            }
+
+            if (noteChanged) {
+                val encoded = encodeAttachments(updatedAttachments)
+                if (encoded != note.attachmentsJson) {
+                    changedNotes.add(note.copy(attachmentsJson = encoded, updatedAt = now))
+                }
+            }
+        }
+        return changedNotes
+    }
+
+    /**
+     * 单条笔记末尾 `@标签` 重命名兼容入口（供局域网单条保存调用；完整重排由 [normalizeAllAttachmentNames] 保证）。
      */
     fun renameAttachmentsForTrailingTagIfNeeded(
         dateString: String,
@@ -309,9 +419,7 @@ object NoteImageStore {
         otherNotesAttachmentNames: Collection<String>
     ): List<NoteImageAttachment>? {
         if (attachments.isEmpty()) return null
-        val tag = extractTrailingAtTag(content) ?: return null
-        val datePrefix = formatDatePrefix(dateString)
-        val basePrefix = "$datePrefix-$tag"
+        val basePrefix = computeAttachmentNamePrefix(dateString, content)
         val pattern = Regex("""^${Regex.escape(basePrefix)}(\d+)(?:\.[a-zA-Z0-9]+)?$""")
         var maxOtherIndex = 0
         for (rawName in otherNotesAttachmentNames) {
@@ -321,7 +429,7 @@ object NoteImageStore {
         }
         var changed = false
         val renamed = attachments.mapIndexed { idx, att ->
-            val ext = att.file.substringAfterLast('.', "jpg").lowercase(Locale.ROOT)
+            val ext = if (att.isVideo) "mp4" else att.file.substringAfterLast('.', "jpg").lowercase(Locale.ROOT)
             val targetName = "$basePrefix${maxOtherIndex + 1 + idx}.$ext"
             if (att.name != targetName) {
                 changed = true
