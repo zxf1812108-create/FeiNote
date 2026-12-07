@@ -89,7 +89,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
@@ -1279,6 +1278,7 @@ fun BulletNotesScreen(
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
+                                .semantics { contentDescription = "设置" }
                                 .clickable {
                                     closeEditor()
                                     showSettingsDialog = true
@@ -1286,10 +1286,10 @@ fun BulletNotesScreen(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Outlined.Settings,
-                                contentDescription = "设置",
-                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
+                            SettingsGearIcon(
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
+                                strokeWidthDp = 1.65f,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -4531,6 +4531,63 @@ private fun DeleteTrashIcon(
             end = Offset(13.4f * scale, 15.6f * scale),
             strokeWidth = sw * 0.9f,
             cap = StrokeCap.Round
+        )
+    }
+}
+
+/** 极简线性设置齿轮图标，24x24 坐标系 + 轻盈单线轮廓，与标题栏搜索及编辑区图标视觉尺寸和线宽保持一致。 */
+@Composable
+private fun SettingsGearIcon(
+    color: Color,
+    strokeWidthDp: Float = 1.65f,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val scale = size.width / 24f
+        val sw = strokeWidthDp.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val cx = 12f * scale
+        val cy = 12f * scale
+        val rOuter = 9.2f * scale
+        val rValley = 6.85f * scale
+
+        fun pointAt(deg: Double, radius: Float): Offset {
+            val rad = Math.toRadians(deg)
+            return Offset(
+                x = cx + (kotlin.math.cos(rad) * radius).toFloat(),
+                y = cy + (kotlin.math.sin(rad) * radius).toFloat()
+            )
+        }
+
+        val gearPath = Path().apply {
+            val toothCount = 6
+            val step = 360.0 / toothCount
+            for (i in 0 until toothCount) {
+                val centerDeg = -90.0 + i * step
+                val baseLeft = pointAt(centerDeg - 15.0, rValley)
+                val tipLeft = pointAt(centerDeg - 9.5, rOuter)
+                val tipRight = pointAt(centerDeg + 9.5, rOuter)
+                val baseRight = pointAt(centerDeg + 15.0, rValley)
+                val valleyMid = pointAt(centerDeg + step / 2.0, rValley * 0.97f)
+                val nextBaseLeft = pointAt(centerDeg + step - 15.0, rValley)
+
+                if (i == 0) {
+                    moveTo(baseLeft.x, baseLeft.y)
+                }
+                lineTo(tipLeft.x, tipLeft.y)
+                lineTo(tipRight.x, tipRight.y)
+                lineTo(baseRight.x, baseRight.y)
+                quadraticTo(valleyMid.x, valleyMid.y, nextBaseLeft.x, nextBaseLeft.y)
+            }
+            close()
+        }
+
+        drawPath(path = gearPath, color = color, style = stroke)
+        drawCircle(
+            color = color,
+            radius = 2.85f * scale,
+            center = Offset(cx, cy),
+            style = stroke
         )
     }
 }
