@@ -1209,18 +1209,11 @@ fun BulletNotesScreen(
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .combinedClickable(
-                                    onClick = {
-                                        closeEditor()
-                                        noteToChangeDate = null
-                                        showDatePicker = true
-                                    },
-                                    onLongClick = {
-                                        closeEditor()
-                                        pendingReorderPreDragIds = null
-                                        viewModel.jumpToEarliestStarNoteDate()
-                                    }
-                                ),
+                                .clickable {
+                                    closeEditor()
+                                    noteToChangeDate = null
+                                    showDatePicker = true
+                                },
                             color = Color.Transparent
                         ) {
                             Text(
