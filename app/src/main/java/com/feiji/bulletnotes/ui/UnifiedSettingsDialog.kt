@@ -101,10 +101,12 @@ import com.feiji.bulletnotes.data.LanWebDavServer
 import com.feiji.bulletnotes.data.LanWebServer
 import com.feiji.bulletnotes.data.MdxDictionaryManager
 import com.feiji.bulletnotes.data.MemoryCurveConfig
+import com.feiji.bulletnotes.data.NoteEntity
 import com.feiji.bulletnotes.data.PdfPagePreset
 import com.feiji.bulletnotes.data.PhotoNotesPdfExporter
 import com.feiji.bulletnotes.data.ReviewFamiliarity
 import com.feiji.bulletnotes.data.SpacedRepetitionEngine
+import com.feiji.bulletnotes.data.TrashedMediaItem
 import com.feiji.bulletnotes.data.WebDavBackupManager
 import com.feiji.bulletnotes.ui.theme.AppFontScale
 import com.feiji.bulletnotes.ui.theme.AppThemeMode
@@ -126,7 +128,8 @@ private enum class SettingsTab(val label: String) {
     LAN("直连"),
     SECURITY("安全"),
     TOOLS("工具"),
-    CONTROL("控制")
+    CONTROL("控制"),
+    TRASH("回收")
 }
 
 private enum class SecuritySubMode(val label: String) {
@@ -184,6 +187,14 @@ fun UnifiedSettingsDialog(
     onChangeBackupFolder: () -> Unit,
     onSelectBackupToRestore: (BackupManager.BackupFile) -> Unit,
     onSaveMemoryCurveConfig: (MemoryCurveConfig) -> Unit,
+    trashNotes: List<NoteEntity>,
+    trashedMedia: List<TrashedMediaItem>,
+    onPurgeExpiredTrash: () -> Unit,
+    onRestoreNote: (Long) -> Unit,
+    onEmptyNoteTrash: () -> Unit,
+    onRestoreMedia: (String) -> Unit,
+    onDeleteMediaPermanently: (String) -> Unit,
+    onEmptyMediaTrash: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.LAN) }
@@ -205,6 +216,9 @@ fun UnifiedSettingsDialog(
     LaunchedEffect(activeTab, securitySubMode) {
         if (activeTab == SettingsTab.SECURITY && securitySubMode == SecuritySubMode.BACKUP) {
             onRefreshBackups()
+        }
+        if (activeTab == SettingsTab.TRASH) {
+            onPurgeExpiredTrash()
         }
     }
 
@@ -301,12 +315,12 @@ fun UnifiedSettingsDialog(
                                     }
                                 )
                                 .clickable { activeTab = tab }
-                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                                .padding(horizontal = 2.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 if (tab == SettingsTab.LAN && (lanServerState.running || lanDiskState.running)) {
                                     Box(
@@ -392,6 +406,16 @@ fun UnifiedSettingsDialog(
                             onSetBrowseMode = onSetBrowseMode,
                             tapBottomToSwitchDate = tapBottomToSwitchDate,
                             onSetTapBottomToSwitchDate = onSetTapBottomToSwitchDate
+                        )
+
+                        SettingsTab.TRASH -> TrashBinTabContent(
+                            trashNotes = trashNotes,
+                            trashedMedia = trashedMedia,
+                            onRestore = onRestoreNote,
+                            onEmptyTrash = onEmptyNoteTrash,
+                            onRestoreMedia = onRestoreMedia,
+                            onDeleteMedia = onDeleteMediaPermanently,
+                            onEmptyMediaTrash = onEmptyMediaTrash
                         )
                     }
                 }

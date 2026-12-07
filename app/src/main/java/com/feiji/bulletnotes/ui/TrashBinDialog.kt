@@ -80,11 +80,13 @@ private const val TRASH_RETENTION_HOURS_MS = 72L * 60L * 60L * 1000L
  * - 统一 72 小时自动彻底清除规则（笔记与照片/视频一致）；
  * - 顶部双标签切换「笔记」与「照片与视频」，支持缩略图预览、一键还原、单条彻底删除与一键清空。
  */
+/**
+ * 嵌入设置弹窗「回收」标签页的回收站内容（支持 72 小时自动清理提示、笔记 / 照片与视频二级切换、恢复与彻底清空）。
+ */
 @Composable
-fun TrashBinDialog(
+fun TrashBinTabContent(
     trashNotes: List<NoteEntity>,
     trashedMedia: List<TrashedMediaItem>,
-    onDismiss: () -> Unit,
     onRestore: (Long) -> Unit,
     onEmptyTrash: () -> Unit,
     onRestoreMedia: (String) -> Unit,
@@ -103,139 +105,121 @@ fun TrashBinDialog(
     val isEInk = LocalIsEInkTheme.current
     val contentColor = MaterialTheme.colorScheme.onSurface
     val dialogSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    val subtleSurfaceColor = MaterialTheme.colorScheme.surfaceContainer
+    val subtleSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHighest
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
-    val outerBorderColor = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder
 
-    val totalCount = trashNotes.size + trashedMedia.size
     val totalMediaBytes = remember(trashedMedia) {
         trashedMedia.sumOf { it.sizeBytes.coerceAtLeast(0L) }
     }
     val canEmptyCurrentTab = if (selectedTab == 0) trashNotes.isNotEmpty() else trashedMedia.isNotEmpty()
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 顶部二级分段切换：笔记 / 照片与视频（与直连/安全/工具保持完全一致的二级栏样式）
+        Row(
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .fillMaxHeight(0.84f)
-                .border(
-                    width = if (isEInk) 1.5.dp else 1.dp,
-                    color = outerBorderColor,
-                    shape = RoundedCornerShape(18.dp)
-                ),
-            shape = RoundedCornerShape(18.dp),
-            color = dialogSurfaceColor,
-            tonalElevation = 0.dp
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, hairlineBorder, RoundedCornerShape(9.dp))
+                .padding(2.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 16.dp)
-            ) {
-                // 顶部标题栏：左侧标题 + 72 小时自动清理规则；右侧清空当前页 + 关闭按钮
-                Row(
+            listOf(
+                0 to (if (trashNotes.isEmpty()) "笔记" else "笔记 · ${trashNotes.size}"),
+                1 to (if (trashedMedia.isEmpty()) "照片与视频" else "照片与视频 · ${trashedMedia.size}")
+            ).forEach { (tabIdx, label) ->
+                val selected = selectedTab == tabIdx
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (totalCount == 0) "回收站" else "回收站 · $totalCount",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = contentColor
+                        .weight(1f)
+                        .heightIn(min = 31.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            when {
+                                !selected -> Color.Transparent
+                                isEInk -> MaterialTheme.colorScheme.surface
+                                else -> subtleSurfaceColor
+                            }
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "进入超过 72 小时后自动彻底清除",
-                            fontSize = 12.sp,
-                            color = mutedText
-                        )
-                    }
-
-                    if (canEmptyCurrentTab) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .border(
-                                    width = 1.dp,
-                                    color = hairlineBorder,
-                                    shape = RoundedCornerShape(8.dp)
+                        .then(
+                            if (selected && isEInk) {
+                                Modifier.border(
+                                    width = 1.2.dp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    shape = RoundedCornerShape(7.dp)
                                 )
-                                .clickable {
-                                    if (selectedTab == 0) {
-                                        showEmptyNotesConfirm = true
-                                    } else {
-                                        showEmptyMediaConfirm = true
-                                    }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "清空",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (isEInk) contentColor else contentColor.copy(alpha = 0.72f)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "关闭",
-                            tint = if (isEInk) contentColor else contentColor.copy(alpha = 0.7f),
-                            modifier = Modifier.size(20.dp)
+                            } else {
+                                Modifier
+                            }
                         )
-                    }
-                }
-
-                // 极简双标签栏：笔记 / 照片与视频
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .clickable { selectedTab = tabIdx }
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    TrashTabChip(
-                        label = if (trashNotes.isEmpty()) "笔记" else "笔记 · ${trashNotes.size}",
-                        selected = selectedTab == 0,
-                        isEInk = isEInk,
-                        contentColor = contentColor,
-                        mutedText = mutedText,
-                        hairlineBorder = hairlineBorder,
-                        selectedBg = subtleSurfaceColor,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedTab = 0 }
-                    )
-                    TrashTabChip(
-                        label = if (trashedMedia.isEmpty()) "照片与视频" else "照片与视频 · ${trashedMedia.size}",
-                        selected = selectedTab == 1,
-                        isEInk = isEInk,
-                        contentColor = contentColor,
-                        mutedText = mutedText,
-                        hairlineBorder = hairlineBorder,
-                        selectedBg = subtleSurfaceColor,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedTab = 1 }
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = when {
+                            selected && isEInk -> FontWeight.Bold
+                            selected -> FontWeight.SemiBold
+                            else -> FontWeight.Normal
+                        },
+                        color = if (selected) contentColor else mutedText
                     )
                 }
+            }
+        }
 
-                HorizontalDivider(color = hairlineBorder)
+        Spacer(modifier = Modifier.height(8.dp))
 
-                Spacer(modifier = Modifier.height(10.dp))
+        // 72 小时自动清理说明 + 清空当前页按钮
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "进入超过 72 小时后自动彻底清除",
+                fontSize = 11.5.sp,
+                color = mutedText,
+                modifier = Modifier.weight(1f)
+            )
+            if (canEmptyCurrentTab) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .border(
+                            width = 1.dp,
+                            color = if (isEInk) MaterialTheme.colorScheme.outline else hairlineBorder,
+                            shape = RoundedCornerShape(7.dp)
+                        )
+                        .clickable {
+                            if (selectedTab == 0) {
+                                showEmptyNotesConfirm = true
+                            } else {
+                                showEmptyMediaConfirm = true
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "清空",
+                        fontSize = 12.sp,
+                        fontWeight = if (isEInk) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isEInk) contentColor else contentColor.copy(alpha = 0.78f)
+                    )
+                }
+            }
+        }
 
-                val nowMillis = System.currentTimeMillis()
+        val nowMillis = System.currentTimeMillis()
                 if (selectedTab == 0) {
                     if (trashNotes.isEmpty()) {
                         Box(
@@ -372,8 +356,6 @@ fun TrashBinDialog(
                                     onDelete = { pendingDeleteMedia = item }
                                 )
                             }
-                        }
-                    }
                 }
             }
         }

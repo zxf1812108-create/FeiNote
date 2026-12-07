@@ -412,6 +412,21 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private val _starReviewUndoEvent = MutableStateFlow<StarReviewUndoEvent?>(null)
     val starReviewUndoEvent: StateFlow<StarReviewUndoEvent?> = _starReviewUndoEvent.asStateFlow()
 
+    // 笔记移入回收站后的可撤销轻提示事件
+    data class TrashUndoEvent(
+        val eventId: Long,
+        val noteId: Long
+    )
+
+    private val _trashUndoEvent = MutableStateFlow<TrashUndoEvent?>(null)
+    val trashUndoEvent: StateFlow<TrashUndoEvent?> = _trashUndoEvent.asStateFlow()
+
+    fun clearTrashUndoEvent(eventId: Long) {
+        if (_trashUndoEvent.value?.eventId == eventId) {
+            _trashUndoEvent.value = null
+        }
+    }
+
     // 文件夹首次授权、目录名展示与备份列表
     private val _needsBackupSetup = MutableStateFlow(false)
     val needsBackupSetup: StateFlow<Boolean> = _needsBackupSetup.asStateFlow()
@@ -2355,6 +2370,10 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             if (_editingNoteId.value == id) {
                 _editingNoteId.value = null
             }
+            _trashUndoEvent.value = TrashUndoEvent(
+                eventId = System.nanoTime(),
+                noteId = id
+            )
             notifyLocalDataChangedForSync()
         }
     }

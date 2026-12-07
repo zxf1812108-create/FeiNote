@@ -87,10 +87,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
@@ -218,9 +217,6 @@ fun BulletNotesScreen(
     val memoryCurveConfig by viewModel.memoryCurveConfig.collectAsState()
     val userMessage by viewModel.userMessage.collectAsState()
 
-    var showTrashDialog by remember { mutableStateOf(false) }
-    var trashBounds by remember { mutableStateOf<Rect?>(null) }
-    var hoveringTrash by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var backupToRestore by remember {
         mutableStateOf<com.feiji.bulletnotes.data.BackupManager.BackupFile?>(null)
@@ -262,6 +258,7 @@ fun BulletNotesScreen(
         // 通知权限弹窗返回后无需额外动作，闹钟已保存并由系统全屏闹钟兜底唤醒
     }
     val starReviewUndoEvent by viewModel.starReviewUndoEvent.collectAsState()
+    val trashUndoEvent by viewModel.trashUndoEvent.collectAsState()
     val importingImageNoteId by viewModel.importingImageNoteId.collectAsState()
     val importingVideoState by viewModel.importingVideoState.collectAsState()
     val imageImportCompleted by viewModel.imageImportCompleted.collectAsState()
@@ -926,6 +923,21 @@ fun BulletNotesScreen(
         viewModel.clearStarReviewUndoEvent(event.eventId)
     }
 
+    // 删除笔记移入回收站后的极简可撤销轻提示
+    LaunchedEffect(trashUndoEvent?.eventId) {
+        val event = trashUndoEvent ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        val result = snackbarHostState.showSnackbar(
+            message = "已移入回收站",
+            actionLabel = "撤销",
+            duration = SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.restoreFromTrash(event.noteId)
+        }
+        viewModel.clearTrashUndoEvent(event.eventId)
+    }
+
     Scaffold(
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
@@ -1266,33 +1278,17 @@ fun BulletNotesScreen(
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
-                                .onGloballyPositioned {
-                                    trashBounds = it.boundsInRoot()
-                                }
                                 .clip(CircleShape)
-                                .background(
-                                    if (hoveringTrash) {
-                                        MaterialTheme.colorScheme.background
-                                    } else {
-                                        Color.Transparent
-                                    }
-                                )
-                                .combinedClickable(
-                                    onClick = {
-                                        closeEditor()
-                                        showTrashDialog = true
-                                    },
-                                    onLongClick = {
-                                        closeEditor()
-                                        showSettingsDialog = true
-                                        viewModel.loadBackupFiles()
-                                    }
-                                ),
+                                .clickable {
+                                    closeEditor()
+                                    showSettingsDialog = true
+                                    viewModel.loadBackupFiles()
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                Icons.Outlined.Delete,
-                                contentDescription = "回收站",
+                                Icons.Outlined.Settings,
+                                contentDescription = "设置",
                                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
                             )
                         }
@@ -1481,7 +1477,6 @@ fun BulletNotesScreen(
                                 },
                                 onDragStart = { downLocalY, wasExpanded ->
                                     if (!isSearchMode) {
-                                        hoveringTrash = false
                                         closeEditor()
 
                                         val info = listState.layoutInfo.visibleItemsInfo
@@ -1502,16 +1497,9 @@ fun BulletNotesScreen(
                                         }
                                     }
                                 },
-                                onDragDelta = dragDelta@{ delta, pointerRoot ->
-                                    hoveringTrash =
-                                        trashBounds?.contains(pointerRoot) == true
-
+                                onDragDelta = { delta, _ ->
                                     if (draggingNoteId == note.id) {
                                         draggingOffset += delta
-
-                                        if (hoveringTrash) {
-                                            return@dragDelta
-                                        }
 
                                         val current =
                                             displayNotes.indexOfFirst { it.id == note.id }
@@ -1557,14 +1545,8 @@ fun BulletNotesScreen(
                                         }
                                     }
                                 },
-                                onDragFinish = { pointerRoot ->
-                                    val deleteOnDrop =
-                                        pointerRoot != null &&
-                                            trashBounds?.contains(pointerRoot) == true
-
-                                    if (draggingNoteId == note.id && deleteOnDrop) {
-                                        viewModel.moveToTrash(note.id)
-                                    } else if (draggingNoteId == note.id && !isSearchMode) {
+                                onDragFinish = { _ ->
+                                    if (draggingNoteId == note.id && !isSearchMode) {
                                         val endIndex =
                                             displayNotes.indexOfFirst { it.id == note.id }
 
@@ -1594,7 +1576,6 @@ fun BulletNotesScreen(
                                         }
                                     }
 
-                                    hoveringTrash = false
                                     draggingNoteId = null
                                     draggingOffset = 0f
                                     dragAnchorTop = 0f
@@ -1670,6 +1651,10 @@ fun BulletNotesScreen(
                                 },
                                 onMediaHintMessage = { msg ->
                                     viewModel.showMessage(msg)
+                                },
+                                onDeleteNote = {
+                                    closeEditor()
+                                    viewModel.moveToTrash(note.id)
                                 }
                             )
                         }
@@ -1739,35 +1724,6 @@ fun BulletNotesScreen(
                 }
             }
         }
-    }
-
-    // 回收站弹窗
-    if (showTrashDialog) {
-        LaunchedEffect(Unit) {
-            viewModel.purgeExpiredTrash()
-        }
-        TrashBinDialog(
-            trashNotes = trashNotes,
-            trashedMedia = trashedMedia,
-            onDismiss = {
-                showTrashDialog = false
-            },
-            onRestore = { id ->
-                viewModel.restoreFromTrash(id)
-            },
-            onEmptyTrash = {
-                viewModel.emptyTrash()
-            },
-            onRestoreMedia = { itemId ->
-                viewModel.restoreTrashedMedia(itemId)
-            },
-            onDeleteMedia = { itemId ->
-                viewModel.permanentlyDeleteTrashedMedia(itemId)
-            },
-            onEmptyMediaTrash = {
-                viewModel.emptyTrashedMedia()
-            }
-        )
     }
 
     // 日期选择弹窗
@@ -1963,6 +1919,26 @@ fun BulletNotesScreen(
             },
             onSaveMemoryCurveConfig = { updated ->
                 viewModel.updateMemoryCurveConfig(updated)
+            },
+            trashNotes = trashNotes,
+            trashedMedia = trashedMedia,
+            onPurgeExpiredTrash = {
+                viewModel.purgeExpiredTrash()
+            },
+            onRestoreNote = { id ->
+                viewModel.restoreFromTrash(id)
+            },
+            onEmptyNoteTrash = {
+                viewModel.emptyTrash()
+            },
+            onRestoreMedia = { itemId ->
+                viewModel.restoreTrashedMedia(itemId)
+            },
+            onDeleteMediaPermanently = { itemId ->
+                viewModel.permanentlyDeleteTrashedMedia(itemId)
+            },
+            onEmptyMediaTrash = {
+                viewModel.emptyTrashedMedia()
             },
             onDismiss = {
                 showSettingsDialog = false
@@ -2307,7 +2283,8 @@ fun BulletNoteRow(
     onRequestPickImages: () -> Unit,
     onRequestPickVideo: () -> Unit,
     onCancelVideoImport: () -> Unit,
-    onMediaHintMessage: (String) -> Unit
+    onMediaHintMessage: (String) -> Unit,
+    onDeleteNote: () -> Unit
 ) {
     val context = LocalContext.current
     val focusRequester = remember { FocusRequester() }
@@ -2577,6 +2554,20 @@ fun BulletNoteRow(
 
         if (kotlin.math.abs(scrollAmount) > 1f) {
             listState.animateScrollBy(scrollAmount)
+        }
+    }
+
+    // 编辑态行内删除的两段式原位确认：首次点击切换为「确认删除」，3 秒无操作或继续编辑正文时自动复原。
+    var pendingDeleteConfirm by remember(note.id, isEditing) { mutableStateOf(false) }
+    LaunchedEffect(pendingDeleteConfirm) {
+        if (pendingDeleteConfirm) {
+            delay(3000L)
+            pendingDeleteConfirm = false
+        }
+    }
+    LaunchedEffect(editValue) {
+        if (pendingDeleteConfirm) {
+            pendingDeleteConfirm = false
         }
     }
 
@@ -2924,167 +2915,58 @@ fun BulletNoteRow(
                             }
                         )
 
-                        // 图片九宫格与编辑工具栏放在 BasicTextField 外部，避免长按拖动图片触发
+                        // 图片九宫格与视频压缩进度放在 BasicTextField 外部，避免长按拖动图片触发
                         // BasicTextField 的长按选词与复制菜单；同时拦截空隙点击，避免误触外层退出编辑。
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusProperties { canFocus = false }
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = {}
-                                )
-                        ) {
-                            if (videoCompressionProgress != null) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                VideoCompressionProgressBanner(
-                                    progress = videoCompressionProgress,
-                                    onCancel = onCancelVideoImport
-                                )
-                            }
-
-                            if (editAttachments.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                EditableAttachmentGrid(
-                                    attachments = editAttachments,
-                                    onReorder = { reordered ->
-                                        if (reordered != editAttachments) {
-                                            editAttachments = reordered
-                                            onAttachmentsChange(reordered)
-                                        }
-                                    },
-                                    onRemove = { removeIdx ->
-                                        if (removeIdx in editAttachments.indices) {
-                                            val updated = editAttachments.toMutableList().apply {
-                                                removeAt(removeIdx)
-                                            }
-                                            editAttachments = updated
-                                            onAttachmentsChange(updated)
-                                        }
-                                    },
-                                    onPreview = { previewIdx ->
-                                        onGalleryClick(editAttachments, previewIdx)
-                                    },
-                                    onDragStart = {
-                                        if (!editValue.selection.collapsed) {
-                                            editValue = editValue.copy(
-                                                selection = TextRange(editValue.selection.end)
-                                            )
-                                        }
-                                    }
-                                )
-                            }
-
-                            // 四个编辑工具栏图标（闹钟、图片、视频、收起）统一采用 24x24 极简线性矢量风格、
-                            // 20.dp 图形尺寸、1.75.dp 线宽与 44.dp 均匀点击热区，全部靠右对齐排布。
-                            val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
-                                it > System.currentTimeMillis()
-                            }
-                            val hasEditVideo = editAttachments.any { it.isVideo }
-                            val hasEditImages = editAttachments.any { !it.isVideo }
-                            val isCompressingThisNote = videoCompressionProgress != null
-                            val imageActionBlocked = isImportingImages || isCompressingThisNote || hasEditVideo
-                            val videoActionBlocked = isImportingImages || isAnyVideoImporting || hasEditImages || hasEditVideo
-                            val toolbarIconTint = MaterialTheme.colorScheme.onSurfaceVariant
-                            val toolbarMutedTint = hintMutedColor()
-                            Row(
+                        if (videoCompressionProgress != null || editAttachments.isNotEmpty()) {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(end = 2.dp),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .focusProperties { canFocus = false }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = {}
+                                    )
                             ) {
-                                if (allowAlarm) {
-                                    val alarmTint = if (activeAlarmMillis != null) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        toolbarIconTint
-                                    }
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f, fill = false)
-                                            .height(44.dp)
-                                            .widthIn(min = 44.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .focusProperties { canFocus = false }
-                                            .clickable(onClick = onAlarmClick)
-                                            .padding(horizontal = if (activeAlarmMillis != null) 10.dp else 0.dp),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AlarmClockIcon(
-                                            color = alarmTint,
-                                            strokeWidthDp = 1.75f,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        if (activeAlarmMillis != null) {
-                                            Spacer(modifier = Modifier.width(5.dp))
-                                            Text(
-                                                text = NoteAlarmScheduler.formatCompactAlarmTime(
-                                                    activeAlarmMillis,
-                                                    note.dateString
-                                                ),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = alarmTint,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-
-                                IconButton(
-                                    onClick = {
-                                        when {
-                                            isImportingImages || isCompressingThisNote -> Unit
-                                            hasEditVideo -> onMediaHintMessage("已有视频的笔记不能添加图片，请先删除视频")
-                                            else -> onRequestPickImages()
-                                        }
-                                    },
-                                    enabled = !isImportingImages && !isCompressingThisNote,
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .focusProperties { canFocus = false }
-                                ) {
-                                    InsertImageIcon(
-                                        color = if (imageActionBlocked) toolbarMutedTint else toolbarIconTint,
-                                        strokeWidthDp = 1.75f,
-                                        modifier = Modifier.size(20.dp)
+                                if (videoCompressionProgress != null) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    VideoCompressionProgressBanner(
+                                        progress = videoCompressionProgress,
+                                        onCancel = onCancelVideoImport
                                     )
                                 }
 
-                                IconButton(
-                                    onClick = {
-                                        when {
-                                            isImportingImages -> Unit
-                                            isAnyVideoImporting -> onMediaHintMessage("正在压缩视频，请稍候")
-                                            hasEditImages -> onMediaHintMessage("已有图片的笔记不能添加视频，请先删除图片")
-                                            hasEditVideo -> onMediaHintMessage("每条笔记最多只能附加一个视频")
-                                            else -> onRequestPickVideo()
+                                if (editAttachments.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    EditableAttachmentGrid(
+                                        attachments = editAttachments,
+                                        onReorder = { reordered ->
+                                            if (reordered != editAttachments) {
+                                                editAttachments = reordered
+                                                onAttachmentsChange(reordered)
+                                            }
+                                        },
+                                        onRemove = { removeIdx ->
+                                            if (removeIdx in editAttachments.indices) {
+                                                val updated = editAttachments.toMutableList().apply {
+                                                    removeAt(removeIdx)
+                                                }
+                                                editAttachments = updated
+                                                onAttachmentsChange(updated)
+                                            }
+                                        },
+                                        onPreview = { previewIdx ->
+                                            onGalleryClick(editAttachments, previewIdx)
+                                        },
+                                        onDragStart = {
+                                            if (!editValue.selection.collapsed) {
+                                                editValue = editValue.copy(
+                                                    selection = TextRange(editValue.selection.end)
+                                                )
+                                            }
                                         }
-                                    },
-                                    enabled = !isImportingImages,
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .focusProperties { canFocus = false }
-                                ) {
-                                    InsertVideoIcon(
-                                        color = if (videoActionBlocked) toolbarMutedTint else toolbarIconTint,
-                                        strokeWidthDp = 1.75f,
-                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
-
-                                EditorActionButton(
-                                    symbol = EditorActionSymbol.Collapse,
-                                    contentDescription = "收起编辑",
-                                    tint = toolbarIconTint,
-                                    onClick = {
-                                        finishHintCardEditing(restoreMainFocus = false)
-                                        onCloseEdit()
-                                    }
-                                )
                             }
                         }
                     }
@@ -3129,6 +3011,207 @@ fun BulletNoteRow(
                             fontSize = 12.sp,
                             color = mutedColor,
                             maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        // 编辑工具栏放在整行最外层 Column 下方，与正文区留出 10.dp 垂直呼吸缓冲；
+        // 左侧删除图标严格对齐左上角项目符号正下方（位于正文左边界之外），避免点击正文末行行首误触，
+        // 并采用两段式原位确认（点击一次切换为「确认删除」，再点即移入回收站）。
+        if (isEditing) {
+            val activeAlarmMillis = note.alarmTimeMillis?.takeIf {
+                it > System.currentTimeMillis()
+            }
+            val hasEditVideo = editAttachments.any { it.isVideo }
+            val hasEditImages = editAttachments.any { !it.isVideo }
+            val isCompressingThisNote = videoCompressionProgress != null
+            val imageActionBlocked = isImportingImages || isCompressingThisNote || hasEditVideo
+            val videoActionBlocked = isImportingImages || isAnyVideoImporting || hasEditImages || hasEditVideo
+            val toolbarIconTint = MaterialTheme.colorScheme.onSurfaceVariant
+            val toolbarMutedTint = hintMutedColor()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusProperties { canFocus = false }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!pendingDeleteConfirm) {
+                        Box(
+                            modifier = Modifier
+                                .width(32.dp)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .focusProperties { canFocus = false }
+                                .clickable { pendingDeleteConfirm = true }
+                                .semantics { contentDescription = "删除笔记" },
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Box(
+                                modifier = Modifier.width(28.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                DeleteTrashIcon(
+                                    color = if (isEInkTheme) toolbarIconTint else toolbarMutedTint,
+                                    strokeWidthDp = 1.75f,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (isEInkTheme) {
+                                        MaterialTheme.colorScheme.surface
+                                    } else {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+                                    }
+                                )
+                                .border(
+                                    width = if (isEInkTheme) 1.2.dp else 0.8.dp,
+                                    color = if (isEInkTheme) {
+                                        MaterialTheme.colorScheme.outline
+                                    } else {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                    },
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .focusProperties { canFocus = false }
+                                .clickable {
+                                    pendingDeleteConfirm = false
+                                    finishHintCardEditing(restoreMainFocus = false)
+                                    onDeleteNote()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "确认删除",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isEInkTheme) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                },
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (allowAlarm) {
+                            val alarmTint = if (activeAlarmMillis != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                toolbarIconTint
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .height(44.dp)
+                                    .widthIn(min = 44.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .focusProperties { canFocus = false }
+                                    .clickable(onClick = onAlarmClick)
+                                    .padding(horizontal = if (activeAlarmMillis != null) 10.dp else 0.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AlarmClockIcon(
+                                    color = alarmTint,
+                                    strokeWidthDp = 1.75f,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                if (activeAlarmMillis != null) {
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = NoteAlarmScheduler.formatCompactAlarmTime(
+                                            activeAlarmMillis,
+                                            note.dateString
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = alarmTint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                when {
+                                    isImportingImages || isCompressingThisNote -> Unit
+                                    hasEditVideo -> onMediaHintMessage("已有视频的笔记不能添加图片，请先删除视频")
+                                    else -> onRequestPickImages()
+                                }
+                            },
+                            enabled = !isImportingImages && !isCompressingThisNote,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .focusProperties { canFocus = false }
+                        ) {
+                            InsertImageIcon(
+                                color = if (imageActionBlocked) toolbarMutedTint else toolbarIconTint,
+                                strokeWidthDp = 1.75f,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                when {
+                                    isImportingImages -> Unit
+                                    isAnyVideoImporting -> onMediaHintMessage("正在压缩视频，请稍候")
+                                    hasEditImages -> onMediaHintMessage("已有图片的笔记不能添加视频，请先删除图片")
+                                    hasEditVideo -> onMediaHintMessage("每条笔记最多只能附加一个视频")
+                                    else -> onRequestPickVideo()
+                                }
+                            },
+                            enabled = !isImportingImages,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .focusProperties { canFocus = false }
+                        ) {
+                            InsertVideoIcon(
+                                color = if (videoActionBlocked) toolbarMutedTint else toolbarIconTint,
+                                strokeWidthDp = 1.75f,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        EditorActionButton(
+                            symbol = EditorActionSymbol.Collapse,
+                            contentDescription = "收起编辑",
+                            tint = toolbarIconTint,
+                            onClick = {
+                                finishHintCardEditing(restoreMainFocus = false)
+                                onCloseEdit()
+                            }
                         )
                     }
                 }
@@ -4395,6 +4478,60 @@ private fun InsertImageIcon(
             lineTo(19.6f * scale, 17.4f * scale)
         }
         drawPath(path = mountain, color = color, style = stroke)
+    }
+}
+
+/** 极简线性删除图标，统一采用 24x24 坐标系与编辑区其他矢量按钮保持风格一致。 */
+@Composable
+private fun DeleteTrashIcon(
+    color: Color,
+    strokeWidthDp: Float = 1.75f,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val scale = size.width / 24f
+        val sw = strokeWidthDp.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        // 顶盖横线
+        drawLine(
+            color = color,
+            start = Offset(4.5f * scale, 6.8f * scale),
+            end = Offset(19.5f * scale, 6.8f * scale),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
+        // 顶盖提手
+        val handle = Path().apply {
+            moveTo(9.2f * scale, 6.8f * scale)
+            lineTo(9.2f * scale, 4.6f * scale)
+            lineTo(14.8f * scale, 4.6f * scale)
+            lineTo(14.8f * scale, 6.8f * scale)
+        }
+        drawPath(path = handle, color = color, style = stroke)
+        // 桶身外框
+        val body = Path().apply {
+            moveTo(6.5f * scale, 6.8f * scale)
+            lineTo(7.4f * scale, 18.6f * scale)
+            lineTo(16.6f * scale, 18.6f * scale)
+            lineTo(17.5f * scale, 6.8f * scale)
+        }
+        drawPath(path = body, color = color, style = stroke)
+        // 桶身两条极简竖线
+        drawLine(
+            color = color,
+            start = Offset(10.3f * scale, 10.4f * scale),
+            end = Offset(10.6f * scale, 15.6f * scale),
+            strokeWidth = sw * 0.9f,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(13.7f * scale, 10.4f * scale),
+            end = Offset(13.4f * scale, 15.6f * scale),
+            strokeWidth = sw * 0.9f,
+            cap = StrokeCap.Round
+        )
     }
 }
 
