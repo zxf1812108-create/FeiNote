@@ -48,6 +48,7 @@ import java.time.YearMonth
 fun DatePickerHelper(
     initialDate: LocalDate,
     noteDates: Set<LocalDate>,
+    isChangingNoteDate: Boolean = false,
     onDatePicked: (LocalDate) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -227,14 +228,38 @@ fun DatePickerHelper(
                 }
 
                 Spacer(Modifier.height(4.dp))
-                TextButton(
-                    onClick = { displayedMonth = YearMonth.from(LocalDate.now()) },
-                    modifier = Modifier.align(Alignment.End)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "回到本月",
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    if (isChangingNoteDate) {
+                        TextButton(
+                            onClick = { onDatePicked(LocalDate.now()) }
+                        ) {
+                            Text(
+                                "今天",
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        TextButton(
+                            onClick = { onDatePicked(LocalDate.now().plusDays(1)) }
+                        ) {
+                            Text(
+                                "明天",
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { onDatePicked(LocalDate.now()) }
+                        ) {
+                            Text(
+                                "回到今天",
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
             }
         }

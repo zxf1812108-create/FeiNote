@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
@@ -88,7 +89,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
@@ -937,6 +937,33 @@ fun BulletNotesScreen(
         viewModel.clearTrashUndoEvent(event.eventId)
     }
 
+    // 分层拦截系统返回手势：编辑态 -> 退出编辑；展开态 -> 收起展开；搜索态 -> 退出搜索；非今日日期 -> 回到今天；今日空闲态交还系统退出。
+    BackHandler(
+        enabled = editingNoteId != null || expandedNoteId != null || isSearchMode || !isToday
+    ) {
+        when {
+            editingNoteId != null -> {
+                closeEditor()
+            }
+            expandedNoteId != null -> {
+                expandedNoteId = null
+            }
+            isSearchMode -> {
+                closeEditor()
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                isSearchMode = false
+                searchText = ""
+                searchFieldValue = TextFieldValue("")
+                viewModel.clearSearch()
+            }
+            !isToday -> {
+                pendingReorderPreDragIds = null
+                viewModel.returnToToday()
+            }
+        }
+    }
+
     Scaffold(
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
@@ -1208,10 +1235,12 @@ fun BulletNotesScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                 } else {
-                                    Icon(
-                                        Icons.Outlined.Search,
-                                        contentDescription = "搜索笔记",
-                                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha)
+                                    SearchGlassIcon(
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
+                                        strokeWidthDp = 1.65f,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .semantics { contentDescription = "搜索笔记" }
                                     )
                                 }
                             }
@@ -1270,6 +1299,26 @@ fun BulletNotesScreen(
                                     center = Offset(cx, size.height * 0.80f)
                                 )
                             }
+                        }
+                    }
+
+                    if (!isSearchMode && isBrowseMode) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .semantics { contentDescription = "浏览模式已开启，点击退出" }
+                                .clickable {
+                                    viewModel.setBrowseMode(false)
+                                    viewModel.showMessage("已退出浏览模式")
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            BrowseModeBookIcon(
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
+                                strokeWidthDp = 1.55f,
+                                modifier = Modifier.size(19.dp)
+                            )
                         }
                     }
 
@@ -1376,14 +1425,31 @@ fun BulletNotesScreen(
                             if (isSearchMode && (index == 0 || displayNotes[index - 1].dateString != note.dateString)) {
                                 val resultDate = runCatching { LocalDate.parse(note.dateString) }.getOrNull()
                                 if (resultDate != null) {
-                                    Text(
-                                        text = resultDate.format(viewModel.displayDateFormatter) +
-                                            " " + "一二三四五六日"[resultDate.dayOfWeek.value - 1],
-                                        modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 6.dp, bottom = 2.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                closeEditor()
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                isSearchMode = false
+                                                searchText = ""
+                                                searchFieldValue = TextFieldValue("")
+                                                viewModel.clearSearch()
+                                                pendingReorderPreDragIds = null
+                                                viewModel.selectDate(resultDate)
+                                            }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = resultDate.format(viewModel.displayDateFormatter) +
+                                                " " + "一二三四五六日"[resultDate.dayOfWeek.value - 1],
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
 
@@ -1732,6 +1798,7 @@ fun BulletNotesScreen(
             initialDate = noteToChangeDate?.dateString
                 ?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: selectedDate,
             noteDates = noteDates,
+            isChangingNoteDate = (noteToChangeDate != null),
             onDatePicked = { pickedDate ->
                 val note = noteToChangeDate
 
@@ -4588,6 +4655,73 @@ private fun SettingsGearIcon(
             radius = 2.85f * scale,
             center = Offset(cx, cy),
             style = stroke
+        )
+    }
+}
+
+/** 极简线性搜索放大镜图标，与标题栏右侧齿轮图标采用相同 24x24 坐标系、20dp 尺寸和 1.65dp 线宽。 */
+@Composable
+private fun SearchGlassIcon(
+    color: Color,
+    strokeWidthDp: Float = 1.65f,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val scale = size.width / 24f
+        val sw = strokeWidthDp.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val cx = 10.4f * scale
+        val cy = 10.4f * scale
+        val radius = 6.5f * scale
+
+        drawCircle(
+            color = color,
+            radius = radius,
+            center = Offset(cx, cy),
+            style = stroke
+        )
+        drawLine(
+            color = color,
+            start = Offset(15.2f * scale, 15.2f * scale),
+            end = Offset(19.9f * scale, 19.9f * scale),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+/** 极简线性浏览模式小书本图标，仅在开启浏览模式时轻盈显示，点击即可退出浏览模式。 */
+@Composable
+private fun BrowseModeBookIcon(
+    color: Color,
+    strokeWidthDp: Float = 1.55f,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val scale = size.width / 24f
+        val sw = strokeWidthDp.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        val leftPage = Path().apply {
+            moveTo(12.0f * scale, 7.2f * scale)
+            quadraticTo(8.8f * scale, 5.8f * scale, 4.4f * scale, 6.4f * scale)
+            lineTo(4.4f * scale, 17.2f * scale)
+            quadraticTo(8.8f * scale, 16.6f * scale, 12.0f * scale, 18.2f * scale)
+        }
+        val rightPage = Path().apply {
+            moveTo(12.0f * scale, 7.2f * scale)
+            quadraticTo(15.2f * scale, 5.8f * scale, 19.6f * scale, 6.4f * scale)
+            lineTo(19.6f * scale, 17.2f * scale)
+            quadraticTo(15.2f * scale, 16.6f * scale, 12.0f * scale, 18.2f * scale)
+        }
+        drawPath(path = leftPage, color = color, style = stroke)
+        drawPath(path = rightPage, color = color, style = stroke)
+        drawLine(
+            color = color,
+            start = Offset(12.0f * scale, 7.2f * scale),
+            end = Offset(12.0f * scale, 18.2f * scale),
+            strokeWidth = sw * 0.9f,
+            cap = StrokeCap.Round
         )
     }
 }

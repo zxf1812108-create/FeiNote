@@ -2,6 +2,8 @@ package com.feiji.bulletnotes
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.compose.setContent
@@ -44,7 +46,14 @@ import java.time.LocalDate
 class MainActivity : FragmentActivity() {
     companion object {
         private const val KEY_CONFIG_CHANGE_RECREATE = "weather_config_change_recreate"
+        private const val EXTRA_SHARE_CONSUMED = "feiji_share_intent_consumed"
     }
+
+    private data class PendingSharePayload(
+        val text: String?,
+        val imageUris: List<Uri>,
+        val videoUri: Uri?
+    )
 
     private val viewModel: NoteViewModel by viewModels()
     private var weatherOpenEventId by mutableIntStateOf(0)
@@ -52,6 +61,7 @@ class MainActivity : FragmentActivity() {
     private var isAppLocked by mutableStateOf(false)
     private var lockErrorMessage by mutableStateOf<String?>(null)
     private var suppressAutoUnlockPromptOnce = false
+    private var pendingSharePayload: PendingSharePayload? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,6 +84,7 @@ class MainActivity : FragmentActivity() {
         }
         MdxWebViewPool.scheduleIdleWarmUp(this)
         handleAlarmOpenIntent(intent)
+        handleShareIntent(intent)
         setContent {
             // Compose 专用函数必须在 Composable 上下文中先求值，再用于 rememberSaveable 初始化。
             val systemDarkTheme = isSystemInDarkTheme()
@@ -126,6 +137,7 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleAlarmOpenIntent(intent)
+        handleShareIntent(intent)
     }
 
     private fun handleAlarmOpenIntent(intent: Intent?) {
@@ -136,6 +148,93 @@ class MainActivity : FragmentActivity() {
             }
             intent.removeExtra(NoteAlarmScheduler.EXTRA_OPEN_DATE)
         }
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        val payload = extractSharePayload(intent) ?: return
+        pendingSharePayload = payload
+        consumePendingShareIfUnlocked()
+    }
+
+    private fun consumePendingShareIfUnlocked() {
+        if (isAppLocked) return
+        val payload = pendingSharePayload ?: return
+        pendingSharePayload = null
+        viewModel.importSharedContent(
+            text = payload.text,
+            imageUris = payload.imageUris,
+            videoUri = payload.videoUri
+        )
+    }
+
+    private fun extractSharePayload(intent: Intent?): PendingSharePayload? {
+        if (intent == null) return null
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
+        if (intent.getBooleanExtra(EXTRA_SHARE_CONSUMED, false)) return null
+        intent.putExtra(EXTRA_SHARE_CONSUMED, true)
+
+        val rawText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val rawSubject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim().orEmpty()
+        val mergedText = when {
+            rawSubject.isNotEmpty() && rawText.isNotEmpty() && !rawText.contains(rawSubject) ->
+                "$rawSubject\n$rawText"
+            rawText.isNotEmpty() -> rawText
+            rawSubject.isNotEmpty() -> rawSubject
+            else -> null
+        }
+
+        val streamUris = LinkedHashSet<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val singleUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (singleUri != null) streamUris.add(singleUri)
+        } else {
+            val multiUris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            multiUris?.forEach { if (it != null) streamUris.add(it) }
+        }
+        if (streamUris.isEmpty()) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { streamUris.add(it) }
+                }
+            }
+        }
+
+        val intentMime = intent.type?.lowercase().orEmpty()
+        val imageUris = ArrayList<Uri>()
+        var videoUri: Uri? = null
+        for (uri in streamUris) {
+            val resolvedMime = runCatching { contentResolver.getType(uri)?.lowercase() }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: intentMime
+            when {
+                resolvedMime.startsWith("video/") -> {
+                    if (videoUri == null) videoUri = uri
+                }
+                resolvedMime.startsWith("image/") -> {
+                    imageUris.add(uri)
+                }
+            }
+        }
+
+        if (mergedText.isNullOrBlank() && imageUris.isEmpty() && videoUri == null) return null
+        return PendingSharePayload(
+            text = mergedText,
+            imageUris = imageUris,
+            videoUri = videoUri
+        )
     }
 
     private fun requestBiometricUnlock() {
@@ -152,6 +251,7 @@ class MainActivity : FragmentActivity() {
                 suppressAutoUnlockPromptOnce = false
                 viewModel.triggerSilentWebDavBackup()
                 viewModel.onAppForegroundChanged(true)
+                consumePendingShareIfUnlocked()
             },
             onError = { errMsg ->
                 suppressAutoUnlockPromptOnce = true
@@ -183,6 +283,7 @@ class MainActivity : FragmentActivity() {
         lockErrorMessage = null
         viewModel.triggerSilentWebDavBackup()
         viewModel.onAppForegroundChanged(true)
+        consumePendingShareIfUnlocked()
     }
 
     override fun onPause() {
