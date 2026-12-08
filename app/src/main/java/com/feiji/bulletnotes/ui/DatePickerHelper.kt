@@ -52,6 +52,9 @@ fun DatePickerHelper(
     onDatePicked: (LocalDate) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val today = remember { LocalDate.now() }
+    val tomorrow = remember(today) { today.plusDays(1) }
+    val currentMonth = remember(today) { YearMonth.from(today) }
     var displayedMonth by remember(initialDate) { mutableStateOf(YearMonth.from(initialDate)) }
     var showYearPicker by remember { mutableStateOf(false) }
     var showMonthPicker by remember { mutableStateOf(false) }
@@ -165,7 +168,7 @@ fun DatePickerHelper(
                                 ) {
                                     if (date != null) {
                                         val isSelected = date == initialDate
-                                        val isToday = date == LocalDate.now()
+                                        val isToday = date == today
                                         Column(
                                             modifier = Modifier
                                                 .size(width = 40.dp, height = 46.dp)
@@ -228,35 +231,55 @@ fun DatePickerHelper(
                 }
 
                 Spacer(Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (isChangingNoteDate) {
-                        TextButton(
-                            onClick = { onDatePicked(LocalDate.now()) }
-                        ) {
-                            Text(
-                                "今天",
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                val enabledFooterColor = MaterialTheme.colorScheme.onSurface
+                val disabledFooterColor = MaterialTheme.colorScheme.onSurface.copy(
+                    alpha = if (isEInk) 0.38f else 0.30f
+                )
+                val canReturnCurrentMonth = displayedMonth != currentMonth
+                CappedFontScaleScope(maxScale = 1.15f) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isChangingNoteDate) {
+                            val canPickToday = initialDate != today
+                            val canPickTomorrow = initialDate != tomorrow
+                            TextButton(
+                                onClick = { onDatePicked(today) },
+                                enabled = canPickToday
+                            ) {
+                                Text(
+                                    text = "今天",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    color = if (canPickToday) enabledFooterColor else disabledFooterColor
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            TextButton(
+                                onClick = { onDatePicked(tomorrow) },
+                                enabled = canPickTomorrow
+                            ) {
+                                Text(
+                                    text = "明天",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    color = if (canPickTomorrow) enabledFooterColor else disabledFooterColor
+                                )
+                            }
                         }
+
+                        Spacer(Modifier.weight(1f))
+
                         TextButton(
-                            onClick = { onDatePicked(LocalDate.now().plusDays(1)) }
+                            onClick = { displayedMonth = currentMonth },
+                            enabled = canReturnCurrentMonth
                         ) {
                             Text(
-                                "明天",
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    } else {
-                        TextButton(
-                            onClick = { onDatePicked(LocalDate.now()) }
-                        ) {
-                            Text(
-                                "回到今天",
-                                color = MaterialTheme.colorScheme.onSurface
+                                text = "回到本月",
+                                maxLines = 1,
+                                softWrap = false,
+                                color = if (canReturnCurrentMonth) enabledFooterColor else disabledFooterColor
                             )
                         }
                     }

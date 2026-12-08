@@ -1499,6 +1499,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 if (latest.isDeleted) return@withLock
                 val now = System.currentTimeMillis()
                 val newDateStr = newDate.format(dateFormatter)
+                if (latest.dateString == newDateStr) return@withLock
                 val shiftedAlarm = NoteAlarmScheduler.retargetAlarmToDate(
                     latest.alarmTimeMillis,
                     newDate
