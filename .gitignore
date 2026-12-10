@@ -12,3 +12,6 @@ local.properties
 /.kotlin
 /.build-outputs
 .env
+*.jks
+*.keystore
+*.keystore.base64

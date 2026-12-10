@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="lan_group_cache"
+        path="lan_group_session/" />
+</paths>

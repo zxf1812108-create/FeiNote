@@ -6,6 +6,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -20,7 +22,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.feiji.bulletnotes.data.DailyWeatherManager
@@ -28,20 +34,25 @@ import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.delay
 
 /**
- * 主界面顶部工具栏空白区域的轻量级晨间天气槽位：
- * - 始终占据相同 weight(1f) 空间，显隐过程零布局偏移、零控件闪动；
+ * 主界面顶部工具栏右侧区域（晨间天气槽位 + 右端图标）：
+ * - 固定 minHeight = 40.dp，与设置图标等高，显隐过程零垂直抖动、零左侧日期偏移；
  * - 每天 00:00:00 ~ 07:59:59 每次打开 FeiNote 触发一次展示，8 秒后自动消失（跨越 08:00 立即消失）；
- * - 仅显示简短中文天气与全天气温范围纯文字（如“晴间多云 12~22°C”），无任何图标或装饰；
- * - 用户点击天气文字可提前关闭；
- * - 浏览模式与编辑模式共用同一顶部工具栏，行为完全一致。
+ * - 当空白区域放得下完整天气内容时，天气显示在空白处且右端设置图标保持可见；
+ * - 当天气内容较长（或大字号/窄屏下）空白处放不下时，临时覆盖右端设置图标以尽量完整展示，
+ *   待天气自动消失或用户点击关闭后立即恢复右端设置图标；
+ * - 用户点击天气文字可提前关闭；浏览模式与编辑模式行为一致。
  */
 @Composable
 fun ToolbarMorningWeatherSlot(
     openEventId: Int,
-    modifier: Modifier = Modifier
+    trailingIconsWidth: Dp,
+    modifier: Modifier = Modifier,
+    trailingIcons: @Composable () -> Unit
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val isEInkTheme = LocalIsEInkTheme.current
+    val textMeasurer = rememberTextMeasurer()
 
     var visibleWeather by remember { mutableStateOf<DailyWeatherManager.DailyWeather?>(null) }
     var displayToken by remember { mutableIntStateOf(0) }
@@ -110,34 +121,72 @@ fun ToolbarMorningWeatherSlot(
         }
     }
 
-    Box(
-        modifier = modifier.heightIn(min = 36.dp),
+    val weatherTextStyle = TextStyle(
+        fontSize = 13.sp,
+        lineHeight = 16.sp
+    )
+    val weatherColor = if (isEInkTheme) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    BoxWithConstraints(
+        modifier = modifier.heightIn(min = 40.dp),
         contentAlignment = Alignment.CenterEnd
     ) {
         val weather = visibleWeather
+        val weatherHorizontalPadding = 8.dp
+        val shouldCoverTrailingIcons = if (weather != null) {
+            val neededWidthPx = remember(weather.displayText, weatherTextStyle, density) {
+                textMeasurer.measure(
+                    text = weather.displayText,
+                    style = weatherTextStyle,
+                    maxLines = 1,
+                    softWrap = false
+                ).size.width + with(density) { (weatherHorizontalPadding * 2).toPx() }
+            }
+            val blankSpaceWidthPx = (constraints.maxWidth - with(density) { trailingIconsWidth.toPx() })
+                .coerceAtLeast(0f)
+            neededWidthPx > blankSpaceWidthPx
+        } else {
+            false
+        }
+
+        if (!shouldCoverTrailingIcons) {
+            trailingIcons()
+        }
+
         if (weather != null) {
             val noRipple = remember { MutableInteractionSource() }
-            Text(
-                text = weather.displayText,
-                fontSize = 13.sp,
-                lineHeight = 16.sp,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-                color = if (isEInkTheme) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+            Box(
                 modifier = Modifier
-                    .clickable(
-                        interactionSource = noRipple,
-                        indication = null
-                    ) {
-                        visibleWeather = null
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            )
+                    .fillMaxWidth()
+                    .padding(end = if (shouldCoverTrailingIcons) 0.dp else trailingIconsWidth),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Text(
+                    text = weather.displayText,
+                    style = weatherTextStyle,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    color = weatherColor,
+                    modifier = Modifier
+                        .clickable(
+                            interactionSource = noRipple,
+                            indication = null
+                        ) {
+                            visibleWeather = null
+                        }
+                        .padding(
+                            start = weatherHorizontalPadding,
+                            end = if (shouldCoverTrailingIcons) 4.dp else weatherHorizontalPadding,
+                            top = 4.dp,
+                            bottom = 4.dp
+                        )
+                )
+            }
         }
     }
 }

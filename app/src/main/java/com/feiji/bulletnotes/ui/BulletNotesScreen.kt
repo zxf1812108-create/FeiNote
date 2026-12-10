@@ -193,6 +193,7 @@ fun BulletNotesScreen(
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val today by viewModel.today.collectAsState()
     val selectedDate by viewModel.selectedDate.collectAsState()
     val isToday by viewModel.isToday.collectAsState()
     val notes by viewModel.notes.collectAsState()
@@ -1257,7 +1258,7 @@ fun BulletNotesScreen(
                             color = Color.Transparent
                         ) {
                             Text(
-                                text = selectedDate.format(viewModel.displayDateFormatter) +
+                                text = viewModel.formatToolbarDate(selectedDate, today) +
                                     " " + "一二三四五六日"[selectedDate.dayOfWeek.value - 1],
                                 modifier = Modifier.padding(vertical = 2.dp, horizontal = 4.dp),
                                 style = MaterialTheme.typography.titleMedium,
@@ -1265,14 +1266,90 @@ fun BulletNotesScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
+                        val trailingIconsWidth = 40.dp +
+                            (if (isBrowseMode) 36.dp else 0.dp) +
+                            (if (showWebDavAlert) 28.dp else 0.dp)
                         ToolbarMorningWeatherSlot(
                             openEventId = weatherOpenEventId,
+                            trailingIconsWidth = trailingIconsWidth,
                             modifier = Modifier.weight(1f)
-                        )
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                // 仅当开启 WebDAV 且 21:00 后仍未成功完成今日备份时，在设置图标旁显示感叹号提示。
+                                if (showWebDavAlert) {
+                                    val alertColor = MaterialTheme.colorScheme.onSurface
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                closeEditor()
+                                                viewModel.triggerSilentWebDavBackup()
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Canvas(modifier = Modifier.size(18.dp)) {
+                                            val cx = size.width / 2f
+                                            drawLine(
+                                                color = alertColor,
+                                                start = Offset(cx, size.height * 0.16f),
+                                                end = Offset(cx, size.height * 0.60f),
+                                                strokeWidth = size.width * 0.14f,
+                                                cap = StrokeCap.Round
+                                            )
+                                            drawCircle(
+                                                color = alertColor,
+                                                radius = size.width * 0.08f,
+                                                center = Offset(cx, size.height * 0.80f)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isBrowseMode) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .semantics { contentDescription = "浏览模式已开启，点击退出" }
+                                            .clickable {
+                                                viewModel.setBrowseMode(false)
+                                                viewModel.showMessage("已退出浏览模式")
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        BrowseModeBookIcon(
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
+                                            strokeWidthDp = 1.55f,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .semantics { contentDescription = "设置" }
+                                        .clickable {
+                                            closeEditor()
+                                            showSettingsDialog = true
+                                            viewModel.loadBackupFiles()
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    SettingsGearIcon(
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
+                                        strokeWidthDp = 1.65f,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
 
-                    // 仅当开启 WebDAV 且 21:00 后仍未成功完成今日备份时，在垃圾箱旁显示感叹号提示。
-                    if (showWebDavAlert) {
+                    // 搜索模式下保留 WebDAV 异常提醒入口
+                    if (isSearchMode && showWebDavAlert) {
                         val alertColor = MaterialTheme.colorScheme.onSurface
                         Box(
                             modifier = Modifier
@@ -1299,47 +1376,6 @@ fun BulletNotesScreen(
                                     center = Offset(cx, size.height * 0.80f)
                                 )
                             }
-                        }
-                    }
-
-                    if (!isSearchMode && isBrowseMode) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .semantics { contentDescription = "浏览模式已开启，点击退出" }
-                                .clickable {
-                                    viewModel.setBrowseMode(false)
-                                    viewModel.showMessage("已退出浏览模式")
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            BrowseModeBookIcon(
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
-                                strokeWidthDp = 1.55f,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-
-                    if (!isSearchMode) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .semantics { contentDescription = "设置" }
-                                .clickable {
-                                    closeEditor()
-                                    showSettingsDialog = true
-                                    viewModel.loadBackupFiles()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            SettingsGearIcon(
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
-                                strokeWidthDp = 1.65f,
-                                modifier = Modifier.size(20.dp)
-                            )
                         }
                     }
                 }

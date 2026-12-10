@@ -86,6 +86,16 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
 
     val dateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.CHINA)
     val displayDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yy-MM-dd", Locale.CHINA)
+    val sameYearDisplayDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd", Locale.CHINA)
+
+    /** 顶栏日期格式化：当年省略年份（MM-dd），跨年自动补回年份（yy-MM-dd）。 */
+    fun formatToolbarDate(date: LocalDate, referenceToday: LocalDate = _today.value): String {
+        return if (date.year == referenceToday.year) {
+            date.format(sameYearDisplayDateFormatter)
+        } else {
+            date.format(displayDateFormatter)
+        }
+    }
 
     // 今天日期
     private val _today = MutableStateFlow(LocalDate.now())
