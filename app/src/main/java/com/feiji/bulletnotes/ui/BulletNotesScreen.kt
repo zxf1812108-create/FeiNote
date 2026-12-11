@@ -2473,12 +2473,27 @@ fun BulletNoteRow(
         palette = noteFormatPalette
     )
 
-    // 当 ViewModel 完成选图或视频落库后，同步到当前编辑态附件列表。
+    val editorHistory = remember(note.id, isEditing) {
+        NoteEditorHistory(
+            EditorHistorySnapshot(
+                text = editValue.text,
+                selection = editValue.selection,
+                attachments = editAttachments
+            )
+        )
+    }
+
+    // 当 ViewModel 完成选图或视频落库后，同步到当前编辑态附件列表并记入撤销历史。
     LaunchedEffect(isEditing, imageImportEvent?.eventId) {
         val event = imageImportEvent ?: return@LaunchedEffect
         if (isEditing && event.noteId == note.id) {
             if (event.updatedAttachments != editAttachments) {
                 editAttachments = event.updatedAttachments
+                editorHistory.recordAttachmentChange(
+                    text = editValue.text,
+                    selection = editValue.selection,
+                    attachments = event.updatedAttachments
+                )
             }
             onImageImportEventConsumed(event.eventId)
             runCatching { focusRequester.requestFocus() }
@@ -2672,6 +2687,41 @@ fun BulletNoteRow(
         if (pendingDeleteConfirm) {
             pendingDeleteConfirm = false
         }
+    }
+
+    val hasUncommittedComposing = editValue.composition != null &&
+        editValue.text != editorHistory.current.text
+    val canUndoEdit = editorHistory.canUndo || hasUncommittedComposing
+    val canRedoEdit = editorHistory.canRedo && !hasUncommittedComposing
+
+    fun applyHistorySnapshot(snapshot: EditorHistorySnapshot) {
+        pendingDeleteConfirm = false
+        val safeSelection = TextRange(
+            snapshot.selection.start.coerceIn(0, snapshot.text.length),
+            snapshot.selection.end.coerceIn(0, snapshot.text.length)
+        )
+        editValue = TextFieldValue(
+            text = snapshot.text,
+            selection = safeSelection,
+            composition = null
+        )
+        editAttachments = snapshot.attachments
+        lastCheckedEditText = snapshot.text
+        onContentAndAttachmentsChange(snapshot.text, snapshot.attachments)
+    }
+
+    fun performUndoEdit() {
+        val restored = if (hasUncommittedComposing) {
+            editorHistory.current
+        } else {
+            editorHistory.undo()
+        } ?: return
+        applyHistorySnapshot(restored)
+    }
+
+    fun performRedoEdit() {
+        val restored = editorHistory.redo() ?: return
+        applyHistorySnapshot(restored)
     }
 
     Column(
@@ -2968,6 +3018,19 @@ fun BulletNoteRow(
                                 if (textChanged) {
                                     onContentChange(newValue.text)
                                 }
+
+                                // 跳过中文拼音等未上屏的组合过程，仅记录已确认上屏的文本变动。
+                                if (newValue.composition == null) {
+                                    if (newValue.text != editorHistory.current.text) {
+                                        editorHistory.recordTextChange(
+                                            newText = newValue.text,
+                                            newSelection = newValue.selection,
+                                            currentAttachments = editAttachments
+                                        )
+                                    } else {
+                                        editorHistory.updateSelectionOnly(newValue.selection)
+                                    }
+                                }
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -3010,6 +3073,11 @@ fun BulletNoteRow(
                                             currentValue = editValue,
                                             onSelectionChange = { newSelection ->
                                                 editValue = editValue.copy(selection = newSelection)
+                                                if (editValue.composition == null &&
+                                                    editValue.text == editorHistory.current.text
+                                                ) {
+                                                    editorHistory.updateSelectionOnly(newSelection)
+                                                }
                                             }
                                         )
                                 ) {
@@ -3045,16 +3113,28 @@ fun BulletNoteRow(
                                         attachments = editAttachments,
                                         onReorder = { reordered ->
                                             if (reordered != editAttachments) {
+                                                pendingDeleteConfirm = false
                                                 editAttachments = reordered
+                                                editorHistory.recordAttachmentChange(
+                                                    text = editValue.text,
+                                                    selection = editValue.selection,
+                                                    attachments = reordered
+                                                )
                                                 onAttachmentsChange(reordered)
                                             }
                                         },
                                         onRemove = { removeIdx ->
                                             if (removeIdx in editAttachments.indices) {
+                                                pendingDeleteConfirm = false
                                                 val updated = editAttachments.toMutableList().apply {
                                                     removeAt(removeIdx)
                                                 }
                                                 editAttachments = updated
+                                                editorHistory.recordAttachmentChange(
+                                                    text = editValue.text,
+                                                    selection = editValue.selection,
+                                                    attachments = updated
+                                                )
                                                 onAttachmentsChange(updated)
                                             }
                                         },
@@ -3202,7 +3282,7 @@ fun BulletNoteRow(
                                     finishHintCardEditing(restoreMainFocus = false)
                                     onDeleteNote()
                                 }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -3232,15 +3312,16 @@ fun BulletNoteRow(
                             } else {
                                 toolbarIconTint
                             }
+                            val showAlarmTimeLabel = activeAlarmMillis != null && !pendingDeleteConfirm
                             Row(
                                 modifier = Modifier
                                     .weight(1f, fill = false)
                                     .height(44.dp)
-                                    .widthIn(min = 44.dp)
+                                    .widthIn(min = 36.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .focusProperties { canFocus = false }
                                     .clickable(onClick = onAlarmClick)
-                                    .padding(horizontal = if (activeAlarmMillis != null) 10.dp else 0.dp),
+                                    .padding(horizontal = if (showAlarmTimeLabel) 8.dp else 0.dp),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -3249,8 +3330,8 @@ fun BulletNoteRow(
                                     strokeWidthDp = 1.75f,
                                     modifier = Modifier.size(20.dp)
                                 )
-                                if (activeAlarmMillis != null) {
-                                    Spacer(modifier = Modifier.width(5.dp))
+                                if (showAlarmTimeLabel && activeAlarmMillis != null) {
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = NoteAlarmScheduler.formatCompactAlarmTime(
                                             activeAlarmMillis,
@@ -3275,7 +3356,8 @@ fun BulletNoteRow(
                             },
                             enabled = !isImportingImages && !isCompressingThisNote,
                             modifier = Modifier
-                                .size(44.dp)
+                                .width(38.dp)
+                                .height(44.dp)
                                 .focusProperties { canFocus = false }
                         ) {
                             InsertImageIcon(
@@ -3297,7 +3379,8 @@ fun BulletNoteRow(
                             },
                             enabled = !isImportingImages,
                             modifier = Modifier
-                                .size(44.dp)
+                                .width(38.dp)
+                                .height(44.dp)
                                 .focusProperties { canFocus = false }
                         ) {
                             InsertVideoIcon(
@@ -3308,9 +3391,28 @@ fun BulletNoteRow(
                         }
 
                         EditorActionButton(
+                            symbol = EditorActionSymbol.Undo,
+                            contentDescription = "撤销编辑",
+                            tint = toolbarIconTint,
+                            enabled = canUndoEdit,
+                            buttonWidth = 38.dp,
+                            onClick = { performUndoEdit() }
+                        )
+
+                        EditorActionButton(
+                            symbol = EditorActionSymbol.Redo,
+                            contentDescription = "恢复编辑",
+                            tint = toolbarIconTint,
+                            enabled = canRedoEdit,
+                            buttonWidth = 38.dp,
+                            onClick = { performRedoEdit() }
+                        )
+
+                        EditorActionButton(
                             symbol = EditorActionSymbol.Collapse,
                             contentDescription = "收起编辑",
                             tint = toolbarIconTint,
+                            buttonWidth = 38.dp,
                             onClick = {
                                 finishHintCardEditing(restoreMainFocus = false)
                                 onCloseEdit()
@@ -4452,8 +4554,164 @@ private fun DateNavChevron(
 }
 
 
+private data class EditorHistorySnapshot(
+    val text: String,
+    val selection: TextRange,
+    val attachments: List<NoteImageAttachment>
+)
+
+private enum class EditorEditGroupKind {
+    NONE,
+    INSERT,
+    DELETE,
+    BOUNDARY
+}
+
+/**
+ * 单次笔记编辑会话内的撤销/恢复历史栈：
+ * - 同时记录正文文本、光标选区与图片/视频附件列表；
+ * - 对连续同向短文本输入/退格在 700ms 内智能合并，遇到换行、粘贴、光标跳转、方向切换或附件变动自动切分新步骤。
+ */
+private class NoteEditorHistory(
+    initialSnapshot: EditorHistorySnapshot
+) {
+    private val undoStack = mutableStateListOf<EditorHistorySnapshot>()
+    private val redoStack = mutableStateListOf<EditorHistorySnapshot>()
+    private var currentSnapshot by mutableStateOf(initialSnapshot)
+    private var lastCommitTimeMs: Long = 0L
+    private var lastGroupKind: EditorEditGroupKind = EditorEditGroupKind.NONE
+
+    val current: EditorHistorySnapshot
+        get() = currentSnapshot
+
+    val canUndo: Boolean
+        get() = undoStack.isNotEmpty()
+
+    val canRedo: Boolean
+        get() = redoStack.isNotEmpty()
+
+    fun updateSelectionOnly(selection: TextRange) {
+        val safeSelection = TextRange(
+            selection.start.coerceIn(0, currentSnapshot.text.length),
+            selection.end.coerceIn(0, currentSnapshot.text.length)
+        )
+        if (safeSelection != currentSnapshot.selection) {
+            currentSnapshot = currentSnapshot.copy(selection = safeSelection)
+            // 用户主动移动光标或改变选区后，结束当前连续输入合并窗口。
+            lastGroupKind = EditorEditGroupKind.NONE
+        }
+    }
+
+    fun recordTextChange(
+        newText: String,
+        newSelection: TextRange,
+        currentAttachments: List<NoteImageAttachment>,
+        nowMs: Long = SystemClock.uptimeMillis()
+    ) {
+        val prev = currentSnapshot
+        if (newText == prev.text && currentAttachments == prev.attachments) {
+            updateSelectionOnly(newSelection)
+            return
+        }
+
+        val safeSelection = TextRange(
+            newSelection.start.coerceIn(0, newText.length),
+            newSelection.end.coerceIn(0, newText.length)
+        )
+        val next = EditorHistorySnapshot(
+            text = newText,
+            selection = safeSelection,
+            attachments = currentAttachments
+        )
+
+        val delta = newText.length - prev.text.length
+        val isSingleLineDelta = prev.text.count { it == '\n' } == newText.count { it == '\n' }
+        val isContiguousCursor = prev.selection.collapsed &&
+            safeSelection.collapsed &&
+            prev.selection.end + delta == safeSelection.end
+
+        val kind = when {
+            currentAttachments != prev.attachments -> EditorEditGroupKind.BOUNDARY
+            !isSingleLineDelta || !isContiguousCursor -> EditorEditGroupKind.BOUNDARY
+            delta in 1..8 -> EditorEditGroupKind.INSERT
+            delta in -8..-1 -> EditorEditGroupKind.DELETE
+            else -> EditorEditGroupKind.BOUNDARY
+        }
+
+        val shouldMerge = kind != EditorEditGroupKind.BOUNDARY &&
+            kind == lastGroupKind &&
+            undoStack.isNotEmpty() &&
+            (nowMs - lastCommitTimeMs) <= TEXT_MERGE_WINDOW_MS
+
+        if (!shouldMerge) {
+            pushUndo(prev)
+        }
+        redoStack.clear()
+        currentSnapshot = next
+        lastGroupKind = kind
+        lastCommitTimeMs = nowMs
+    }
+
+    fun recordAttachmentChange(
+        text: String,
+        selection: TextRange,
+        attachments: List<NoteImageAttachment>,
+        nowMs: Long = SystemClock.uptimeMillis()
+    ) {
+        val prev = currentSnapshot
+        if (text == prev.text && attachments == prev.attachments) return
+        val safeSelection = TextRange(
+            selection.start.coerceIn(0, text.length),
+            selection.end.coerceIn(0, text.length)
+        )
+        pushUndo(prev)
+        redoStack.clear()
+        currentSnapshot = EditorHistorySnapshot(
+            text = text,
+            selection = safeSelection,
+            attachments = attachments
+        )
+        lastGroupKind = EditorEditGroupKind.BOUNDARY
+        lastCommitTimeMs = nowMs
+    }
+
+    fun undo(): EditorHistorySnapshot? {
+        if (undoStack.isEmpty()) return null
+        val previous = undoStack.removeAt(undoStack.lastIndex)
+        redoStack.add(currentSnapshot)
+        currentSnapshot = previous
+        lastGroupKind = EditorEditGroupKind.NONE
+        lastCommitTimeMs = 0L
+        return previous
+    }
+
+    fun redo(): EditorHistorySnapshot? {
+        if (redoStack.isEmpty()) return null
+        val next = redoStack.removeAt(redoStack.lastIndex)
+        pushUndo(currentSnapshot)
+        currentSnapshot = next
+        lastGroupKind = EditorEditGroupKind.NONE
+        lastCommitTimeMs = 0L
+        return next
+    }
+
+    private fun pushUndo(snapshot: EditorHistorySnapshot) {
+        undoStack.add(snapshot)
+        while (undoStack.size > MAX_EDITOR_HISTORY_STEPS) {
+            undoStack.removeAt(0)
+        }
+    }
+
+    companion object {
+        private const val MAX_EDITOR_HISTORY_STEPS = 50
+        private const val TEXT_MERGE_WINDOW_MS = 700L
+    }
+}
+
 /** 图标按钮使用统一的 24x24 坐标系绘制，彻底避开字体字形基线差异。 */
 private enum class EditorActionSymbol {
+    Undo,
+    Redo,
     Collapse
 }
 
@@ -4463,6 +4721,7 @@ private fun EditorActionButton(
     contentDescription: String,
     tint: Color,
     enabled: Boolean = true,
+    buttonWidth: Dp = 44.dp,
     onClick: () -> Unit
 ) {
     val iconColor = if (enabled) {
@@ -4475,8 +4734,10 @@ private fun EditorActionButton(
         onClick = onClick,
         enabled = enabled,
         modifier = Modifier
-            .size(44.dp)
+            .width(buttonWidth)
+            .height(44.dp)
             .focusProperties { canFocus = false }
+            .semantics { this.contentDescription = contentDescription }
     ) {
         Canvas(modifier = Modifier.size(20.dp)) {
             val scale = size.width / 24f
@@ -4485,15 +4746,68 @@ private fun EditorActionButton(
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round
             )
-            val path = Path()
             when (symbol) {
+                EditorActionSymbol.Undo -> {
+                    val arrowHead = Path().apply {
+                        moveTo(8.6f * scale, 5.6f * scale)
+                        lineTo(4.8f * scale, 9.2f * scale)
+                        lineTo(8.6f * scale, 12.8f * scale)
+                    }
+                    val curvedShaft = Path().apply {
+                        moveTo(5.2f * scale, 9.2f * scale)
+                        lineTo(14.5f * scale, 9.2f * scale)
+                        arcTo(
+                            rect = Rect(
+                                left = 10.1f * scale,
+                                top = 9.2f * scale,
+                                right = 18.9f * scale,
+                                bottom = 18.0f * scale
+                            ),
+                            startAngleDegrees = -90f,
+                            sweepAngleDegrees = 180f,
+                            forceMoveTo = false
+                        )
+                        lineTo(9.8f * scale, 18.0f * scale)
+                    }
+                    drawPath(path = arrowHead, color = iconColor, style = stroke)
+                    drawPath(path = curvedShaft, color = iconColor, style = stroke)
+                }
+
+                EditorActionSymbol.Redo -> {
+                    val arrowHead = Path().apply {
+                        moveTo(15.4f * scale, 5.6f * scale)
+                        lineTo(19.2f * scale, 9.2f * scale)
+                        lineTo(15.4f * scale, 12.8f * scale)
+                    }
+                    val curvedShaft = Path().apply {
+                        moveTo(18.8f * scale, 9.2f * scale)
+                        lineTo(9.5f * scale, 9.2f * scale)
+                        arcTo(
+                            rect = Rect(
+                                left = 5.1f * scale,
+                                top = 9.2f * scale,
+                                right = 13.9f * scale,
+                                bottom = 18.0f * scale
+                            ),
+                            startAngleDegrees = -90f,
+                            sweepAngleDegrees = -180f,
+                            forceMoveTo = false
+                        )
+                        lineTo(14.2f * scale, 18.0f * scale)
+                    }
+                    drawPath(path = arrowHead, color = iconColor, style = stroke)
+                    drawPath(path = curvedShaft, color = iconColor, style = stroke)
+                }
+
                 EditorActionSymbol.Collapse -> {
-                    path.moveTo(6.0f * scale, 14.8f * scale)
-                    path.lineTo(12.0f * scale, 8.8f * scale)
-                    path.lineTo(18.0f * scale, 14.8f * scale)
+                    val path = Path().apply {
+                        moveTo(6.0f * scale, 14.8f * scale)
+                        lineTo(12.0f * scale, 8.8f * scale)
+                        lineTo(18.0f * scale, 14.8f * scale)
+                    }
+                    drawPath(path = path, color = iconColor, style = stroke)
                 }
             }
-            drawPath(path = path, color = iconColor, style = stroke)
         }
     }
 }
