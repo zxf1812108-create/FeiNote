@@ -20,6 +20,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -266,6 +268,13 @@ fun FeiJiTheme(
         Density(density = baseDensity.density, fontScale = fontScale.scale)
     }
     val currentRipple = LocalRippleConfiguration.current
+    val currentViewConfiguration = LocalViewConfiguration.current
+    val unifiedViewConfiguration = remember(currentViewConfiguration) {
+        UnifiedLongPressViewConfiguration(
+            delegate = currentViewConfiguration,
+            longPressTimeoutMillis = APP_LONG_PRESS_TIMEOUT_MS
+        )
+    }
     CompositionLocalProvider(
         LocalBaseDensity provides baseDensity,
         LocalDensity provides scaledDensity,
@@ -273,11 +282,20 @@ fun FeiJiTheme(
         LocalThemeMode provides themeMode,
         LocalIsDarkTheme provides isDark,
         LocalIsEInkTheme provides isEInk,
-        LocalRippleConfiguration provides if (isEInk) null else currentRipple
+        LocalRippleConfiguration provides if (isEInk) null else currentRipple,
+        LocalViewConfiguration provides unifiedViewConfiguration
     ) {
         MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
     }
 }
+
+/** 全应用统一长按触发时长（毫秒），作为所有长按手势、长按拖拽与长按选词的单一真相源。 */
+const val APP_LONG_PRESS_TIMEOUT_MS = 380L
+
+private class UnifiedLongPressViewConfiguration(
+    private val delegate: ViewConfiguration,
+    override val longPressTimeoutMillis: Long = APP_LONG_PRESS_TIMEOUT_MS
+) : ViewConfiguration by delegate
 
 /**
  * 规避 Compose 1.9.0 `Dialog` 内部 `remember(view, density)` + `LaunchedEffect(Unit)` 缺陷：

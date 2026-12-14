@@ -2198,8 +2198,6 @@ fun BulletNotesScreen(
     }
 }
 
-private const val NOTE_LONG_PRESS_TIMEOUT_MS = 350L
-
 private sealed class PreLongPressOutcome {
     data class Tapped(val position: Offset) : PreLongPressOutcome()
     data object Cancelled : PreLongPressOutcome()
@@ -2208,7 +2206,7 @@ private sealed class PreLongPressOutcome {
 /**
  * 统一的浏览态笔记手势状态机（方案 A）：
  * - 单击：即时回调 onTap（零双击等待延迟）；若已被子组件（如任务复选框）或滚动手势消费则自动让出；
- * - 按住约 350ms 后轻震动进入长按就绪态（onLongPressReadyChanged(true)）：
+ * - 按住达到全局统一长按时长（380ms）后轻震动进入长按就绪态（onLongPressReadyChanged(true)）：
  *   - 继续移动手指超过 touchSlop（且 canDrag=true）→ 切换为拖动排序 / 拖到回收站；
  *   - 原地松手（未移动）→ 回调 onLongPressEdit(downLocalOffset)，在长按位置精准落光标进入编辑。
  */
@@ -2234,6 +2232,7 @@ private fun Modifier.noteBrowseGestures(
 
     return this.pointerInput(key) {
         val touchSlop = viewConfiguration.touchSlop
+        val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = true)
             val downId = down.id
@@ -2243,7 +2242,7 @@ private fun Modifier.noteBrowseGestures(
             var dragStarted = false
 
             try {
-                val preLongPressResult = withTimeoutOrNull(NOTE_LONG_PRESS_TIMEOUT_MS) {
+                val preLongPressResult = withTimeoutOrNull(longPressTimeoutMs) {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val change = event.changes.firstOrNull { it.id == downId }

@@ -84,8 +84,6 @@ import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.ui.theme.LocalIsEInkTheme
 import kotlinx.coroutines.delay
 
-private const val ATTACHMENT_DRAG_LONG_PRESS_MS = 260L
-
 private sealed class TileGestureOutcome {
     data object Tapped : TileGestureOutcome()
     data object Cancelled : TileGestureOutcome()
@@ -268,6 +266,7 @@ fun EditableAttachmentGrid(
                                 .focusProperties { canFocus = false }
                                 .pointerInput(stableKey, stepPx, tileSizePx) {
                                     val touchSlop = viewConfiguration.touchSlop
+                                    val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = true)
                                         val downId = down.id
@@ -275,7 +274,7 @@ fun EditableAttachmentGrid(
                                         var dragActive = false
 
                                         try {
-                                            val outcome = withTimeoutOrNull(ATTACHMENT_DRAG_LONG_PRESS_MS) {
+                                            val outcome = withTimeoutOrNull(longPressTimeoutMs) {
                                                 while (true) {
                                                     val event = awaitPointerEvent(PointerEventPass.Main)
                                                     val change = event.changes.firstOrNull { it.id == downId }
