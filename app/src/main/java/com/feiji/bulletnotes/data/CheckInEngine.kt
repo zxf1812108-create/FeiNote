@@ -1,5 +1,11 @@
 package com.feiji.bulletnotes.data
 
+import android.content.Context
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.Locale
@@ -28,10 +34,28 @@ data class CheckInRecord(
 data class CheckInItemSummary(
     val displayName: String,
     val normalizedName: String,
+    val earliestDateString: String,
     val lastDateString: String,
     val recordCount: Int,
     val records: List<CheckInRecord>
 )
+
+/**
+ * 剥离指定打卡项目两侧 `&` 符号后的结果（含光标偏移重映射，供当前编辑框无抖动同步）。
+ */
+data class CheckInStripResult(
+    val newContent: String,
+    val removedPairCount: Int,
+    private val removedCharIndices: IntArray
+) {
+    fun mapOffset(oldOffset: Int): Int {
+        var shift = 0
+        for (idx in removedCharIndices) {
+            if (idx < oldOffset) shift++ else break
+        }
+        return (oldOffset - shift).coerceIn(0, newContent.length)
+    }
+}
 
 /**
  * 全库未删除笔记的打卡索引快照。
@@ -155,8 +179,15 @@ object CheckInEngine {
 
     fun normalizeItemName(name: String): String = name.trim().lowercase(Locale.ROOT)
 
-    /** 构建全库未删除笔记的打卡索引。 */
-    fun buildIndex(notes: List<NoteEntity>): CheckInIndex {
+    /**
+     * 构建全库未删除笔记的打卡索引：
+     * - 已在 customOrder 中的项目严格按自定义顺序排列；
+     * - 未在 customOrder 中的新建打卡项目自动追加到末尾（按首次出现日期升序、名称升序）。
+     */
+    fun buildIndex(
+        notes: List<NoteEntity>,
+        customOrder: List<String> = emptyList()
+    ): CheckInIndex {
         if (notes.isEmpty()) return CheckInIndex.EMPTY
 
         val buckets = LinkedHashMap<String, MutableList<CheckInRecord>>()
@@ -179,9 +210,11 @@ object CheckInEngine {
         for ((normalized, list) in buckets) {
             val sorted = list.sortedWith(recordComparator)
             val latest = sorted.first()
+            val earliest = sorted.last()
             val summary = CheckInItemSummary(
                 displayName = latest.displayName,
                 normalizedName = normalized,
+                earliestDateString = earliest.dateString,
                 lastDateString = latest.dateString,
                 recordCount = sorted.size,
                 records = sorted
@@ -190,14 +223,110 @@ object CheckInEngine {
             summaries.add(summary)
         }
 
+        val customOrderIndex = HashMap<String, Int>(customOrder.size)
+        customOrder.forEachIndexed { idx, rawName ->
+            val norm = normalizeItemName(rawName)
+            if (norm.isNotEmpty()) {
+                customOrderIndex.putIfAbsent(norm, idx)
+            }
+        }
+
         val ordered = summaries.sortedWith(
-            compareByDescending<CheckInItemSummary> { it.lastDateString }
-                .thenByDescending { it.recordCount }
+            compareBy<CheckInItemSummary> { customOrderIndex[it.normalizedName] ?: Int.MAX_VALUE }
+                .thenBy { it.earliestDateString }
                 .thenBy { it.displayName }
         )
         return CheckInIndex(
             byNormalizedName = summaryMap,
             orderedItems = ordered
+        )
+    }
+
+    /**
+     * 精准去掉正文中所有匹配目标打卡项目（忽略英文大小写）两端的 `&` 符号：
+     * - 如 `&玩手机&0.5h` → `玩手机0.5h`，保留项目名称与后续数值/单位；
+     * - 严格跳过围栏代码块、行内代码与 URL 参数，绝不误删其他内容。
+     */
+    fun stripItemMarkers(
+        content: String,
+        targetNormalizedName: String
+    ): CheckInStripResult {
+        val target = normalizeItemName(targetNormalizedName)
+        if (content.isEmpty() || target.isEmpty() || !content.contains(MARKER)) {
+            return CheckInStripResult(content, 0, IntArray(0))
+        }
+
+        val removedIndices = ArrayList<Int>()
+        var pairCount = 0
+        var inCodeFence = false
+        var fenceChar = '\u0000'
+        var fenceLen = 0
+
+        var lineStart = 0
+        val totalLen = content.length
+        while (lineStart <= totalLen) {
+            val nlIdx = content.indexOf('\n', lineStart)
+            val lineEnd = if (nlIdx < 0) totalLen else nlIdx
+            val line = content.substring(lineStart, lineEnd)
+
+            val fenceMatch = codeFenceRegex.matchEntire(line)
+            if (fenceMatch != null) {
+                val marker = fenceMatch.groupValues[1]
+                if (!inCodeFence) {
+                    inCodeFence = true
+                    fenceChar = marker[0]
+                    fenceLen = marker.length
+                } else if (marker[0] == fenceChar && marker.length >= fenceLen && line.trim().all { it == fenceChar }) {
+                    inCodeFence = false
+                }
+            } else if (!inCodeFence && line.contains(MARKER)) {
+                val ignoredRanges = computeIgnoredInlineRanges(line)
+                var i = 0
+                val len = line.length
+                while (i < len) {
+                    val skipTo = ignoredRangeEndAt(ignoredRanges, i)
+                    if (skipTo > i) {
+                        i = skipTo
+                        continue
+                    }
+                    if (line[i] == MARKER) {
+                        val close = findClosingMarkerInLine(line, i + 1, ignoredRanges)
+                        if (close > i + 1) {
+                            val rawName = line.substring(i + 1, close)
+                            if (isValidItemName(rawName)) {
+                                if (normalizeItemName(rawName) == target) {
+                                    removedIndices.add(lineStart + i)
+                                    removedIndices.add(lineStart + close)
+                                    pairCount++
+                                }
+                                i = close + 1
+                                continue
+                            }
+                        }
+                    }
+                    i++
+                }
+            }
+
+            if (nlIdx < 0) break
+            lineStart = nlIdx + 1
+        }
+
+        if (removedIndices.isEmpty()) {
+            return CheckInStripResult(content, 0, IntArray(0))
+        }
+
+        val removeSet = removedIndices.toHashSet()
+        val sb = StringBuilder(totalLen - removedIndices.size)
+        for (idx in 0 until totalLen) {
+            if (idx !in removeSet) {
+                sb.append(content[idx])
+            }
+        }
+        return CheckInStripResult(
+            newContent = sb.toString(),
+            removedPairCount = pairCount,
+            removedCharIndices = removedIndices.toIntArray()
         )
     }
 
@@ -723,5 +852,145 @@ object CheckInEngine {
             pos++
         }
         return -1
+    }
+}
+
+/**
+ * 打卡项目自定义排序持久化与多端同步状态中心：
+ * - 保存用户调整后的打卡项目顺序（normalizedName 列表）及 LWW 时间戳；
+ * - 纳入本地备份 JSON、坚果云 WebDAV 与同 Wi-Fi 自动同步；
+ * - 暴露响应式 StateFlow，排序变更、恢复或远端合并后立即刷新候选列表顺序。
+ */
+object CheckInOrderPreferences {
+    private const val PREFS_NAME = "feiji_checkin_prefs"
+    private const val KEY_ORDER_JSON = "checkin_item_order_json"
+    private const val KEY_UPDATED_AT = "checkin_item_order_updated_at"
+    private const val MAX_ORDER_ITEMS = 300
+
+    private val gson = Gson()
+    private val listType = object : TypeToken<List<String>>() {}.type
+    private val lock = Any()
+    @Volatile
+    private var initialized = false
+    private val _orderFlow = MutableStateFlow<List<String>>(emptyList())
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun sanitizeOrderList(raw: List<String>?): List<String> {
+        if (raw.isNullOrEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        for (entry in raw) {
+            @Suppress("USELESS_ELVIS")
+            val norm = CheckInEngine.normalizeItemName(entry ?: "")
+            if (norm.isNotEmpty() && norm.length <= CheckInEngine.MAX_ITEM_NAME_LENGTH) {
+                seen.add(norm)
+                if (seen.size >= MAX_ORDER_ITEMS) break
+            }
+        }
+        return seen.toList()
+    }
+
+    private fun ensureLoadedLocked(context: Context): List<String> {
+        if (!initialized) {
+            val json = prefs(context).getString(KEY_ORDER_JSON, null)
+            val parsed = if (json.isNullOrBlank()) {
+                emptyList()
+            } else {
+                runCatching { gson.fromJson<List<String>>(json, listType) }.getOrNull().orEmpty()
+            }
+            val clean = sanitizeOrderList(parsed)
+            _orderFlow.value = clean
+            initialized = true
+        }
+        return _orderFlow.value
+    }
+
+    fun observeOrder(context: Context): StateFlow<List<String>> {
+        synchronized(lock) {
+            ensureLoadedLocked(context)
+        }
+        return _orderFlow.asStateFlow()
+    }
+
+    fun load(context: Context): List<String> = synchronized(lock) {
+        ensureLoadedLocked(context)
+    }
+
+    fun getUpdatedAt(context: Context): Long = synchronized(lock) {
+        prefs(context).getLong(KEY_UPDATED_AT, 0L)
+    }
+
+    fun saveLocalOrder(
+        context: Context,
+        orderedNormalizedNames: List<String>,
+        now: Long = System.currentTimeMillis()
+    ): List<String> = synchronized(lock) {
+        val clean = sanitizeOrderList(orderedNormalizedNames)
+        val prevAt = prefs(context).getLong(KEY_UPDATED_AT, 0L)
+        val nextAt = maxOf(now, prevAt + 1L)
+        prefs(context).edit()
+            .putString(KEY_ORDER_JSON, gson.toJson(clean))
+            .putLong(KEY_UPDATED_AT, nextAt)
+            .commit()
+        _orderFlow.value = clean
+        initialized = true
+        clean
+    }
+
+    fun removeItemFromOrder(
+        context: Context,
+        normalizedName: String,
+        now: Long = System.currentTimeMillis()
+    ) = synchronized(lock) {
+        val target = CheckInEngine.normalizeItemName(normalizedName)
+        if (target.isEmpty()) return@synchronized
+        val current = ensureLoadedLocked(context)
+        if (target !in current) return@synchronized
+        val updated = current.filter { it != target }
+        val prevAt = prefs(context).getLong(KEY_UPDATED_AT, 0L)
+        val nextAt = maxOf(now, prevAt + 1L)
+        prefs(context).edit()
+            .putString(KEY_ORDER_JSON, gson.toJson(updated))
+            .putLong(KEY_UPDATED_AT, nextAt)
+            .commit()
+        _orderFlow.value = updated
+        initialized = true
+    }
+
+    /** 远端同步（WebDAV / 同 Wi-Fi）LWW 合并：仅当远端时间戳严格更新时覆盖本地顺序。 */
+    fun applySyncedOrder(
+        context: Context,
+        remoteOrder: List<String>,
+        remoteUpdatedAt: Long
+    ): Boolean = synchronized(lock) {
+        if (remoteUpdatedAt <= 0L) return false
+        val localUpdatedAt = prefs(context).getLong(KEY_UPDATED_AT, 0L)
+        if (remoteUpdatedAt <= localUpdatedAt) return false
+        val clean = sanitizeOrderList(remoteOrder)
+        val current = ensureLoadedLocked(context)
+        prefs(context).edit()
+            .putString(KEY_ORDER_JSON, gson.toJson(clean))
+            .putLong(KEY_UPDATED_AT, remoteUpdatedAt)
+            .commit()
+        _orderFlow.value = clean
+        initialized = true
+        clean != current
+    }
+
+    /** 本地/云端全量备份恢复：直接应用备份中保存的打卡项目顺序。 */
+    fun restoreFromBackup(
+        context: Context,
+        restoredOrder: List<String>,
+        restoredUpdatedAt: Long
+    ) = synchronized(lock) {
+        val clean = sanitizeOrderList(restoredOrder)
+        val effectiveAt = if (restoredUpdatedAt > 0L) restoredUpdatedAt else System.currentTimeMillis()
+        prefs(context).edit()
+            .putString(KEY_ORDER_JSON, gson.toJson(clean))
+            .putLong(KEY_UPDATED_AT, effectiveAt)
+            .commit()
+        _orderFlow.value = clean
+        initialized = true
     }
 }

@@ -94,7 +94,9 @@ object BackupManager {
         val webDavUsername: String? = null,
         val webDavPassword: String? = null,
         val backupEncryptionPassword: String? = null,
-        val wifiAutoSyncEnabled: Boolean? = null
+        val wifiAutoSyncEnabled: Boolean? = null,
+        val checkInOrder: List<String>? = null,
+        val checkInOrderUpdatedAt: Long? = null
     )
 
     private data class BackupPayload(
@@ -334,7 +336,9 @@ object BackupManager {
                 webDavPassword = if (hasEncryption) config.password else null,
                 // 永不将备份加密密码写入备份文件本身；恢复加密备份时直接复用用户输入的解密密码。
                 backupEncryptionPassword = null,
-                wifiAutoSyncEnabled = config.wifiAutoSyncEnabled
+                wifiAutoSyncEnabled = config.wifiAutoSyncEnabled,
+                checkInOrder = CheckInOrderPreferences.load(context),
+                checkInOrderUpdatedAt = CheckInOrderPreferences.getUpdatedAt(context)
             )
         )
         return gson.toJson(payload)
@@ -1949,6 +1953,13 @@ object BackupManager {
                         wifiAutoSyncEnabled = (restoredSettings.wifiAutoSyncEnabled == true) && restoredEncPwd.isNotEmpty()
                     )
                 )
+                if (restoredSettings.checkInOrder != null) {
+                    CheckInOrderPreferences.restoreFromBackup(
+                        context = context,
+                        restoredOrder = restoredSettings.checkInOrder,
+                        restoredUpdatedAt = restoredSettings.checkInOrderUpdatedAt ?: System.currentTimeMillis()
+                    )
+                }
             }
 
             val prefix = if (isEncrypted) "已解密并恢复" else "已从备份恢复"

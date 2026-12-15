@@ -11,6 +11,7 @@ import com.feiji.bulletnotes.data.BackupManager
 import com.feiji.bulletnotes.data.BulletType
 import com.feiji.bulletnotes.data.CheckInEngine
 import com.feiji.bulletnotes.data.CheckInIndex
+import com.feiji.bulletnotes.data.CheckInOrderPreferences
 import com.feiji.bulletnotes.data.KeywordHintEngine
 import com.feiji.bulletnotes.data.KeywordHintIndex
 import com.feiji.bulletnotes.data.LanServerService
@@ -47,6 +48,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -409,10 +411,69 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         .map { candidates -> KeywordHintEngine.buildIndex(candidates) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), KeywordHintIndex.EMPTY)
 
-    // 打卡统计索引：仅监听包含成对 & 的未删除笔记，变更、恢复与同步后自动刷新。
-    val checkInIndex: StateFlow<CheckInIndex> = noteDao.getCheckInCandidateNotes()
-        .map { candidates -> CheckInEngine.buildIndex(candidates) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CheckInIndex.EMPTY)
+    // 打卡统计索引：仅监听包含成对 & 的未删除笔记并结合自定义排序，变更、恢复与同步后自动刷新。
+    val checkInIndex: StateFlow<CheckInIndex> = combine(
+        noteDao.getCheckInCandidateNotes(),
+        CheckInOrderPreferences.observeOrder(application)
+    ) { candidates, customOrder ->
+        CheckInEngine.buildIndex(candidates, customOrder)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CheckInIndex.EMPTY)
+
+    /**
+     * 保存用户拖拽整理的打卡项目顺序，并同步至本地备份、局域网与坚果云。
+     */
+    fun reorderCheckInItems(orderedNormalizedNames: List<String>) {
+        val app = getApplication<Application>()
+        CheckInOrderPreferences.saveLocalOrder(app, orderedNormalizedNames)
+        syncLocalBackupAfterSettingsChange(app)
+        notifyLocalDataChangedForSync()
+    }
+
+    /**
+     * 删除某个打卡项目：移除所有笔记（含回收站）中该打卡项目名称两侧的 `&` 符号，
+     * 保留项目文字及后面的数值与单位，并从自定义排序表中移除后同步备份。
+     */
+    fun deleteCheckInItem(normalizedName: String, displayName: String) {
+        val normalized = normalizedName.trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return
+        val previousWrite = latestContentWriteJob
+        latestContentWriteJob = viewModelScope.launch(Dispatchers.IO) {
+            previousWrite?.join()
+            val app = getApplication<Application>()
+            var updatedCount = 0
+            contentWriteMutex.withLock {
+                val now = System.currentTimeMillis()
+                val allNotes = noteDao.getAllNotesForBackup()
+                val changedNotes = mutableListOf<NoteEntity>()
+                for (note in allNotes) {
+                    if (!note.content.contains('&')) continue
+                    val strip = CheckInEngine.stripItemMarkers(note.content, normalized)
+                    if (strip.removedPairCount > 0 && strip.newContent != note.content) {
+                        changedNotes.add(
+                            note.copy(
+                                content = strip.newContent,
+                                updatedAt = maxOf(now, note.updatedAt + 1L)
+                            )
+                        )
+                    }
+                }
+                if (changedNotes.isNotEmpty()) {
+                    noteDao.updateNotes(changedNotes)
+                    updatedCount = changedNotes.size
+                    if (_searchResults.value.isNotEmpty()) {
+                        val changedById = changedNotes.associateBy { it.id }
+                        _searchResults.value = _searchResults.value.map { changedById[it.id] ?: it }
+                    }
+                }
+                CheckInOrderPreferences.removeItemFromOrder(app, normalized, now)
+            }
+            syncLocalBackupAfterSettingsChange(app)
+            notifyLocalDataChangedForSync()
+            if (updatedCount > 0) {
+                _userMessage.value = "已移除「$displayName」的打卡标记（共 $updatedCount 条笔记）"
+            }
+        }
+    }
 
     // 提示信息 / Toast 弹窗
     private val _userMessage = MutableStateFlow<String?>(null)

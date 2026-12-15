@@ -71,6 +71,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -112,6 +113,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1539,6 +1541,12 @@ fun BulletNotesScreen(
                                 listViewportBounds = listViewportBounds,
                                 keywordHintIndex = keywordHintIndex,
                                 checkInIndex = checkInIndex,
+                                onReorderCheckInItems = { orderedNames ->
+                                    viewModel.reorderCheckInItems(orderedNames)
+                                },
+                                onDeleteCheckInItem = { normalizedName, displayName ->
+                                    viewModel.deleteCheckInItem(normalizedName, displayName)
+                                },
                                 displayDateFormatter = viewModel.displayDateFormatter,
                                 onBulletClick = {
                                     if (editingNoteId != note.id) {
@@ -2366,6 +2374,8 @@ fun BulletNoteRow(
     listViewportBounds: Rect?,
     keywordHintIndex: KeywordHintIndex,
     checkInIndex: CheckInIndex = CheckInIndex.EMPTY,
+    onReorderCheckInItems: (List<String>) -> Unit = {},
+    onDeleteCheckInItem: (normalizedName: String, displayName: String) -> Unit = { _, _ -> },
     displayDateFormatter: DateTimeFormatter,
     modifier: Modifier = Modifier,
     onBulletClick: () -> Unit,
@@ -2635,6 +2645,16 @@ fun BulletNoteRow(
         CheckInEngine.filterCandidates(checkInIndex, effectiveQuery)
     }
 
+    val canManageCheckInItems = currentCheckInCandidateState != null &&
+        currentCheckInCandidateState.query.isEmpty() &&
+        visibleCheckInCandidates.isNotEmpty()
+    var isCheckInManageMode by remember(note.id, isEditing) { mutableStateOf(false) }
+    LaunchedEffect(canManageCheckInItems) {
+        if (!canManageCheckInItems) {
+            isCheckInManageMode = false
+        }
+    }
+
     val noteReferenceDate = remember(note.dateString) {
         runCatching { LocalDate.parse(note.dateString) }.getOrElse { LocalDate.now() }
     }
@@ -2661,7 +2681,8 @@ fun BulletNoteRow(
         expandedHintNoteId,
         editingHintNoteId,
         hasActiveCheckInCard,
-        activeCheckInStats
+        activeCheckInStats,
+        isCheckInManageMode
     ) {
         if (isEditing && (activeHintKeyword != null || hasActiveCheckInCard)) {
             withFrameNanos { }
@@ -3604,6 +3625,11 @@ fun BulletNoteRow(
             Spacer(modifier = Modifier.height(4.dp))
             CheckInCandidateCard(
                 candidates = visibleCheckInCandidates,
+                canManage = canManageCheckInItems,
+                isManageMode = isCheckInManageMode && canManageCheckInItems,
+                onToggleManageMode = { enabled ->
+                    isCheckInManageMode = enabled && canManageCheckInItems
+                },
                 onSelect = { selectedItem ->
                     val markerStart = currentCheckInCandidateState.markerStartOffset
                         .coerceIn(0, editValue.text.length)
@@ -3615,6 +3641,7 @@ fun BulletNoteRow(
                         editValue.text.substring(cursorEnd)
                     val updatedCursor = markerStart + insertion.length
                     pendingDeleteConfirm = false
+                    isCheckInManageMode = false
                     editValue = TextFieldValue(
                         text = updatedText,
                         selection = TextRange(updatedCursor),
@@ -3632,7 +3659,44 @@ fun BulletNoteRow(
                     activeCheckInStats = CheckInEngine.detectCursorState(updatedText, updatedCursor)
                         as? CheckInCursorState.AtClosedMarker
                 },
+                onReorder = { orderedNormalizedNames ->
+                    onReorderCheckInItems(orderedNormalizedNames)
+                },
+                onDelete = { targetItem ->
+                    val strip = CheckInEngine.stripItemMarkers(
+                        content = editValue.text,
+                        targetNormalizedName = targetItem.normalizedName
+                    )
+                    if (strip.removedPairCount > 0 && strip.newContent != editValue.text) {
+                        val newStart = strip.mapOffset(editValue.selection.start)
+                            .coerceIn(0, strip.newContent.length)
+                        val newEnd = strip.mapOffset(editValue.selection.end)
+                            .coerceIn(0, strip.newContent.length)
+                        val newSelection = TextRange(newStart, newEnd)
+                        val prevDismissed = dismissedCandidateMarkerOffset
+                        if (prevDismissed != null) {
+                            dismissedCandidateMarkerOffset = strip.mapOffset(prevDismissed)
+                                .coerceIn(0, strip.newContent.length)
+                        }
+                        editValue = TextFieldValue(
+                            text = strip.newContent,
+                            selection = newSelection,
+                            composition = null
+                        )
+                        lastCheckedEditText = strip.newContent
+                        editorHistory.recordTextChange(
+                            newText = strip.newContent,
+                            newSelection = newSelection,
+                            currentAttachments = editAttachments
+                        )
+                    }
+                    if (activeCheckInStats?.normalizedName == targetItem.normalizedName) {
+                        activeCheckInStats = null
+                    }
+                    onDeleteCheckInItem(targetItem.normalizedName, targetItem.displayName)
+                },
                 onDismiss = {
+                    isCheckInManageMode = false
                     dismissedCandidateMarkerOffset = currentCheckInCandidateState.markerStartOffset
                     checkInCandidateEnabled = false
                 }
@@ -3772,15 +3836,24 @@ private fun NoteBulletGlyph(
 
 /**
  * 编辑态输入 `&` 时内嵌展示的历史打卡项目候选卡片（不抢焦点、不收软键盘）。
+ * - 默认态：紧凑标签流，点选即补全 `&项目名&`；
+ * - 整理态：点击顶栏「整理」原地切换为单列管理列表，左侧 6 点手柄拖拽排序，右侧删除图标两段式原位「确认移除」。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CheckInCandidateCard(
     candidates: List<CheckInItemSummary>,
+    canManage: Boolean,
+    isManageMode: Boolean,
+    onToggleManageMode: (Boolean) -> Unit,
     onSelect: (CheckInItemSummary) -> Unit,
+    onReorder: (List<String>) -> Unit,
+    onDelete: (CheckInItemSummary) -> Unit,
     onDismiss: () -> Unit
 ) {
     val isEInk = LocalIsEInkTheme.current
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val headerMutedColor = if (isEInk) {
         MaterialTheme.colorScheme.onSurface
     } else {
@@ -3795,6 +3868,43 @@ private fun CheckInCandidateCard(
         MaterialTheme.colorScheme.outline
     } else {
         MaterialTheme.colorScheme.outlineVariant
+    }
+    val hairlineColor = if (isEInk) {
+        MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+    }
+    val dragHighlightBg = if (isEInk) {
+        MaterialTheme.colorScheme.surface
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+    }
+
+    val orderedItems = remember { mutableStateListOf<CheckInItemSummary>() }
+    var draggingKey by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableStateOf(0f) }
+    var pendingDeleteKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(candidates, draggingKey) {
+        if (draggingKey == null) {
+            orderedItems.clear()
+            orderedItems.addAll(candidates)
+        }
+    }
+
+    LaunchedEffect(isManageMode) {
+        if (!isManageMode) {
+            pendingDeleteKey = null
+            draggingKey = null
+            dragOffsetY = 0f
+        }
+    }
+
+    LaunchedEffect(pendingDeleteKey) {
+        if (pendingDeleteKey != null) {
+            delay(3000L)
+            pendingDeleteKey = null
+        }
     }
 
     Column(
@@ -3811,9 +3921,9 @@ private fun CheckInCandidateCard(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = {}
+                onClick = { pendingDeleteKey = null }
             )
-            .padding(top = 4.dp, bottom = 10.dp)
+            .padding(top = 4.dp, bottom = if (isManageMode) 6.dp else 10.dp)
     ) {
         Row(
             modifier = Modifier
@@ -3822,12 +3932,39 @@ private fun CheckInCandidateCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "打卡项目",
+                text = if (isManageMode) "整理打卡项目" else "打卡项目",
                 style = MaterialTheme.typography.labelMedium,
                 color = headerMutedColor,
                 modifier = Modifier.weight(1f),
                 maxLines = 1
             )
+            if (canManage) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .focusProperties { canFocus = false }
+                        .clickable {
+                            pendingDeleteKey = null
+                            onToggleManageMode(!isManageMode)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isManageMode) "完成" else "整理",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isManageMode) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isManageMode) {
+                            if (isEInk) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
+                        } else {
+                            headerMutedColor
+                        },
+                        maxLines = 1
+                    )
+                }
+                Spacer(modifier = Modifier.width(2.dp))
+            }
             Box(
                 modifier = Modifier
                     .size(28.dp)
@@ -3846,42 +3983,309 @@ private fun CheckInCandidateCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
+        if (!isManageMode) {
+            Spacer(modifier = Modifier.height(4.dp))
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 128.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp)
-        ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 128.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp)
             ) {
-                for (item in candidates) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(chipBg)
-                            .border(
-                                width = if (isEInk) 1.dp else 0.75.dp,
-                                color = chipBorderColor,
-                                shape = RoundedCornerShape(6.dp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (item in candidates) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(chipBg)
+                                .border(
+                                    width = if (isEInk) 1.dp else 0.75.dp,
+                                    color = chipBorderColor,
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                                .focusProperties { canFocus = false }
+                                .clickable { onSelect(item) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = item.displayName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            .focusProperties { canFocus = false }
-                            .clickable { onSelect(item) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = item.displayName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        }
                     }
                 }
+            }
+        } else {
+            Spacer(modifier = Modifier.height(2.dp))
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = hairlineColor,
+                modifier = Modifier.padding(horizontal = 10.dp)
+            )
+
+            val rowHeightDp = (40f * density.fontScale.coerceAtLeast(1f)).dp
+            val dividerHeightDp = 0.5.dp
+            val rowStepPx = with(density) { (rowHeightDp + dividerHeightDp).toPx() }
+            val manageScrollState = rememberScrollState()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 204.dp)
+                    .verticalScroll(manageScrollState, enabled = draggingKey == null)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                orderedItems.forEachIndexed { index, item ->
+                    key(item.normalizedName) {
+                        if (index > 0) {
+                            HorizontalDivider(
+                                thickness = dividerHeightDp,
+                                color = hairlineColor,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+
+                        val isDragging = draggingKey == item.normalizedName
+                        val isPendingDelete = pendingDeleteKey == item.normalizedName
+                        val canDragReorder = orderedItems.size > 1
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(rowHeightDp)
+                                .zIndex(if (isDragging) 10f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffsetY else 0f
+                                }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isDragging) dragHighlightBg else Color.Transparent)
+                                .then(
+                                    if (isDragging && isEInk) {
+                                        Modifier.border(
+                                            width = 1.dp,
+                                            color = MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(6.dp)
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // 左侧 6 点拖拽手柄
+                            Box(
+                                modifier = Modifier
+                                    .width(28.dp)
+                                    .fillMaxHeight()
+                                    .focusProperties { canFocus = false }
+                                    .then(
+                                        if (canDragReorder) {
+                                            Modifier.pointerInput(item.normalizedName, rowStepPx) {
+                                                detectDragGestures(
+                                                    onDragStart = {
+                                                        pendingDeleteKey = null
+                                                        draggingKey = item.normalizedName
+                                                        dragOffsetY = 0f
+                                                        haptic.performHapticFeedback(
+                                                            HapticFeedbackType.LongPress
+                                                        )
+                                                    },
+                                                    onDragEnd = {
+                                                        val finalOrder = orderedItems.map { it.normalizedName }
+                                                        draggingKey = null
+                                                        dragOffsetY = 0f
+                                                        onReorder(finalOrder)
+                                                    },
+                                                    onDragCancel = {
+                                                        val finalOrder = orderedItems.map { it.normalizedName }
+                                                        draggingKey = null
+                                                        dragOffsetY = 0f
+                                                        onReorder(finalOrder)
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        dragOffsetY += dragAmount.y
+                                                        var curIdx = orderedItems.indexOfFirst {
+                                                            it.normalizedName == item.normalizedName
+                                                        }
+                                                        if (curIdx < 0) return@detectDragGestures
+
+                                                        while (
+                                                            dragOffsetY > rowStepPx * 0.52f &&
+                                                            curIdx < orderedItems.lastIndex
+                                                        ) {
+                                                            val moved = orderedItems.removeAt(curIdx)
+                                                            orderedItems.add(curIdx + 1, moved)
+                                                            curIdx++
+                                                            dragOffsetY -= rowStepPx
+                                                            haptic.performHapticFeedback(
+                                                                HapticFeedbackType.TextHandleMove
+                                                            )
+                                                        }
+                                                        while (
+                                                            dragOffsetY < -rowStepPx * 0.52f &&
+                                                            curIdx > 0
+                                                        ) {
+                                                            val moved = orderedItems.removeAt(curIdx)
+                                                            orderedItems.add(curIdx - 1, moved)
+                                                            curIdx--
+                                                            dragOffsetY += rowStepPx
+                                                            haptic.performHapticFeedback(
+                                                                HapticFeedbackType.TextHandleMove
+                                                            )
+                                                        }
+
+                                                        val minY = if (curIdx == 0) 0f else -rowStepPx
+                                                        val maxY = if (curIdx == orderedItems.lastIndex) {
+                                                            0f
+                                                        } else {
+                                                            rowStepPx
+                                                        }
+                                                        dragOffsetY = dragOffsetY.coerceIn(minY, maxY)
+                                                    }
+                                                )
+                                            }
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .semantics { contentDescription = "拖动调整${item.displayName}排序" },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CheckInDragDotsIcon(
+                                    color = headerMutedColor.copy(
+                                        alpha = when {
+                                            !canDragReorder -> 0.28f
+                                            isEInk -> 0.9f
+                                            else -> 0.65f
+                                        }
+                                    )
+                                )
+                            }
+
+                            // 中间：项目名称 + 弱化记录次数
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .focusProperties { canFocus = false }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = {
+                                            if (pendingDeleteKey != null) {
+                                                pendingDeleteKey = null
+                                            }
+                                        }
+                                    )
+                                    .padding(end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = item.displayName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "${item.recordCount}次",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = headerMutedColor.copy(alpha = if (isEInk) 0.85f else 0.72f),
+                                    maxLines = 1
+                                )
+                            }
+
+                            // 右侧：极简删除图标 -> 两段式原位「确认移除」
+                            if (!isPendingDelete) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .focusProperties { canFocus = false }
+                                        .clickable { pendingDeleteKey = item.normalizedName }
+                                        .semantics { contentDescription = "删除打卡项目${item.displayName}" },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    DeleteTrashIcon(
+                                        color = if (isEInk) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            headerMutedColor
+                                        },
+                                        strokeWidthDp = 1.6f,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .heightIn(min = 28.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(
+                                            if (isEInk) {
+                                                MaterialTheme.colorScheme.surface
+                                            } else {
+                                                MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+                                            }
+                                        )
+                                        .border(
+                                            width = if (isEInk) 1.2.dp else 0.8.dp,
+                                            color = if (isEInk) {
+                                                MaterialTheme.colorScheme.outline
+                                            } else {
+                                                MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                            },
+                                            shape = RoundedCornerShape(6.dp)
+                                        )
+                                        .focusProperties { canFocus = false }
+                                        .clickable {
+                                            pendingDeleteKey = null
+                                            onDelete(item)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "确认移除",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isEInk) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckInDragDotsIcon(color: Color) {
+    Canvas(modifier = Modifier.size(width = 10.dp, height = 16.dp)) {
+        val r = 1.15.dp.toPx()
+        val cols = listOf(size.width * 0.28f, size.width * 0.72f)
+        val rows = listOf(size.height * 0.2f, size.height * 0.5f, size.height * 0.8f)
+        for (cy in rows) {
+            for (cx in cols) {
+                drawCircle(color = color, radius = r, center = Offset(cx, cy))
             }
         }
     }

@@ -20,7 +20,9 @@ object SyncMergeEngine {
         val remoteFolder: String = "",
         val username: String = "",
         val password: String = "",
-        val wifiAutoSyncEnabled: Boolean = false
+        val wifiAutoSyncEnabled: Boolean = false,
+        val checkInOrder: List<String>? = null,
+        val checkInOrderUpdatedAt: Long = 0L
     )
 
     data class MergeResult(
@@ -45,7 +47,9 @@ object SyncMergeEngine {
             remoteFolder = "",
             username = cfg.username,
             password = if (includeCredentials) cfg.password else "",
-            wifiAutoSyncEnabled = cfg.wifiAutoSyncEnabled
+            wifiAutoSyncEnabled = cfg.wifiAutoSyncEnabled,
+            checkInOrder = CheckInOrderPreferences.load(context),
+            checkInOrderUpdatedAt = CheckInOrderPreferences.getUpdatedAt(context)
         )
     }
 
@@ -103,7 +107,26 @@ object SyncMergeEngine {
     }
 
     fun sanitizeRemoteSettings(settings: SyncableSettings?): SyncableSettings? {
-        if (settings == null || settings.updatedAt <= 0L) return null
+        if (settings == null) return null
+        val hasWebDavSettings = settings.updatedAt > 0L
+        val hasCheckInOrder = settings.checkInOrderUpdatedAt > 0L
+        if (!hasWebDavSettings && !hasCheckInOrder) return null
+
+        val sanitizedCheckInOrder = if (hasCheckInOrder) {
+            CheckInOrderPreferences.sanitizeOrderList(settings.checkInOrder)
+        } else {
+            null
+        }
+        val safeCheckInUpdatedAt = if (hasCheckInOrder) settings.checkInOrderUpdatedAt else 0L
+
+        if (!hasWebDavSettings) {
+            return SyncableSettings(
+                updatedAt = 0L,
+                checkInOrder = sanitizedCheckInOrder,
+                checkInOrderUpdatedAt = safeCheckInUpdatedAt
+            )
+        }
+
         @Suppress("USELESS_ELVIS")
         val rawServerUrl = settings.serverUrl ?: WebDavBackupManager.DEFAULT_SERVER_URL
         @Suppress("USELESS_ELVIS")
@@ -117,20 +140,40 @@ object SyncMergeEngine {
             username.length > 256 ||
             password.length > 512
         ) {
-            return null
+            return if (hasCheckInOrder) {
+                SyncableSettings(
+                    updatedAt = 0L,
+                    checkInOrder = sanitizedCheckInOrder,
+                    checkInOrderUpdatedAt = safeCheckInUpdatedAt
+                )
+            } else {
+                null
+            }
         }
         val mergedUrl = WebDavBackupManager.mergeLegacyServerUrl(
             rawUrl = rawServerUrl,
             rawRemoteFolder = rawRemoteFolder
         )
-        if (mergedUrl.length > 768 || !WebDavBackupManager.isAllowedServerUrl(mergedUrl)) return null
+        if (mergedUrl.length > 768 || !WebDavBackupManager.isAllowedServerUrl(mergedUrl)) {
+            return if (hasCheckInOrder) {
+                SyncableSettings(
+                    updatedAt = 0L,
+                    checkInOrder = sanitizedCheckInOrder,
+                    checkInOrderUpdatedAt = safeCheckInUpdatedAt
+                )
+            } else {
+                null
+            }
+        }
         return SyncableSettings(
             updatedAt = settings.updatedAt,
             serverUrl = mergedUrl,
             remoteFolder = "",
             username = username,
             password = password,
-            wifiAutoSyncEnabled = settings.wifiAutoSyncEnabled
+            wifiAutoSyncEnabled = settings.wifiAutoSyncEnabled,
+            checkInOrder = sanitizedCheckInOrder,
+            checkInOrderUpdatedAt = safeCheckInUpdatedAt
         )
     }
 
@@ -355,21 +398,35 @@ object SyncMergeEngine {
         val changedNoteCount = toInsert.size + toUpdate.size + toDeleteIds.size
         val notesChanged = changedNoteCount > 0
 
-        // 8. 合并设置（取所有远端设置中 updatedAt 最新的，按 LWW 决定是否应用）
+        // 8. 合并设置（WebDAV/Wi-Fi 配置与打卡项目顺序各自独立按 LWW 时间戳合并）
         var settingsChanged = false
-        val newestRemoteSettings = remoteSettingsList
-            .mapNotNull { sanitizeRemoteSettings(it) }
+        val sanitizedRemoteSettings = remoteSettingsList.mapNotNull { sanitizeRemoteSettings(it) }
+        val newestRemoteWebDav = sanitizedRemoteSettings
+            .filter { it.updatedAt > 0L }
             .maxByOrNull { it.updatedAt }
-        if (newestRemoteSettings != null) {
+        if (newestRemoteWebDav != null) {
             settingsChanged = WebDavBackupManager.applySyncedSettings(
                 context = context,
-                serverUrl = newestRemoteSettings.serverUrl,
-                remoteFolder = newestRemoteSettings.remoteFolder,
-                username = newestRemoteSettings.username,
-                password = newestRemoteSettings.password,
-                wifiAutoSyncEnabled = newestRemoteSettings.wifiAutoSyncEnabled,
-                remoteUpdatedAt = newestRemoteSettings.updatedAt
+                serverUrl = newestRemoteWebDav.serverUrl,
+                remoteFolder = newestRemoteWebDav.remoteFolder,
+                username = newestRemoteWebDav.username,
+                password = newestRemoteWebDav.password,
+                wifiAutoSyncEnabled = newestRemoteWebDav.wifiAutoSyncEnabled,
+                remoteUpdatedAt = newestRemoteWebDav.updatedAt
             )
+        }
+        val newestRemoteCheckInOrder = sanitizedRemoteSettings
+            .filter { it.checkInOrderUpdatedAt > 0L && it.checkInOrder != null }
+            .maxByOrNull { it.checkInOrderUpdatedAt }
+        if (newestRemoteCheckInOrder != null) {
+            val checkInOrderChanged = CheckInOrderPreferences.applySyncedOrder(
+                context = context,
+                remoteOrder = newestRemoteCheckInOrder.checkInOrder.orEmpty(),
+                remoteUpdatedAt = newestRemoteCheckInOrder.checkInOrderUpdatedAt
+            )
+            if (checkInOrderChanged) {
+                settingsChanged = true
+            }
         }
 
         return MergeResult(
@@ -493,8 +550,13 @@ object SyncMergeEngine {
         for (t in sortedTombs) {
             md.update("T|${t.syncId}|${t.deletedAt}\n".toByteArray(Charsets.UTF_8))
         }
+        val checkInOrderPart = if (settings.checkInOrderUpdatedAt > 0L || !settings.checkInOrder.isNullOrEmpty()) {
+            "|C:${settings.checkInOrderUpdatedAt}:${settings.checkInOrder.orEmpty().joinToString(",")}"
+        } else {
+            ""
+        }
         val settingsLine = "S|${settings.updatedAt}|${settings.serverUrl}|${settings.remoteFolder}|" +
-            "${settings.username}|${settings.password}|${settings.wifiAutoSyncEnabled}\n"
+            "${settings.username}|${settings.password}|${settings.wifiAutoSyncEnabled}$checkInOrderPart\n"
         md.update(settingsLine.toByteArray(Charsets.UTF_8))
         return bytesToHex(md.digest()).take(16)
     }
