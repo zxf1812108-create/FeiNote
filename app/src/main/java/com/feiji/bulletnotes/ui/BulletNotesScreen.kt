@@ -71,7 +71,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -114,6 +114,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -149,6 +150,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -184,6 +186,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -3854,7 +3858,7 @@ private fun NoteBulletGlyph(
 /**
  * 编辑态输入 `&` 时内嵌展示的历史打卡项目候选卡片（不抢焦点、不收软键盘）。
  * - 默认态：紧凑标签流，点选即补全 `&项目名&`；
- * - 整理态：点击顶栏「整理」原地切换为单列管理列表，左侧 6 点手柄拖拽排序，右侧删除图标两段式原位「确认移除」。
+ * - 整理态：流式多列标签，左侧回收站点击触发顶栏原位确认删除，按住项目名称 380ms 即可跨行拖拽排序。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -3886,26 +3890,40 @@ private fun CheckInCandidateCard(
     } else {
         MaterialTheme.colorScheme.outlineVariant
     }
+    val manageChipBorderColor = if (isEInk) {
+        MaterialTheme.colorScheme.outline
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
+    }
     val hairlineColor = if (isEInk) {
         MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
     } else {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
     }
-    val dragHighlightBg = if (isEInk) {
-        MaterialTheme.colorScheme.surface
+    val dropIndicatorColor = if (isEInk) {
+        MaterialTheme.colorScheme.onSurface
     } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+        MaterialTheme.colorScheme.primary
     }
 
     val orderedItems = remember { mutableStateListOf<CheckInItemSummary>() }
+    val itemBounds = remember { mutableStateMapOf<String, Rect>() }
+    var flowContainerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var draggingKey by remember { mutableStateOf<String?>(null) }
-    var dragOffsetY by remember { mutableStateOf(0f) }
+    var dragChipTopLeft by remember { mutableStateOf(Offset.Zero) }
+    var dragPointerPos by remember { mutableStateOf(Offset.Zero) }
+    var dropTarget by remember { mutableStateOf<CheckInFlowDropTarget?>(null) }
     var pendingDeleteKey by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(candidates, draggingKey) {
         if (draggingKey == null) {
             orderedItems.clear()
             orderedItems.addAll(candidates)
+            val validKeys = candidates.map { it.normalizedName }.toSet()
+            itemBounds.keys.retainAll(validKeys)
+            if (pendingDeleteKey != null && pendingDeleteKey !in validKeys) {
+                pendingDeleteKey = null
+            }
         }
     }
 
@@ -3913,7 +3931,8 @@ private fun CheckInCandidateCard(
         if (!isManageMode) {
             pendingDeleteKey = null
             draggingKey = null
-            dragOffsetY = 0f
+            dropTarget = null
+            itemBounds.clear()
         }
     }
 
@@ -3921,6 +3940,14 @@ private fun CheckInCandidateCard(
         if (pendingDeleteKey != null) {
             delay(3000L)
             pendingDeleteKey = null
+        }
+    }
+
+    val pendingDeleteItem = remember(isManageMode, pendingDeleteKey, orderedItems.size) {
+        if (!isManageMode || pendingDeleteKey == null) {
+            null
+        } else {
+            orderedItems.firstOrNull { it.normalizedName == pendingDeleteKey }
         }
     }
 
@@ -3940,7 +3967,7 @@ private fun CheckInCandidateCard(
                 indication = null,
                 onClick = { pendingDeleteKey = null }
             )
-            .padding(top = 4.dp, bottom = if (isManageMode) 6.dp else 10.dp)
+            .padding(top = 4.dp, bottom = 10.dp)
     ) {
         Row(
             modifier = Modifier
@@ -3948,55 +3975,125 @@ private fun CheckInCandidateCard(
                 .padding(start = 10.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (isManageMode) "整理打卡项目" else "打卡项目",
-                style = MaterialTheme.typography.labelMedium,
-                color = headerMutedColor,
-                modifier = Modifier.weight(1f),
-                maxLines = 1
-            )
-            if (canManage) {
+            if (pendingDeleteItem != null) {
+                Text(
+                    text = "移除「${pendingDeleteItem.displayName}」(${pendingDeleteItem.recordCount}次)？",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isEInk) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
                         .heightIn(min = 28.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .focusProperties { canFocus = false }
+                        .clickable { pendingDeleteKey = null }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "取消",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = headerMutedColor,
+                        maxLines = 1
+                    )
+                }
+                Spacer(modifier = Modifier.width(2.dp))
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (isEInk) {
+                                MaterialTheme.colorScheme.surface
+                            } else {
+                                MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+                            }
+                        )
+                        .border(
+                            width = if (isEInk) 1.2.dp else 0.8.dp,
+                            color = if (isEInk) {
+                                MaterialTheme.colorScheme.outline
+                            } else {
+                                MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                            },
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                        .focusProperties { canFocus = false }
                         .clickable {
+                            val confirmed = pendingDeleteItem
                             pendingDeleteKey = null
-                            onToggleManageMode(!isManageMode)
+                            onDelete(confirmed)
                         }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (isManageMode) "完成" else "整理",
+                        text = "确认",
                         style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (isManageMode) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isManageMode) {
-                            if (isEInk) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isEInk) {
+                            MaterialTheme.colorScheme.onSurface
                         } else {
-                            headerMutedColor
+                            MaterialTheme.colorScheme.error
                         },
                         maxLines = 1
                     )
                 }
-                Spacer(modifier = Modifier.width(2.dp))
-            }
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .focusProperties { canFocus = false }
-                    .clickable(onClick = onDismiss)
-                    .semantics { contentDescription = "关闭打卡项目列表" },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = null,
-                    tint = headerMutedColor,
-                    modifier = Modifier.size(16.dp)
+            } else {
+                Text(
+                    text = "打卡项目",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = headerMutedColor,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1
                 )
+                if (canManage) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .focusProperties { canFocus = false }
+                            .clickable {
+                                pendingDeleteKey = null
+                                onToggleManageMode(!isManageMode)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isManageMode) "完成" else "整理",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isManageMode) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isManageMode) {
+                                if (isEInk) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
+                            } else {
+                                headerMutedColor
+                            },
+                            maxLines = 1
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(2.dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .focusProperties { canFocus = false }
+                        .clickable(onClick = onDismiss)
+                        .semantics { contentDescription = "关闭打卡项目列表" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        tint = headerMutedColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
 
@@ -4046,245 +4143,308 @@ private fun CheckInCandidateCard(
                 color = hairlineColor,
                 modifier = Modifier.padding(horizontal = 10.dp)
             )
+            Spacer(modifier = Modifier.height(6.dp))
 
-            val rowHeightDp = (40f * density.fontScale.coerceAtLeast(1f)).dp
-            val dividerHeightDp = 0.5.dp
-            val rowStepPx = with(density) { (rowHeightDp + dividerHeightDp).toPx() }
+            val manageGapDp = 9.dp
+            val manageGapPx = with(density) { manageGapDp.toPx() }
             val manageScrollState = rememberScrollState()
+            val canDragReorder = orderedItems.size > 1
+            val draggingFromIndex = remember(draggingKey, orderedItems.size) {
+                draggingKey?.let { dk -> orderedItems.indexOfFirst { it.normalizedName == dk } } ?: -1
+            }
+            val draggingItem = remember(draggingKey, orderedItems.size) {
+                draggingKey?.let { dk -> orderedItems.firstOrNull { it.normalizedName == dk } }
+            }
 
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 204.dp)
+                    .heightIn(max = 180.dp)
                     .verticalScroll(manageScrollState, enabled = draggingKey == null)
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
-                orderedItems.forEachIndexed { index, item ->
-                    key(item.normalizedName) {
-                        if (index > 0) {
-                            HorizontalDivider(
-                                thickness = dividerHeightDp,
-                                color = hairlineColor,
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            flowContainerCoords = coords
                         }
+                ) {
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(manageGapDp),
+                        verticalArrangement = Arrangement.spacedBy(manageGapDp)
+                    ) {
+                        for (item in orderedItems) {
+                            key(item.normalizedName) {
+                                val isDragging = draggingKey == item.normalizedName
+                                val isPendingDelete = pendingDeleteKey == item.normalizedName
+                                var nameBoxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
-                        val isDragging = draggingKey == item.normalizedName
-                        val isPendingDelete = pendingDeleteKey == item.normalizedName
-                        val canDragReorder = orderedItems.size > 1
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(rowHeightDp)
-                                .zIndex(if (isDragging) 10f else 0f)
-                                .graphicsLayer {
-                                    translationY = if (isDragging) dragOffsetY else 0f
-                                }
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isDragging) dragHighlightBg else Color.Transparent)
-                                .then(
-                                    if (isDragging && isEInk) {
-                                        Modifier.border(
-                                            width = 1.dp,
-                                            color = MaterialTheme.colorScheme.outline,
-                                            shape = RoundedCornerShape(6.dp)
-                                        )
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .padding(end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // 左侧 6 点拖拽手柄
-                            Box(
-                                modifier = Modifier
-                                    .width(28.dp)
-                                    .fillMaxHeight()
-                                    .focusProperties { canFocus = false }
-                                    .then(
-                                        if (canDragReorder) {
-                                            Modifier.pointerInput(item.normalizedName, rowStepPx) {
-                                                detectDragGestures(
-                                                    onDragStart = {
-                                                        pendingDeleteKey = null
-                                                        draggingKey = item.normalizedName
-                                                        dragOffsetY = 0f
-                                                        haptic.performHapticFeedback(
-                                                            HapticFeedbackType.LongPress
-                                                        )
-                                                    },
-                                                    onDragEnd = {
-                                                        val finalOrder = orderedItems.map { it.normalizedName }
-                                                        draggingKey = null
-                                                        dragOffsetY = 0f
-                                                        onReorder(finalOrder)
-                                                    },
-                                                    onDragCancel = {
-                                                        val finalOrder = orderedItems.map { it.normalizedName }
-                                                        draggingKey = null
-                                                        dragOffsetY = 0f
-                                                        onReorder(finalOrder)
-                                                    },
-                                                    onDrag = { change, dragAmount ->
-                                                        change.consume()
-                                                        dragOffsetY += dragAmount.y
-                                                        var curIdx = orderedItems.indexOfFirst {
-                                                            it.normalizedName == item.normalizedName
-                                                        }
-                                                        if (curIdx < 0) return@detectDragGestures
-
-                                                        while (
-                                                            dragOffsetY > rowStepPx * 0.52f &&
-                                                            curIdx < orderedItems.lastIndex
-                                                        ) {
-                                                            val moved = orderedItems.removeAt(curIdx)
-                                                            orderedItems.add(curIdx + 1, moved)
-                                                            curIdx++
-                                                            dragOffsetY -= rowStepPx
-                                                            haptic.performHapticFeedback(
-                                                                HapticFeedbackType.TextHandleMove
-                                                            )
-                                                        }
-                                                        while (
-                                                            dragOffsetY < -rowStepPx * 0.52f &&
-                                                            curIdx > 0
-                                                        ) {
-                                                            val moved = orderedItems.removeAt(curIdx)
-                                                            orderedItems.add(curIdx - 1, moved)
-                                                            curIdx--
-                                                            dragOffsetY += rowStepPx
-                                                            haptic.performHapticFeedback(
-                                                                HapticFeedbackType.TextHandleMove
-                                                            )
-                                                        }
-
-                                                        val minY = if (curIdx == 0) 0f else -rowStepPx
-                                                        val maxY = if (curIdx == orderedItems.lastIndex) {
-                                                            0f
-                                                        } else {
-                                                            rowStepPx
-                                                        }
-                                                        dragOffsetY = dragOffsetY.coerceIn(minY, maxY)
-                                                    }
-                                                )
-                                            }
-                                        } else {
-                                            Modifier
-                                        }
-                                    )
-                                    .semantics { contentDescription = "拖动调整${item.displayName}排序" },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CheckInDragDotsIcon(
-                                    color = headerMutedColor.copy(
-                                        alpha = when {
-                                            !canDragReorder -> 0.28f
-                                            isEInk -> 0.9f
-                                            else -> 0.65f
-                                        }
-                                    )
-                                )
-                            }
-
-                            // 中间：项目名称 + 弱化记录次数
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .focusProperties { canFocus = false }
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        onClick = {
-                                            if (pendingDeleteKey != null) {
-                                                pendingDeleteKey = null
+                                Row(
+                                    modifier = Modifier
+                                        .onGloballyPositioned { coords ->
+                                            val parent = flowContainerCoords
+                                            if (parent != null && parent.isAttached && coords.isAttached) {
+                                                itemBounds[item.normalizedName] =
+                                                    parent.localBoundingBoxOf(coords, clipBounds = false)
                                             }
                                         }
-                                    )
-                                    .padding(end = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = item.displayName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "${item.recordCount}次",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = headerMutedColor.copy(alpha = if (isEInk) 0.85f else 0.72f),
-                                    maxLines = 1
-                                )
-                            }
-
-                            // 右侧：极简删除图标 -> 两段式原位「确认移除」
-                            if (!isPendingDelete) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .focusProperties { canFocus = false }
-                                        .clickable { pendingDeleteKey = item.normalizedName }
-                                        .semantics { contentDescription = "删除打卡项目${item.displayName}" },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    DeleteTrashIcon(
-                                        color = if (isEInk) {
-                                            MaterialTheme.colorScheme.onSurface
-                                        } else {
-                                            headerMutedColor
-                                        },
-                                        strokeWidthDp = 1.6f,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 28.dp)
+                                        .alpha(if (isDragging) 0.30f else 1f)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(
-                                            if (isEInk) {
-                                                MaterialTheme.colorScheme.surface
-                                            } else {
-                                                MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+                                            when {
+                                                isPendingDelete && !isEInk ->
+                                                    MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                                                else -> chipBg
                                             }
                                         )
                                         .border(
-                                            width = if (isEInk) 1.2.dp else 0.8.dp,
-                                            color = if (isEInk) {
-                                                MaterialTheme.colorScheme.outline
-                                            } else {
-                                                MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                            width = when {
+                                                isPendingDelete && isEInk -> 1.5.dp
+                                                isPendingDelete -> 1.dp
+                                                isEInk -> 1.dp
+                                                else -> 0.85.dp
+                                            },
+                                            color = when {
+                                                isPendingDelete && isEInk -> MaterialTheme.colorScheme.outline
+                                                isPendingDelete -> MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+                                                else -> manageChipBorderColor
                                             },
                                             shape = RoundedCornerShape(6.dp)
-                                        )
-                                        .focusProperties { canFocus = false }
-                                        .clickable {
-                                            pendingDeleteKey = null
-                                            onDelete(item)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    contentAlignment = Alignment.Center
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "确认移除",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isEInk) {
-                                            MaterialTheme.colorScheme.onSurface
-                                        } else {
-                                            MaterialTheme.colorScheme.error
-                                        },
-                                        maxLines = 1
+                                    // 左侧回收站图标：独立点击区触发顶栏原位确认删除，不参与拖拽
+                                    Box(
+                                        modifier = Modifier
+                                            .focusProperties { canFocus = false }
+                                            .clickable {
+                                                pendingDeleteKey = if (isPendingDelete) {
+                                                    null
+                                                } else {
+                                                    item.normalizedName
+                                                }
+                                            }
+                                            .padding(start = 7.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                                            .semantics { contentDescription = "删除打卡项目${item.displayName}" },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        DeleteTrashIcon(
+                                            color = when {
+                                                isPendingDelete && !isEInk -> MaterialTheme.colorScheme.error
+                                                isEInk -> MaterialTheme.colorScheme.onSurface
+                                                else -> headerMutedColor
+                                            },
+                                            strokeWidthDp = 1.55f,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .width(0.5.dp)
+                                            .height(13.dp)
+                                            .background(hairlineColor)
+                                    )
+
+                                    // 项目名称区域：长按 380ms（全局统一时长）后跨行拖拽排序
+                                    Box(
+                                        modifier = Modifier
+                                            .focusProperties { canFocus = false }
+                                            .onGloballyPositioned { coords ->
+                                                nameBoxCoords = coords
+                                            }
+                                            .then(
+                                                if (canDragReorder) {
+                                                    Modifier.pointerInput(item.normalizedName, manageGapPx) {
+                                                        detectDragGesturesAfterLongPress(
+                                                            onDragStart = { localOffset ->
+                                                                val chipRect = itemBounds[item.normalizedName]
+                                                                    ?: return@detectDragGesturesAfterLongPress
+                                                                val parent = flowContainerCoords
+                                                                val nc = nameBoxCoords
+                                                                val pointerInParent = if (
+                                                                    parent != null && parent.isAttached &&
+                                                                    nc != null && nc.isAttached
+                                                                ) {
+                                                                    parent.localPositionOf(nc, localOffset)
+                                                                } else {
+                                                                    chipRect.center
+                                                                }
+                                                                pendingDeleteKey = null
+                                                                draggingKey = item.normalizedName
+                                                                dragChipTopLeft = chipRect.topLeft
+                                                                dragPointerPos = pointerInParent
+                                                                dropTarget = resolveCheckInFlowDropTarget(
+                                                                    items = orderedItems,
+                                                                    itemBounds = itemBounds,
+                                                                    pointer = pointerInParent,
+                                                                    gapPx = manageGapPx
+                                                                )
+                                                                haptic.performHapticFeedback(
+                                                                    HapticFeedbackType.LongPress
+                                                                )
+                                                            },
+                                                            onDrag = { change, dragAmount ->
+                                                                change.consume()
+                                                                dragChipTopLeft += dragAmount
+                                                                dragPointerPos += dragAmount
+                                                                val prevInsert = dropTarget?.insertIndex
+                                                                val nextTarget = resolveCheckInFlowDropTarget(
+                                                                    items = orderedItems,
+                                                                    itemBounds = itemBounds,
+                                                                    pointer = dragPointerPos,
+                                                                    gapPx = manageGapPx
+                                                                )
+                                                                dropTarget = nextTarget
+                                                                val fromIdx = orderedItems.indexOfFirst {
+                                                                    it.normalizedName == item.normalizedName
+                                                                }
+                                                                val nextInsert = nextTarget?.insertIndex
+                                                                if (nextInsert != null &&
+                                                                    nextInsert != prevInsert &&
+                                                                    nextInsert != fromIdx &&
+                                                                    nextInsert != fromIdx + 1
+                                                                ) {
+                                                                    haptic.performHapticFeedback(
+                                                                        HapticFeedbackType.TextHandleMove
+                                                                    )
+                                                                }
+                                                            },
+                                                            onDragEnd = {
+                                                                val fromIdx = orderedItems.indexOfFirst {
+                                                                    it.normalizedName == item.normalizedName
+                                                                }
+                                                                val insertIdx = dropTarget?.insertIndex
+                                                                draggingKey = null
+                                                                dropTarget = null
+                                                                if (fromIdx >= 0 && insertIdx != null) {
+                                                                    val targetIdx = (
+                                                                        if (insertIdx > fromIdx) {
+                                                                            insertIdx - 1
+                                                                        } else {
+                                                                            insertIdx
+                                                                        }
+                                                                    ).coerceIn(0, orderedItems.lastIndex)
+                                                                    if (targetIdx != fromIdx) {
+                                                                        val moved = orderedItems.removeAt(fromIdx)
+                                                                        orderedItems.add(targetIdx, moved)
+                                                                        onReorder(orderedItems.map { it.normalizedName })
+                                                                    }
+                                                                }
+                                                            },
+                                                            onDragCancel = {
+                                                                draggingKey = null
+                                                                dropTarget = null
+                                                            }
+                                                        )
+                                                    }
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                                onClick = {
+                                                    if (pendingDeleteKey != null) {
+                                                        pendingDeleteKey = null
+                                                    }
+                                                }
+                                            )
+                                            .padding(start = 7.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = item.displayName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 拖动过程中的竖向插入落点指示线（避免流式布局实时折行抖动）
+                    val activeDrop = dropTarget
+                    if (draggingKey != null &&
+                        activeDrop != null &&
+                        activeDrop.insertIndex != draggingFromIndex &&
+                        activeDrop.insertIndex != draggingFromIndex + 1
+                    ) {
+                        Canvas(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .zIndex(15f)
+                        ) {
+                            val strokePx = 2.dp.toPx()
+                            val x = activeDrop.indicatorX.coerceIn(strokePx, (size.width - strokePx).coerceAtLeast(strokePx))
+                            drawLine(
+                                color = dropIndicatorColor,
+                                start = Offset(x, activeDrop.indicatorTop),
+                                end = Offset(x, activeDrop.indicatorBottom),
+                                strokeWidth = strokePx,
+                                cap = StrokeCap.Round
+                            )
+                        }
+                    }
+
+                    // 拖动中的浮起预览标签
+                    if (draggingItem != null) {
+                        Row(
+                            modifier = Modifier
+                                .zIndex(20f)
+                                .offset {
+                                    IntOffset(
+                                        x = dragChipTopLeft.x.roundToInt(),
+                                        y = dragChipTopLeft.y.roundToInt()
                                     )
                                 }
+                                .graphicsLayer {
+                                    scaleX = 1.03f
+                                    scaleY = 1.03f
+                                    shadowElevation = if (isEInk) 0f else 6.dp.toPx()
+                                    shape = RoundedCornerShape(6.dp)
+                                    clip = true
+                                }
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(
+                                    width = if (isEInk) 1.5.dp else 1.dp,
+                                    color = dropIndicatorColor,
+                                    shape = RoundedCornerShape(6.dp)
+                                ),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(start = 7.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                DeleteTrashIcon(
+                                    color = if (isEInk) MaterialTheme.colorScheme.onSurface else headerMutedColor,
+                                    strokeWidthDp = 1.55f,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(0.5.dp)
+                                    .height(13.dp)
+                                    .background(hairlineColor)
+                            )
+                            Box(
+                                modifier = Modifier.padding(start = 7.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
+                            ) {
+                                Text(
+                                    text = draggingItem.displayName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -4294,18 +4454,77 @@ private fun CheckInCandidateCard(
     }
 }
 
-@Composable
-private fun CheckInDragDotsIcon(color: Color) {
-    Canvas(modifier = Modifier.size(width = 10.dp, height = 16.dp)) {
-        val r = 1.15.dp.toPx()
-        val cols = listOf(size.width * 0.28f, size.width * 0.72f)
-        val rows = listOf(size.height * 0.2f, size.height * 0.5f, size.height * 0.8f)
-        for (cy in rows) {
-            for (cx in cols) {
-                drawCircle(color = color, radius = r, center = Offset(cx, cy))
+private data class CheckInFlowDropTarget(
+    val insertIndex: Int,
+    val indicatorX: Float,
+    val indicatorTop: Float,
+    val indicatorBottom: Float
+)
+
+private fun resolveCheckInFlowDropTarget(
+    items: List<CheckInItemSummary>,
+    itemBounds: Map<String, Rect>,
+    pointer: Offset,
+    gapPx: Float
+): CheckInFlowDropTarget? {
+    val entries = items.mapIndexedNotNull { idx, item ->
+        itemBounds[item.normalizedName]?.let { rect -> idx to rect }
+    }
+    if (entries.isEmpty()) return null
+
+    val rows = mutableListOf<MutableList<Pair<Int, Rect>>>()
+    for (entry in entries) {
+        val currentRow = rows.lastOrNull()
+        if (currentRow == null) {
+            rows.add(mutableListOf(entry))
+        } else {
+            val rowAnchor = currentRow.first().second
+            if (abs(entry.second.center.y - rowAnchor.center.y) <= rowAnchor.height * 0.55f) {
+                currentRow.add(entry)
+            } else {
+                rows.add(mutableListOf(entry))
             }
         }
     }
+
+    val targetRow = rows.minByOrNull { row ->
+        val rowTop = row.minOf { it.second.top }
+        val rowBottom = row.maxOf { it.second.bottom }
+        when {
+            pointer.y < rowTop -> rowTop - pointer.y
+            pointer.y > rowBottom -> pointer.y - rowBottom
+            else -> 0f
+        }
+    } ?: return null
+
+    val rowTop = targetRow.minOf { it.second.top }
+    val rowBottom = targetRow.maxOf { it.second.bottom }
+    val halfGap = gapPx * 0.5f
+
+    for (pos in targetRow.indices) {
+        val (idx, rect) = targetRow[pos]
+        if (pointer.x < rect.center.x) {
+            val lineX = if (pos == 0) {
+                (rect.left - halfGap).coerceAtLeast(1f)
+            } else {
+                (targetRow[pos - 1].second.right + rect.left) * 0.5f
+            }
+            return CheckInFlowDropTarget(
+                insertIndex = idx,
+                indicatorX = lineX,
+                indicatorTop = rowTop,
+                indicatorBottom = rowBottom
+            )
+        }
+    }
+
+    val lastEntry = targetRow.last()
+    return CheckInFlowDropTarget(
+        insertIndex = lastEntry.first + 1,
+        indicatorX = lastEntry.second.right + halfGap,
+        indicatorTop = rowTop,
+        indicatorBottom = rowBottom
+    )
 }
 
 /**
