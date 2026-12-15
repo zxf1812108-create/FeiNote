@@ -1,12 +1,18 @@
 package com.feiji.bulletnotes.alarm
 
+import android.Manifest
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.feiji.bulletnotes.MainActivity
 import com.feiji.bulletnotes.data.AppDatabase
 import com.feiji.bulletnotes.data.NoteEntity
@@ -15,6 +21,26 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+
+data class AlarmPermissionStatus(
+    val hasExactAlarm: Boolean,
+    val hasNotification: Boolean,
+    val hasFullScreenIntent: Boolean,
+    val isIgnoringBatteryOptimizations: Boolean
+) {
+    /** 影响系统注册或锁屏弹出的核心权限是否缺失。 */
+    val hasMissingCorePermission: Boolean
+        get() = !hasExactAlarm || !hasNotification || !hasFullScreenIntent
+
+    /** 是否存在任何影响息屏响铃的缺失项（含电池无限制优化）。 */
+    val hasAnyMissing: Boolean
+        get() = hasMissingCorePermission || !isIgnoringBatteryOptimizations
+}
+
+data class AlarmRescheduleSummary(
+    val futureAlarmCount: Int,
+    val scheduledCount: Int
+)
 
 /**
  * 笔记闹钟调度器：
@@ -33,6 +59,7 @@ object NoteAlarmScheduler {
 
     private const val PREFS_NAME = "feiji_alarm_prefs"
     private const val KEY_SCHEDULED_IDS = "scheduled_note_ids"
+    private const val KEY_BATTERY_HINT_DISMISSED = "battery_only_hint_dismissed_v1"
 
     private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
     private val monthDayTimeFormatter = DateTimeFormatter.ofPattern("MM/dd HH:mm")
@@ -46,15 +73,87 @@ object NoteAlarmScheduler {
         return alarmManager.canScheduleExactAlarms()
     }
 
+    fun hasNotificationPermission(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val notificationsEnabled = runCatching {
+            NotificationManagerCompat.from(appContext).areNotificationsEnabled()
+        }.getOrDefault(true)
+        if (!notificationsEnabled) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return false
+        }
+        return true
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        val nm = context.applicationContext.getSystemService(NotificationManager::class.java) ?: return true
+        return runCatching { nm.canUseFullScreenIntent() }.getOrDefault(true)
+    }
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isIgnoringBatteryOptimizations(appContext.packageName) }.getOrDefault(true)
+    }
+
+    fun inspectAlarmPermissions(context: Context): AlarmPermissionStatus {
+        val appContext = context.applicationContext
+        return AlarmPermissionStatus(
+            hasExactAlarm = canScheduleExactAlarms(appContext),
+            hasNotification = hasNotificationPermission(appContext),
+            hasFullScreenIntent = canUseFullScreenIntent(appContext),
+            isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations(appContext)
+        )
+    }
+
+    fun isBatteryOnlyHintDismissed(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_BATTERY_HINT_DISMISSED, false)
+    }
+
+    fun setBatteryOnlyHintDismissed(context: Context, dismissed: Boolean) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_BATTERY_HINT_DISMISSED, dismissed).apply()
+    }
+
     fun buildExactAlarmSettingsIntent(context: Context): Intent {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
                 data = Uri.parse("package:${context.packageName}")
             }
         } else {
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            buildAppDetailsSettingsIntent(context)
+        }
+    }
+
+    fun buildNotificationSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        } else {
+            buildAppDetailsSettingsIntent(context)
+        }
+    }
+
+    fun buildFullScreenIntentSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
                 data = Uri.parse("package:${context.packageName}")
             }
+        } else {
+            buildNotificationSettingsIntent(context)
+        }
+    }
+
+    fun buildAppDetailsSettingsIntent(context: Context): Intent {
+        return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
         }
     }
 
@@ -135,7 +234,7 @@ object NoteAlarmScheduler {
      * 重新同步数据库中所有未删除且未来的笔记闹钟，并清理已失效/已删除笔记的旧系统闹钟。
      * 用于开机广播、时间/时区变化、备份恢复、WebDAV/Wi-Fi 同步以及应用启动。
      */
-    suspend fun rescheduleAllActiveAlarms(context: Context) {
+    suspend fun rescheduleAllActiveAlarms(context: Context): AlarmRescheduleSummary {
         val appContext = context.applicationContext
         val now = System.currentTimeMillis()
         val activeNotes = runCatching {
@@ -150,19 +249,30 @@ object NoteAlarmScheduler {
             }
         }
 
-        if (!canScheduleExactAlarms(appContext)) return
+        if (!canScheduleExactAlarms(appContext)) {
+            return AlarmRescheduleSummary(
+                futureAlarmCount = activeNotes.size,
+                scheduledCount = 0
+            )
+        }
+        var scheduledCount = 0
         for (note in activeNotes) {
             val trigger = note.alarmTimeMillis ?: continue
             if (trigger > now) {
-                scheduleAlarm(
+                val ok = scheduleAlarm(
                     context = appContext,
                     noteId = note.id,
                     triggerAtMillis = trigger,
                     noteContent = note.content,
                     noteDateString = note.dateString
                 )
+                if (ok) scheduledCount++
             }
         }
+        return AlarmRescheduleSummary(
+            futureAlarmCount = activeNotes.size,
+            scheduledCount = scheduledCount
+        )
     }
 
     /**

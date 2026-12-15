@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.feiji.bulletnotes.alarm.AlarmPermissionStatus
 import com.feiji.bulletnotes.alarm.NoteAlarmScheduler
 import com.feiji.bulletnotes.data.AppDatabase
 import com.feiji.bulletnotes.data.BackupManager
@@ -517,6 +518,91 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     private val _todayBackupPrompt = MutableStateFlow<BackupManager.BackupFile?>(null)
     val todayBackupPrompt: StateFlow<BackupManager.BackupFile?> = _todayBackupPrompt.asStateFlow()
     @Volatile private var backupSetupDismissedInSession: Boolean = false
+
+    // 闹钟权限缺失引导状态（同步/恢复出待响闹钟、启动或手动设闹钟时自动检测）
+    data class AlarmPermissionPromptState(
+        val status: AlarmPermissionStatus,
+        val futureAlarmCount: Int,
+        val sourceLabel: String
+    )
+
+    private val _alarmPermissionPrompt = MutableStateFlow<AlarmPermissionPromptState?>(null)
+    val alarmPermissionPrompt: StateFlow<AlarmPermissionPromptState?> = _alarmPermissionPrompt.asStateFlow()
+    @Volatile private var autoAlarmPromptDismissedInSession: Boolean = false
+
+    private suspend fun rescheduleAlarmsAndCheckPermissions(
+        app: Application,
+        sourceLabel: String,
+        forcePrompt: Boolean = false
+    ) {
+        val summary = NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
+        if (summary.futureAlarmCount <= 0) {
+            if (!forcePrompt) {
+                _alarmPermissionPrompt.value = null
+            }
+            return
+        }
+        val status = NoteAlarmScheduler.inspectAlarmPermissions(app)
+        if (!status.hasAnyMissing) {
+            _alarmPermissionPrompt.value = null
+            return
+        }
+        val batteryOnlyMissing = !status.hasMissingCorePermission && !status.isIgnoringBatteryOptimizations
+        val shouldShow = when {
+            forcePrompt -> true
+            autoAlarmPromptDismissedInSession -> false
+            batteryOnlyMissing && NoteAlarmScheduler.isBatteryOnlyHintDismissed(app) -> false
+            else -> true
+        }
+        if (shouldShow) {
+            _alarmPermissionPrompt.value = AlarmPermissionPromptState(
+                status = status,
+                futureAlarmCount = summary.futureAlarmCount,
+                sourceLabel = sourceLabel
+            )
+        }
+    }
+
+    /**
+     * 从系统设置页或权限弹窗返回前台时，实时刷新闹钟权限状态；
+     * 若刚补齐权限则自动重新注册全部待响闹钟，全部就绪时自动关闭提示窗。
+     */
+    fun refreshAlarmPermissionsAndReschedule() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val previousPrompt = _alarmPermissionPrompt.value
+            val summary = NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
+            val status = NoteAlarmScheduler.inspectAlarmPermissions(app)
+            if (status.isIgnoringBatteryOptimizations) {
+                NoteAlarmScheduler.setBatteryOnlyHintDismissed(app, false)
+            }
+            if (previousPrompt != null) {
+                if (summary.futureAlarmCount <= 0 || !status.hasAnyMissing) {
+                    _alarmPermissionPrompt.value = null
+                    if (!status.hasAnyMissing && summary.futureAlarmCount > 0) {
+                        _userMessage.value = "闹钟权限已就绪，息屏响铃已生效"
+                    }
+                } else {
+                    _alarmPermissionPrompt.value = previousPrompt.copy(
+                        status = status,
+                        futureAlarmCount = summary.futureAlarmCount
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissAlarmPermissionPrompt() {
+        val current = _alarmPermissionPrompt.value
+        autoAlarmPromptDismissedInSession = true
+        if (current != null &&
+            !current.status.hasMissingCorePermission &&
+            !current.status.isIgnoringBatteryOptimizations
+        ) {
+            NoteAlarmScheduler.setBatteryOnlyHintDismissed(getApplication(), true)
+        }
+        _alarmPermissionPrompt.value = null
+    }
     // 图片选择与导入状态由 ViewModel 托管，确保跨 Activity 重建与列表项重组不丢图
     data class ImageImportEvent(
         val eventId: Long,
@@ -641,6 +727,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         if (isForeground) {
             refreshTodayOnForegroundIfNeeded()
             purgeExpiredTrash()
+            refreshAlarmPermissionsAndReschedule()
             viewModelScope.launch(Dispatchers.IO) {
                 val app = getApplication<Application>()
                 if (BackupManager.hasBackupFolder(app)) {
@@ -799,7 +886,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (notesChanged) {
-                NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
+                rescheduleAlarmsAndCheckPermissions(
+                    app = app,
+                    sourceLabel = if (fromWifi) "局域网同步的闹钟" else "云端同步的闹钟",
+                    forcePrompt = false
+                )
             }
             if (notesChanged && isSearchSessionActive) {
                 refreshActiveSearchResultsLocked()
@@ -1004,7 +1095,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 val savedPassword = WebDavBackupManager.getConfig(app).encryptionPassword.takeIf { it.isNotEmpty() }
                 when (val result = BackupManager.restoreBackup(app, noteDao, backup.uri, savedPassword)) {
                     is BackupManager.RestoreResult.Success -> {
-                        NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
+                        autoAlarmPromptDismissedInSession = false
+                        rescheduleAlarmsAndCheckPermissions(
+                            app = app,
+                            sourceLabel = "恢复备份中的闹钟",
+                            forcePrompt = false
+                        )
                         refreshWebDavStateAfterRestore(app)
                         _userMessage.value = result.message
                         lastSnapshot = BackupManager.snapshotJson(app, noteDao.getAllNotesForBackup())
@@ -1078,7 +1174,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 val savedPassword = WebDavBackupManager.getConfig(app).encryptionPassword.takeIf { it.isNotEmpty() }
                 when (val result = BackupManager.restoreBackup(app, noteDao, file.uri, savedPassword)) {
                     is BackupManager.RestoreResult.Success -> {
-                        NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
+                        autoAlarmPromptDismissedInSession = false
+                        rescheduleAlarmsAndCheckPermissions(
+                            app = app,
+                            sourceLabel = "恢复备份中的闹钟",
+                            forcePrompt = false
+                        )
                         refreshWebDavStateAfterRestore(app)
                         _userMessage.value = result.message
                         lastSnapshot = BackupManager.snapshotJson(app, noteDao.getAllNotesForBackup())
@@ -1110,7 +1211,12 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                 when (val result = BackupManager.restoreBackup(app, noteDao, pending.file.uri, password)) {
                     is BackupManager.RestoreResult.Success -> {
                         _pendingEncryptedRestore.value = null
-                        NoteAlarmScheduler.rescheduleAllActiveAlarms(app)
+                        autoAlarmPromptDismissedInSession = false
+                        rescheduleAlarmsAndCheckPermissions(
+                            app = app,
+                            sourceLabel = "恢复备份中的闹钟",
+                            forcePrompt = false
+                        )
                         refreshWebDavStateAfterRestore(app)
                         _userMessage.value = result.message
                         lastSnapshot = BackupManager.snapshotJson(app, noteDao.getAllNotesForBackup())
@@ -1245,6 +1351,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
             }
             while (isActive) {
                 delay(5 * 60_000L)
+                if (!isAppInForeground) continue
                 cleanOldBackupsSafely(app)
                 backupIfChanged(app)
             }
@@ -1258,7 +1365,11 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
         }
         purgeExpiredTrash()
         viewModelScope.launch(Dispatchers.IO) {
-            NoteAlarmScheduler.rescheduleAllActiveAlarms(application)
+            rescheduleAlarmsAndCheckPermissions(
+                app = application,
+                sourceLabel = "待响闹钟",
+                forcePrompt = false
+            )
             delay(4_000L)
             runOrphanImageCleanup()
         }
@@ -1646,6 +1757,20 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
                         "已设置闹钟：${NoteAlarmScheduler.formatReadableAlarmTime(alarmTimeMillis)}"
                     } else {
                         "闹钟时间已保存，请开启精确闹钟权限以确保准时响铃"
+                    }
+                    val status = NoteAlarmScheduler.inspectAlarmPermissions(app)
+                    val batteryOnlyMissing = !status.hasMissingCorePermission && !status.isIgnoringBatteryOptimizations
+                    if (status.hasMissingCorePermission ||
+                        (batteryOnlyMissing && !NoteAlarmScheduler.isBatteryOnlyHintDismissed(app))
+                    ) {
+                        val futureCount = runCatching {
+                            noteDao.getActiveNotesWithFutureAlarm(System.currentTimeMillis()).size
+                        }.getOrDefault(1).coerceAtLeast(1)
+                        _alarmPermissionPrompt.value = AlarmPermissionPromptState(
+                            status = status,
+                            futureAlarmCount = futureCount,
+                            sourceLabel = "本机设置的闹钟"
+                        )
                     }
                 } else {
                     NoteAlarmScheduler.cancelAlarm(app, noteId)

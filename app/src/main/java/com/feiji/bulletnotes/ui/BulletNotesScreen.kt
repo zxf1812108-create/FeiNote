@@ -268,8 +268,10 @@ fun BulletNotesScreen(
     val alarmNotificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        // 通知权限弹窗返回后无需额外动作，闹钟已保存并由系统全屏闹钟兜底唤醒
+        viewModel.refreshAlarmPermissionsAndReschedule()
     }
+    val alarmPermissionPrompt by viewModel.alarmPermissionPrompt.collectAsState()
+    var requestedAlarmNotifRuntimeOnce by remember { mutableStateOf(false) }
     val starReviewUndoEvent by viewModel.starReviewUndoEvent.collectAsState()
     val trashUndoEvent by viewModel.trashUndoEvent.collectAsState()
     val importingImageNoteId by viewModel.importingImageNoteId.collectAsState()
@@ -671,7 +673,6 @@ fun BulletNotesScreen(
         }
         openSystemVideoPickerForNote(noteId)
     }
-    var showExactAlarmPermissionDialog by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     // 多行笔记单击在单行收起与展开浏览态间切换，长按原地松手进入编辑模式。
     var expandedNoteId by remember { mutableStateOf<Long?>(null) }
@@ -1897,17 +1898,6 @@ fun BulletNotesScreen(
                 onConfirm = { triggerMillis ->
                     viewModel.setNoteAlarm(targetNote.id, triggerMillis)
                     noteForAlarm = null
-                    if (!NoteAlarmScheduler.canScheduleExactAlarms(context)) {
-                        showExactAlarmPermissionDialog = true
-                    } else if (
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.POST_NOTIFICATIONS
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        alarmNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
                 },
                 onClear = {
                     viewModel.setNoteAlarm(targetNote.id, null)
@@ -1920,27 +1910,54 @@ fun BulletNotesScreen(
         }
     }
 
-    if (showExactAlarmPermissionDialog) {
-        AlertDialog(
-            onDismissRequest = { showExactAlarmPermissionDialog = false },
-            title = { Text("需要开启精确闹钟权限") },
-            text = { Text("为确保飞记在彻底关闭和手机锁屏待机时准时响铃，请在系统设置中允许飞记“闹钟和提醒”权限。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showExactAlarmPermissionDialog = false
-                        runCatching {
-                            context.startActivity(NoteAlarmScheduler.buildExactAlarmSettingsIntent(context))
-                        }
+    alarmPermissionPrompt?.let { prompt ->
+        AlarmPermissionPromptDialog(
+            prompt = prompt,
+            onRequestExactAlarm = {
+                runCatching {
+                    context.startActivity(NoteAlarmScheduler.buildExactAlarmSettingsIntent(context))
+                }.onFailure {
+                    runCatching {
+                        context.startActivity(NoteAlarmScheduler.buildAppDetailsSettingsIntent(context))
                     }
-                ) {
-                    Text("去开启")
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { showExactAlarmPermissionDialog = false }) {
-                    Text("稍后")
+            onRequestNotification = {
+                val needRuntimeRequest = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !requestedAlarmNotifRuntimeOnce &&
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                if (needRuntimeRequest) {
+                    requestedAlarmNotifRuntimeOnce = true
+                    alarmNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    runCatching {
+                        context.startActivity(NoteAlarmScheduler.buildNotificationSettingsIntent(context))
+                    }.onFailure {
+                        runCatching {
+                            context.startActivity(NoteAlarmScheduler.buildAppDetailsSettingsIntent(context))
+                        }
+                    }
                 }
+            },
+            onRequestFullScreenIntent = {
+                runCatching {
+                    context.startActivity(NoteAlarmScheduler.buildFullScreenIntentSettingsIntent(context))
+                }.onFailure {
+                    runCatching {
+                        context.startActivity(NoteAlarmScheduler.buildNotificationSettingsIntent(context))
+                    }
+                }
+            },
+            onRequestBatteryUnrestricted = {
+                runCatching {
+                    context.startActivity(NoteAlarmScheduler.buildAppDetailsSettingsIntent(context))
+                }
+            },
+            onDismiss = {
+                viewModel.dismissAlarmPermissionPrompt()
             }
         )
     }
@@ -6007,6 +6024,193 @@ private fun BrowseModeBookIcon(
             strokeWidth = sw * 0.9f,
             cap = StrokeCap.Round
         )
+    }
+}
+
+@Composable
+private fun AlarmPermissionPromptDialog(
+    prompt: NoteViewModel.AlarmPermissionPromptState,
+    onRequestExactAlarm: () -> Unit,
+    onRequestNotification: () -> Unit,
+    onRequestFullScreenIntent: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isEInk = LocalIsEInkTheme.current
+    val mutedColor = if (isEInk) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "开启闹钟息屏提醒权限",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "检测到 ${prompt.futureAlarmCount} 个待响闹钟（${prompt.sourceLabel}）。为确保手机息屏锁屏时准时响铃，请开启以下权限：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = mutedColor
+                )
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    AlarmPermissionChecklistRow(
+                        title = "精确闹钟",
+                        subtitle = "用于按时唤醒系统闹钟",
+                        granted = prompt.status.hasExactAlarm,
+                        actionLabel = "去开启",
+                        onAction = onRequestExactAlarm
+                    )
+                }
+
+                AlarmPermissionChecklistRow(
+                    title = "通知权限",
+                    subtitle = "用于展示闹钟提醒与关闭按钮",
+                    granted = prompt.status.hasNotification,
+                    actionLabel = "去开启",
+                    onAction = onRequestNotification
+                )
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    AlarmPermissionChecklistRow(
+                        title = "锁屏全屏提醒",
+                        subtitle = "用于在息屏锁屏状态直接弹出响铃页",
+                        granted = prompt.status.hasFullScreenIntent,
+                        actionLabel = "去开启",
+                        onAction = onRequestFullScreenIntent
+                    )
+                }
+
+                AlarmPermissionChecklistRow(
+                    title = "省电策略设为无限制",
+                    subtitle = "避免息屏后系统冻结进程延迟响铃；建议在应用详情中同时允许自启动与锁屏显示",
+                    granted = prompt.status.isIgnoringBatteryOptimizations,
+                    actionLabel = "去设置",
+                    onAction = onRequestBatteryUnrestricted
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (prompt.status.hasAnyMissing) "稍后" else "完成")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AlarmPermissionChecklistRow(
+    title: String,
+    subtitle: String,
+    granted: Boolean,
+    actionLabel: String,
+    onAction: () -> Unit
+) {
+    val isEInk = LocalIsEInkTheme.current
+    val borderColor = if (isEInk) {
+        MaterialTheme.colorScheme.outline
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val mutedColor = if (isEInk) {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = if (isEInk) 1.dp else 0.75.dp,
+                color = borderColor,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = mutedColor
+            )
+        }
+
+        if (granted) {
+            Text(
+                text = "已开启",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isEInk) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                maxLines = 1
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 30.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(
+                        if (isEInk) {
+                            MaterialTheme.colorScheme.surface
+                        } else {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        }
+                    )
+                    .border(
+                        width = if (isEInk) 1.2.dp else 0.8.dp,
+                        color = if (isEInk) {
+                            MaterialTheme.colorScheme.outline
+                        } else {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                        },
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                    .clickable(onClick = onAction)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isEInk) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    maxLines = 1
+                )
+            }
+        }
     }
 }
 
