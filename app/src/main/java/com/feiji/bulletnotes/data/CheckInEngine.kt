@@ -433,10 +433,11 @@ object CheckInEngine {
         val earliestDate = eligible.minOf { it.localDate }
         val allTimeSpanDays = (ChronoUnit.DAYS.between(earliestDate, referenceDate).toInt() + 1)
             .coerceAtLeast(1)
+        val recentSpanDays = minOf(RECENT_WINDOW_DAYS, allTimeSpanDays)
 
         val recentStats = computePeriodStats(
             records = recentRecords,
-            spanDays = RECENT_WINDOW_DAYS,
+            spanDays = recentSpanDays,
             primaryUnit = primaryUnit,
             itemHasKmOrMeter = itemHasKmOrMeter
         )
