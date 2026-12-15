@@ -9,6 +9,8 @@ import com.feiji.bulletnotes.alarm.NoteAlarmScheduler
 import com.feiji.bulletnotes.data.AppDatabase
 import com.feiji.bulletnotes.data.BackupManager
 import com.feiji.bulletnotes.data.BulletType
+import com.feiji.bulletnotes.data.CheckInEngine
+import com.feiji.bulletnotes.data.CheckInIndex
 import com.feiji.bulletnotes.data.KeywordHintEngine
 import com.feiji.bulletnotes.data.KeywordHintIndex
 import com.feiji.bulletnotes.data.LanServerService
@@ -402,10 +404,15 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
     // 临时回收的照片与视频列表（72 小时自动彻底清除）
     val trashedMedia: StateFlow<List<TrashedMediaItem>> = MediaTrashStore.trashItems
 
-    // 关键字即时提示索引：仅监听包含成对 @ 或 # 的未删除笔记，变更与同步后自动刷新。
+    // 关键字即时提示索引：仅监听包含成对 # 的未删除笔记，变更与同步后自动刷新。
     val keywordHintIndex: StateFlow<KeywordHintIndex> = noteDao.getKeywordCandidateNotes()
         .map { candidates -> KeywordHintEngine.buildIndex(candidates) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), KeywordHintIndex.EMPTY)
+
+    // 打卡统计索引：仅监听包含成对 & 的未删除笔记，变更、恢复与同步后自动刷新。
+    val checkInIndex: StateFlow<CheckInIndex> = noteDao.getCheckInCandidateNotes()
+        .map { candidates -> CheckInEngine.buildIndex(candidates) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CheckInIndex.EMPTY)
 
     // 提示信息 / Toast 弹窗
     private val _userMessage = MutableStateFlow<String?>(null)

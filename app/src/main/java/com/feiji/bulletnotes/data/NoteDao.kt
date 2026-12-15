@@ -26,6 +26,12 @@ interface NoteDao {
     )
     fun getKeywordCandidateNotes(): Flow<List<NoteEntity>>
 
+    @Query(
+        "SELECT * FROM notes WHERE isDeleted = 0 AND content LIKE '%&%&%' " +
+            "ORDER BY dateString DESC, orderIndex ASC, updatedAt DESC"
+    )
+    fun getCheckInCandidateNotes(): Flow<List<NoteEntity>>
+
     @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
     suspend fun getNoteById(id: Long): NoteEntity?
 

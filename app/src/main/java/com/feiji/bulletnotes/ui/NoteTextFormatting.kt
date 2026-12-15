@@ -35,6 +35,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.feiji.bulletnotes.data.CheckInEngine
+import com.feiji.bulletnotes.data.KeywordHintEngine
+import com.feiji.bulletnotes.data.NoteImageStore
 import com.feiji.bulletnotes.ui.theme.DarkLinkColor
 import com.feiji.bulletnotes.ui.theme.EInkContent
 import com.feiji.bulletnotes.ui.theme.EInkLinkColor
@@ -644,6 +647,11 @@ object NoteTextFormatting {
             val transToOrigList = if (isSingleLine) null else ArrayList<Int>(raw.length + parsedLines.size * 2 + 1)
             val paragraphRanges = ArrayList<ParagraphRange>(parsedLines.size * 2)
             val spanRanges = ArrayList<SpanRange>(parsedLines.size * 4)
+            val trailingAtTagRawIndex = if (NoteImageStore.extractTrailingAtTag(raw) != null) {
+                raw.trimEnd().lastIndexOf('@')
+            } else {
+                -1
+            }
 
             var openCodeBlockStart: Int? = null
             var openCodeBlockLastEnd: Int? = null
@@ -862,6 +870,7 @@ object NoteTextFormatting {
                                 lineRawStart = line.rawStart,
                                 paraStart = paraStart,
                                 isCheckedTaskBody = false,
+                                trailingAtTagRawIndex = trailingAtTagRawIndex,
                                 outSpans = spanRanges,
                                 outUrls = allUrls
                             )
@@ -899,6 +908,7 @@ object NoteTextFormatting {
                                 lineRawStart = line.rawStart,
                                 paraStart = paraStart,
                                 isCheckedTaskBody = false,
+                                trailingAtTagRawIndex = trailingAtTagRawIndex,
                                 outSpans = spanRanges,
                                 outUrls = allUrls
                             )
@@ -972,6 +982,7 @@ object NoteTextFormatting {
                                 lineRawStart = line.rawStart,
                                 paraStart = paraStart,
                                 isCheckedTaskBody = t.isChecked,
+                                trailingAtTagRawIndex = trailingAtTagRawIndex,
                                 outSpans = spanRanges,
                                 outUrls = allUrls
                             )
@@ -1008,6 +1019,7 @@ object NoteTextFormatting {
                             lineRawStart = line.rawStart,
                             paraStart = paraStart,
                             isCheckedTaskBody = false,
+                            trailingAtTagRawIndex = trailingAtTagRawIndex,
                             outSpans = spanRanges,
                             outUrls = allUrls
                         )
@@ -1032,6 +1044,7 @@ object NoteTextFormatting {
                                 lineRawStart = line.rawStart,
                                 paraStart = paraStart,
                                 isCheckedTaskBody = false,
+                                trailingAtTagRawIndex = trailingAtTagRawIndex,
                                 outSpans = spanRanges,
                                 outUrls = allUrls
                             )
@@ -1129,6 +1142,7 @@ object NoteTextFormatting {
             lineRawStart: Int,
             paraStart: Int,
             isCheckedTaskBody: Boolean,
+            trailingAtTagRawIndex: Int,
             outSpans: MutableList<SpanRange>,
             outUrls: MutableList<UrlMatch>
         ) {
@@ -1343,6 +1357,41 @@ object NoteTextFormatting {
                             continue
                         }
                     }
+                }
+
+                // 9. 打卡项目标记 &项目名&（两侧 & 与 Markdown 语法字符同源淡化，编辑与浏览排版完全一致）
+                if (c == CheckInEngine.MARKER) {
+                    val close = lineText.indexOf(CheckInEngine.MARKER, i + 1)
+                    if (close > i + 1) {
+                        val rawName = lineText.substring(i + 1, close)
+                        if (CheckInEngine.isValidItemName(rawName)) {
+                            outSpans.add(SpanRange(paraStart + i, paraStart + i + 1, syntaxStyle))
+                            outSpans.add(SpanRange(paraStart + close, paraStart + close + 1, syntaxStyle))
+                            i = close + 1
+                            continue
+                        }
+                    }
+                }
+
+                // 10. 关键字即时提示标记 #关键字#（两侧 # 与 Markdown 语法字符同源淡化）
+                if (c == '#') {
+                    val close = lineText.indexOf('#', i + 1)
+                    if (close > i + 1) {
+                        val trimmed = lineText.substring(i + 1, close).trim()
+                        if (trimmed.isNotEmpty() && trimmed.length <= KeywordHintEngine.MAX_KEYWORD_LENGTH) {
+                            outSpans.add(SpanRange(paraStart + i, paraStart + i + 1, syntaxStyle))
+                            outSpans.add(SpanRange(paraStart + close, paraStart + close + 1, syntaxStyle))
+                            i = close + 1
+                            continue
+                        }
+                    }
+                }
+
+                // 11. 笔记末尾地点标签 @地点（仅淡化前置 @，严格复用 NoteImageStore.extractTrailingAtTag 规则）
+                if (c == '@' && trailingAtTagRawIndex >= 0 && lineRawStart + i == trailingAtTagRawIndex) {
+                    outSpans.add(SpanRange(paraStart + i, paraStart + i + 1, syntaxStyle))
+                    i++
+                    continue
                 }
 
                 i++

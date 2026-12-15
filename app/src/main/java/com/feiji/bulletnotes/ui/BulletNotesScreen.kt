@@ -28,6 +28,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -92,6 +94,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -136,6 +139,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -150,6 +154,12 @@ import androidx.compose.ui.window.DialogProperties
 import android.net.Uri
 import com.feiji.bulletnotes.alarm.NoteAlarmScheduler
 import com.feiji.bulletnotes.data.BulletType
+import com.feiji.bulletnotes.data.CheckInComparisonStats
+import com.feiji.bulletnotes.data.CheckInCursorState
+import com.feiji.bulletnotes.data.CheckInEngine
+import com.feiji.bulletnotes.data.CheckInIndex
+import com.feiji.bulletnotes.data.CheckInItemSummary
+import com.feiji.bulletnotes.data.CheckInPeriodStats
 import com.feiji.bulletnotes.data.KeywordHintEngine
 import com.feiji.bulletnotes.data.KeywordHintIndex
 import com.feiji.bulletnotes.data.NoteEntity
@@ -213,6 +223,7 @@ fun BulletNotesScreen(
     val trashNotes by viewModel.trashNotes.collectAsState()
     val trashedMedia by viewModel.trashedMedia.collectAsState()
     val keywordHintIndex by viewModel.keywordHintIndex.collectAsState()
+    val checkInIndex by viewModel.checkInIndex.collectAsState()
     val editingNoteId by viewModel.editingNoteId.collectAsState()
     val memoryCurveConfig by viewModel.memoryCurveConfig.collectAsState()
     val userMessage by viewModel.userMessage.collectAsState()
@@ -1527,6 +1538,7 @@ fun BulletNotesScreen(
                                 listState = listState,
                                 listViewportBounds = listViewportBounds,
                                 keywordHintIndex = keywordHintIndex,
+                                checkInIndex = checkInIndex,
                                 displayDateFormatter = viewModel.displayDateFormatter,
                                 onBulletClick = {
                                     if (editingNoteId != note.id) {
@@ -2353,6 +2365,7 @@ fun BulletNoteRow(
     listState: LazyListState,
     listViewportBounds: Rect?,
     keywordHintIndex: KeywordHintIndex,
+    checkInIndex: CheckInIndex = CheckInIndex.EMPTY,
     displayDateFormatter: DateTimeFormatter,
     modifier: Modifier = Modifier,
     onBulletClick: () -> Unit,
@@ -2591,9 +2604,66 @@ fun BulletNoteRow(
         }
     }
 
-    // 提示卡片弹出或展开/进入原地编辑时，自动滚动到可视区域内，避免被键盘遮挡。
-    LaunchedEffect(isEditing, activeHintKeyword, expandedHintNoteId, editingHintNoteId) {
-        if (isEditing && activeHintKeyword != null) {
+    // 打卡候选列表与统计对比卡片状态（绑定到当前笔记的本次编辑会话）
+    var checkInCandidateEnabled by remember(note.id, isEditing) { mutableStateOf(false) }
+    var dismissedCandidateMarkerOffset by remember(note.id, isEditing) { mutableStateOf<Int?>(null) }
+    var activeCheckInStats by remember(note.id, isEditing) {
+        mutableStateOf<CheckInCursorState.AtClosedMarker?>(null)
+    }
+
+    val currentCheckInCandidateState = remember(isEditing, checkInCandidateEnabled, editValue) {
+        if (!isEditing || !checkInCandidateEnabled || !editValue.selection.collapsed) {
+            null
+        } else {
+            val state = CheckInEngine.detectCursorState(editValue.text, editValue.selection.end)
+            (state as? CheckInCursorState.SelectingCandidate)
+                ?.takeIf { it.markerStartOffset != dismissedCandidateMarkerOffset }
+        }
+    }
+
+    val visibleCheckInCandidates = remember(currentCheckInCandidateState, checkInIndex, editValue) {
+        val candidateState = currentCheckInCandidateState ?: return@remember emptyList<CheckInItemSummary>()
+        val comp = editValue.composition
+        val effectiveQuery = if (comp != null && comp.start >= candidateState.markerStartOffset + 1) {
+            editValue.text.substring(
+                candidateState.markerStartOffset + 1,
+                comp.start.coerceAtMost(editValue.text.length)
+            )
+        } else {
+            candidateState.query
+        }
+        CheckInEngine.filterCandidates(checkInIndex, effectiveQuery)
+    }
+
+    val noteReferenceDate = remember(note.dateString) {
+        runCatching { LocalDate.parse(note.dateString) }.getOrElse { LocalDate.now() }
+    }
+
+    val activeCheckInComparisonStats = remember(activeCheckInStats, checkInIndex, note.id, noteReferenceDate) {
+        val closed = activeCheckInStats ?: return@remember null
+        CheckInEngine.computeComparisonStats(
+            index = checkInIndex,
+            normalizedName = closed.normalizedName,
+            fallbackDisplayName = closed.itemName,
+            referenceDate = noteReferenceDate,
+            excludeNoteId = note.id,
+            excludeLineIndex = closed.lineIndex,
+            excludeMarkerStartInLine = closed.markerStartInLine
+        )
+    }
+
+    val hasActiveCheckInCard = isEditing && (visibleCheckInCandidates.isNotEmpty() || activeCheckInStats != null)
+
+    // 提示卡片或打卡卡片弹出/展开时，自动滚动到可视区域内，避免被键盘遮挡。
+    LaunchedEffect(
+        isEditing,
+        activeHintKeyword,
+        expandedHintNoteId,
+        editingHintNoteId,
+        hasActiveCheckInCard,
+        activeCheckInStats
+    ) {
+        if (isEditing && (activeHintKeyword != null || hasActiveCheckInCard)) {
             withFrameNanos { }
             withFrameNanos { }
             bringIntoViewRequester.bringIntoView()
@@ -2695,6 +2765,9 @@ fun BulletNoteRow(
 
     fun applyHistorySnapshot(snapshot: EditorHistorySnapshot) {
         pendingDeleteConfirm = false
+        checkInCandidateEnabled = false
+        dismissedCandidateMarkerOffset = null
+        activeCheckInStats = null
         val safeSelection = TextRange(
             snapshot.selection.start.coerceIn(0, snapshot.text.length),
             snapshot.selection.end.coerceIn(0, snapshot.text.length)
@@ -3002,6 +3075,7 @@ fun BulletNoteRow(
                         BasicTextField(
                             value = editValue,
                             onValueChange = { incoming ->
+                                val previousText = editValue.text
                                 val smartAdjusted = smartSelectionController.adjustIncomingValue(
                                     previous = editValue,
                                     incoming = incoming
@@ -3010,7 +3084,7 @@ fun BulletNoteRow(
                                     previous = editValue,
                                     incoming = smartAdjusted
                                 )
-                                val textChanged = newValue.text != editValue.text
+                                val textChanged = newValue.text != previousText
                                 editValue = newValue
 
                                 // 仅正文真正变化时写数据库，保留 selection 和 IME composition。
@@ -3028,6 +3102,55 @@ fun BulletNoteRow(
                                         )
                                     } else {
                                         editorHistory.updateSelectionOnly(newValue.selection)
+                                    }
+                                }
+
+                                // 同步打卡候选列表与统计卡片显隐状态
+                                val cursorState = if (newValue.selection.collapsed) {
+                                    CheckInEngine.detectCursorState(newValue.text, newValue.selection.end)
+                                } else {
+                                    CheckInCursorState.None
+                                }
+                                if (textChanged) {
+                                    val textGrew = newValue.text.length > previousText.length
+                                    when (cursorState) {
+                                        is CheckInCursorState.SelectingCandidate -> {
+                                            activeCheckInStats = null
+                                            if (dismissedCandidateMarkerOffset != cursorState.markerStartOffset) {
+                                                checkInCandidateEnabled = true
+                                            }
+                                        }
+
+                                        is CheckInCursorState.AtClosedMarker -> {
+                                            checkInCandidateEnabled = false
+                                            dismissedCandidateMarkerOffset = null
+                                            val justTypedClosingMarker = textGrew &&
+                                                newValue.composition == null &&
+                                                newValue.selection.end > 0 &&
+                                                newValue.text[newValue.selection.end - 1] == CheckInEngine.MARKER
+                                            activeCheckInStats = if (justTypedClosingMarker) {
+                                                cursorState
+                                            } else {
+                                                null
+                                            }
+                                        }
+
+                                        CheckInCursorState.None -> {
+                                            checkInCandidateEnabled = false
+                                            dismissedCandidateMarkerOffset = null
+                                            activeCheckInStats = null
+                                        }
+                                    }
+                                } else {
+                                    val currentStats = activeCheckInStats
+                                    if (currentStats != null &&
+                                        (!newValue.selection.collapsed ||
+                                            newValue.selection.end != currentStats.markerEndOffset)
+                                    ) {
+                                        activeCheckInStats = null
+                                    }
+                                    if (checkInCandidateEnabled && cursorState !is CheckInCursorState.SelectingCandidate) {
+                                        checkInCandidateEnabled = false
                                     }
                                 }
                             },
@@ -3076,6 +3199,13 @@ fun BulletNoteRow(
                                                     editValue.text == editorHistory.current.text
                                                 ) {
                                                     editorHistory.updateSelectionOnly(newSelection)
+                                                }
+                                                val currentStats = activeCheckInStats
+                                                if (currentStats != null &&
+                                                    (!newSelection.collapsed ||
+                                                        newSelection.end != currentStats.markerEndOffset)
+                                                ) {
+                                                    activeCheckInStats = null
                                                 }
                                             }
                                         )
@@ -3470,7 +3600,52 @@ fun BulletNoteRow(
             }
         }
 
-        if (isEditing && activeHintKeyword != null && displayedHintNotes.isNotEmpty()) {
+        if (isEditing && visibleCheckInCandidates.isNotEmpty() && currentCheckInCandidateState != null) {
+            Spacer(modifier = Modifier.height(4.dp))
+            CheckInCandidateCard(
+                candidates = visibleCheckInCandidates,
+                onSelect = { selectedItem ->
+                    val markerStart = currentCheckInCandidateState.markerStartOffset
+                        .coerceIn(0, editValue.text.length)
+                    val cursorEnd = editValue.selection.end
+                        .coerceIn(markerStart, editValue.text.length)
+                    val insertion = "${CheckInEngine.MARKER}${selectedItem.displayName}${CheckInEngine.MARKER}"
+                    val updatedText = editValue.text.substring(0, markerStart) +
+                        insertion +
+                        editValue.text.substring(cursorEnd)
+                    val updatedCursor = markerStart + insertion.length
+                    pendingDeleteConfirm = false
+                    editValue = TextFieldValue(
+                        text = updatedText,
+                        selection = TextRange(updatedCursor),
+                        composition = null
+                    )
+                    lastCheckedEditText = updatedText
+                    onContentChange(updatedText)
+                    editorHistory.recordTextChange(
+                        newText = updatedText,
+                        newSelection = TextRange(updatedCursor),
+                        currentAttachments = editAttachments
+                    )
+                    checkInCandidateEnabled = false
+                    dismissedCandidateMarkerOffset = null
+                    activeCheckInStats = CheckInEngine.detectCursorState(updatedText, updatedCursor)
+                        as? CheckInCursorState.AtClosedMarker
+                },
+                onDismiss = {
+                    dismissedCandidateMarkerOffset = currentCheckInCandidateState.markerStartOffset
+                    checkInCandidateEnabled = false
+                }
+            )
+        } else if (isEditing && activeCheckInStats != null) {
+            val closedMarker = activeCheckInStats!!
+            Spacer(modifier = Modifier.height(4.dp))
+            CheckInStatsCard(
+                itemName = activeCheckInComparisonStats?.displayName ?: closedMarker.itemName,
+                comparisonStats = activeCheckInComparisonStats,
+                onDismiss = { activeCheckInStats = null }
+            )
+        } else if (isEditing && activeHintKeyword != null && displayedHintNotes.isNotEmpty()) {
             val safePageIndex = hintPageIndex.coerceIn(0, displayedHintNotes.lastIndex)
             val currentHintNote = displayedHintNotes[safePageIndex]
 
@@ -3592,6 +3767,362 @@ private fun NoteBulletGlyph(
                 drawPath(path = starPath, color = color)
             }
         }
+    }
+}
+
+/**
+ * 编辑态输入 `&` 时内嵌展示的历史打卡项目候选卡片（不抢焦点、不收软键盘）。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CheckInCandidateCard(
+    candidates: List<CheckInItemSummary>,
+    onSelect: (CheckInItemSummary) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isEInk = LocalIsEInkTheme.current
+    val headerMutedColor = if (isEInk) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val chipBg = if (isEInk) {
+        MaterialTheme.colorScheme.surface
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f)
+    }
+    val chipBorderColor = if (isEInk) {
+        MaterialTheme.colorScheme.outline
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = 1.dp,
+                color = if (isEInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .focusProperties { canFocus = false }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .padding(top = 4.dp, bottom = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "打卡项目",
+                style = MaterialTheme.typography.labelMedium,
+                color = headerMutedColor,
+                modifier = Modifier.weight(1f),
+                maxLines = 1
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .focusProperties { canFocus = false }
+                    .clickable(onClick = onDismiss)
+                    .semantics { contentDescription = "关闭打卡项目列表" },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = null,
+                    tint = headerMutedColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 128.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp)
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (item in candidates) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(chipBg)
+                            .border(
+                                width = if (isEInk) 1.dp else 0.75.dp,
+                                color = chipBorderColor,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .focusProperties { canFocus = false }
+                            .clickable { onSelect(item) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = item.displayName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 打卡项目闭合标记 `&项目名&` 后内嵌展示的统计对比卡片：
+ * - 仅展示聚合统计数值，不列历次明细；
+ * - 对比展示「近 30 天」与「全部」两组数据（跨度天数、记录次数/天数、平均值、记录频率）；
+ * - 不抢输入框焦点，用户在标记符后继续录入数值时立即自动消失。
+ */
+@Composable
+private fun CheckInStatsCard(
+    itemName: String,
+    comparisonStats: CheckInComparisonStats?,
+    onDismiss: () -> Unit
+) {
+    val isEInk = LocalIsEInkTheme.current
+    val mutedColor = if (isEInk) {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val dividerColor = if (isEInk) {
+        MaterialTheme.colorScheme.outline
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = 1.dp,
+                color = dividerColor,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .focusProperties { canFocus = false }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .padding(top = 4.dp, bottom = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = itemName,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .focusProperties { canFocus = false }
+                    .clickable(onClick = onDismiss)
+                    .semantics { contentDescription = "关闭打卡统计" },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = null,
+                    tint = mutedColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        if (comparisonStats == null) {
+            Text(
+                text = "首次记录，继续输入数值即可",
+                style = MaterialTheme.typography.bodySmall,
+                color = mutedColor,
+                modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 2.dp)
+            )
+        } else {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "区间",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = mutedColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(1.35f)
+                )
+                Text(
+                    text = "次数",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = mutedColor,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(0.95f)
+                )
+                Text(
+                    text = "均值",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = mutedColor,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(1.1f)
+                )
+                Text(
+                    text = "频率",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = mutedColor,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(0.85f)
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                thickness = 0.6.dp,
+                color = dividerColor.copy(alpha = if (isEInk) 1f else 0.7f)
+            )
+
+            CheckInPeriodStatsRow(
+                periodLabel = "近${comparisonStats.recent30Days.spanDays}天",
+                stats = comparisonStats.recent30Days,
+                mutedColor = mutedColor
+            )
+
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                thickness = 0.5.dp,
+                color = dividerColor.copy(alpha = if (isEInk) 0.7f else 0.45f)
+            )
+
+            CheckInPeriodStatsRow(
+                periodLabel = "全部(${comparisonStats.allTime.spanDays}天)",
+                stats = comparisonStats.allTime,
+                mutedColor = mutedColor
+            )
+
+            if (comparisonStats.allTime.excludedUnitMismatchCount > 0) {
+                Text(
+                    text = "另有 ${comparisonStats.allTime.excludedUnitMismatchCount} 条不同单位记录未计入均值",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = mutedColor,
+                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckInPeriodStatsRow(
+    periodLabel: String,
+    stats: CheckInPeriodStats,
+    mutedColor: Color
+) {
+    val valueColor = MaterialTheme.colorScheme.onSurface
+    val avgText = stats.averageValue?.let { avg ->
+        "${CheckInEngine.formatNumericValue(avg)}${stats.displayUnit}"
+    } ?: "—"
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = periodLabel,
+            style = MaterialTheme.typography.bodySmall,
+            color = mutedColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1.35f)
+        )
+        Column(
+            modifier = Modifier.weight(0.95f),
+            horizontalAlignment = Alignment.End
+        ) {
+            Text(
+                text = "${stats.recordCount}次",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = valueColor,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (stats.activeDays > 0 && stats.activeDays != stats.recordCount) {
+                Text(
+                    text = "${stats.activeDays}天",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = mutedColor,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        Text(
+            text = avgText,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1.1f)
+        )
+        Text(
+            text = "${stats.frequencyPercent}%",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.85f)
+        )
     }
 }
 
