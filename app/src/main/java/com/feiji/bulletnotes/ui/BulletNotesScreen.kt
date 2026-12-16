@@ -4793,7 +4793,7 @@ private fun resolveCheckInFlowDropTarget(
 /**
  * 打卡项目闭合标记 `&项目名&` 后内嵌展示的统计对比卡片：
  * - 仅展示聚合统计数值，不列历次明细；
- * - 对比展示「近 30 天」与「全部」两组数据（跨度天数、记录次数/天数、平均值、记录频率）；
+ * - 总跨度 > 30 天时对比展示「近 30 天」与「全部」两组数据；总跨度 ≤ 30 天时仅展示「近 N 天」一行以避免重复；
  * - 不抢输入框焦点，用户在标记符后继续录入数值时立即自动消失。
  */
 @Composable
@@ -4923,23 +4923,28 @@ private fun CheckInStatsCard(
                 color = dividerColor.copy(alpha = if (isEInk) 1f else 0.7f)
             )
 
+            val showAllTimeRow =
+                comparisonStats.allTime.spanDays > comparisonStats.recent30Days.spanDays
+
             CheckInPeriodStatsRow(
                 periodLabel = "近${comparisonStats.recent30Days.spanDays}天",
                 stats = comparisonStats.recent30Days,
                 mutedColor = mutedColor
             )
 
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                thickness = 0.5.dp,
-                color = dividerColor.copy(alpha = if (isEInk) 0.7f else 0.45f)
-            )
+            if (showAllTimeRow) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    thickness = 0.5.dp,
+                    color = dividerColor.copy(alpha = if (isEInk) 0.7f else 0.45f)
+                )
 
-            CheckInPeriodStatsRow(
-                periodLabel = "全部(${comparisonStats.allTime.spanDays}天)",
-                stats = comparisonStats.allTime,
-                mutedColor = mutedColor
-            )
+                CheckInPeriodStatsRow(
+                    periodLabel = "全部(${comparisonStats.allTime.spanDays}天)",
+                    stats = comparisonStats.allTime,
+                    mutedColor = mutedColor
+                )
+            }
 
             if (comparisonStats.allTime.excludedUnitMismatchCount > 0) {
                 Text(
