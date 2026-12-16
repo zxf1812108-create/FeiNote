@@ -529,8 +529,9 @@ object CheckInEngine {
 
     /**
      * 计算指定打卡项目的「近 30 天」与「全部」对比统计。
-     * - 仅统计日期 <= referenceDate 的记录，排除未来计划；
-     * - 排除当前光标正在编辑的这一处未完成打卡标记，避免刚选完项目时把空记录计入自身。
+     * - 统计截止日期固定为 `referenceDate` 的前一天（即昨日），仅统计最早一条记录至昨日的数据，
+     *   避免在录入当日打卡前将尚未录入的当日计入天数与频率分母；
+     * - 同时排除当前光标正在编辑的这一处未完成打卡标记作为兜底防护。
      */
     fun computeComparisonStats(
         index: CheckInIndex,
@@ -542,8 +543,9 @@ object CheckInEngine {
         excludeMarkerStartInLine: Int
     ): CheckInComparisonStats? {
         val summary = index.byNormalizedName[normalizedName] ?: return null
+        val statsEndDate = referenceDate.minusDays(1)
         val eligible = summary.records.filter { rec ->
-            !rec.localDate.isAfter(referenceDate) &&
+            !rec.localDate.isAfter(statsEndDate) &&
                 !(rec.noteId == excludeNoteId &&
                     rec.lineIndex == excludeLineIndex &&
                     rec.markerStartInLine == excludeMarkerStartInLine)
@@ -556,11 +558,11 @@ object CheckInEngine {
             u == "km" || u == "公里" || u == "千米" || u == "米"
         }
 
-        val recentStart = referenceDate.minusDays((RECENT_WINDOW_DAYS - 1).toLong())
+        val recentStart = statsEndDate.minusDays((RECENT_WINDOW_DAYS - 1).toLong())
         val recentRecords = eligible.filter { !it.localDate.isBefore(recentStart) }
 
         val earliestDate = eligible.minOf { it.localDate }
-        val allTimeSpanDays = (ChronoUnit.DAYS.between(earliestDate, referenceDate).toInt() + 1)
+        val allTimeSpanDays = (ChronoUnit.DAYS.between(earliestDate, statsEndDate).toInt() + 1)
             .coerceAtLeast(1)
         val recentSpanDays = minOf(RECENT_WINDOW_DAYS, allTimeSpanDays)
 
