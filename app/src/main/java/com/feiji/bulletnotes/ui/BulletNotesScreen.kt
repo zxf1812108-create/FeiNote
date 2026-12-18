@@ -3385,6 +3385,11 @@ fun BulletNoteRow(
             val videoActionBlocked = isImportingImages || isAnyVideoImporting || hasEditImages || hasEditVideo
             val toolbarIconTint = MaterialTheme.colorScheme.onSurfaceVariant
             val toolbarMutedTint = hintMutedColor()
+            val hasQuickPasteClip = rememberCanShowQuickPaste(enabled = isEditing)
+            val canShowQuickPaste = hasQuickPasteClip &&
+                editValue.selection.collapsed &&
+                editingHintNoteId == null &&
+                !pendingDeleteConfirm
 
             Column(
                 modifier = Modifier
@@ -3477,6 +3482,38 @@ fun BulletNoteRow(
                         horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (canShowQuickPaste) {
+                            IconButton(
+                                onClick = {
+                                    val pasted = ClipboardPasteTracker.readAndConsumeText(context)
+                                    if (pasted != null) {
+                                        val newValue = insertPastedTextAtCursor(editValue, pasted)
+                                        editValue = newValue
+                                        onContentChange(newValue.text)
+                                        editorHistory.recordTextChange(
+                                            newText = newValue.text,
+                                            newSelection = newValue.selection,
+                                            currentAttachments = editAttachments
+                                        )
+                                        checkInCandidateEnabled = false
+                                        dismissedCandidateMarkerOffset = null
+                                        activeCheckInStats = null
+                                    }
+                                },
+                                modifier = Modifier
+                                    .width(38.dp)
+                                    .height(44.dp)
+                                    .focusProperties { canFocus = false }
+                                    .semantics { contentDescription = "粘贴剪贴板内容" }
+                            ) {
+                                PasteClipboardIcon(
+                                    color = toolbarIconTint,
+                                    strokeWidthDp = 1.75f,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
                         if (allowAlarm) {
                             val alarmTint = if (activeAlarmMillis != null) {
                                 MaterialTheme.colorScheme.primary
@@ -5553,6 +5590,9 @@ private fun KeywordHintCard(
                                         innerTextField()
                                     }
                                 }
+                                val hasHintQuickPasteClip = rememberCanShowQuickPaste(enabled = isEditingHint)
+                                val canShowHintQuickPaste = hasHintQuickPasteClip &&
+                                    hintEditValue.selection.collapsed
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -5560,6 +5600,29 @@ private fun KeywordHintCard(
                                     horizontalArrangement = Arrangement.End,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    if (canShowHintQuickPaste) {
+                                        IconButton(
+                                            onClick = {
+                                                val pasted = ClipboardPasteTracker.readAndConsumeText(context)
+                                                if (pasted != null) {
+                                                    val newValue = insertPastedTextAtCursor(hintEditValue, pasted)
+                                                    hintEditValue = newValue
+                                                    onContentChange(newValue.text)
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .width(38.dp)
+                                                .height(44.dp)
+                                                .focusProperties { canFocus = false }
+                                                .semantics { contentDescription = "粘贴剪贴板内容" }
+                                        ) {
+                                            PasteClipboardIcon(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                strokeWidthDp = 1.75f,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
                                     EditorActionButton(
                                         symbol = EditorActionSymbol.Collapse,
                                         contentDescription = "收起编辑",
