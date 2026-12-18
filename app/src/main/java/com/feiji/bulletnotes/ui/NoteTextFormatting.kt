@@ -1476,6 +1476,54 @@ object NoteTextFormatting {
         }
     }
 
+    data class WordJoinerTapCorrection(
+        val jumpedRawOffset: Int,
+        val correctedRawOffset: Int
+    )
+
+    /**
+     * 修正多行同源排版中以零宽 `WORD_JOINER` 结尾的段落（如开头/中间空行、无垫片代码块行）点击定位误差：
+     * - 当触点垂直落在某行内，且 `getOffsetForPosition` 因触点位于零宽占位符右侧而返回该行 `lineEnd`
+     *   并越界映射到下一行行首时，返回本行行尾对应的原文偏移量；
+     * - 其余正常点击返回 null。
+     */
+    fun resolveWordJoinerTapCorrection(
+        layout: TextLayoutResult,
+        position: Offset,
+        offsetMapping: OffsetMapping,
+        rawText: String
+    ): WordJoinerTapCorrection? {
+        if (rawText.isEmpty() || layout.lineCount == 0) return null
+        val transText = layout.layoutInput.text.text
+        if (transText.isEmpty()) return null
+
+        val clampedY = position.y.coerceIn(0f, (layout.size.height.toFloat() - 1f).coerceAtLeast(0f))
+        val line = layout.getLineForVerticalPosition(clampedY)
+            .coerceIn(0, layout.lineCount - 1)
+        val lineStart = layout.getLineStart(line)
+        val lineEnd = layout.getLineEnd(line, visibleEnd = false)
+        if (lineEnd <= lineStart || lineEnd > transText.length) return null
+
+        if (transText[lineEnd - 1] != WORD_JOINER) return null
+
+        val clampedPos = Offset(position.x.coerceAtLeast(0f), clampedY)
+        val rawTransOff = layout.getOffsetForPosition(clampedPos)
+            .coerceIn(0, transText.length)
+        if (rawTransOff != lineEnd) return null
+
+        val lineRawEnd = offsetMapping.transformedToOriginal(lineEnd - 1)
+            .coerceIn(0, rawText.length)
+        val jumpedRaw = offsetMapping.transformedToOriginal(lineEnd)
+            .coerceIn(0, rawText.length)
+        if (jumpedRaw <= lineRawEnd) return null
+        if (lineRawEnd !in rawText.indices || rawText[lineRawEnd] != '\n') return null
+
+        return WordJoinerTapCorrection(
+            jumpedRawOffset = jumpedRaw,
+            correctedRawOffset = lineRawEnd
+        )
+    }
+
     /**
      * 判断文档中某行行首是否处于未闭合的围栏代码块内部。
      */

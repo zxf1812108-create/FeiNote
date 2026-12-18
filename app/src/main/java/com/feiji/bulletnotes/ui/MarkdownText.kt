@@ -483,9 +483,19 @@ class MarkdownHitTester {
 
         return when (target) {
             is Segment.FormattedText -> {
-                val transOff = target.layout.getOffsetForPosition(clampedPos)
-                    .coerceIn(0, target.maxTransformedOffset)
-                target.rawBaseOffset + target.formatted.offsetMapping.transformedToOriginal(transOff)
+                val correction = NoteTextFormatting.resolveWordJoinerTapCorrection(
+                    layout = target.layout,
+                    position = clampedPos,
+                    offsetMapping = target.formatted.offsetMapping,
+                    rawText = target.formatted.rawText
+                )
+                if (correction != null) {
+                    target.rawBaseOffset + correction.correctedRawOffset
+                } else {
+                    val transOff = target.layout.getOffsetForPosition(clampedPos)
+                        .coerceIn(0, target.maxTransformedOffset)
+                    target.rawBaseOffset + target.formatted.offsetMapping.transformedToOriginal(transOff)
+                }
             }
 
             is Segment.InlineText -> {

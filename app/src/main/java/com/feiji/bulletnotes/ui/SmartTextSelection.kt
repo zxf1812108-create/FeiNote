@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -44,6 +45,10 @@ class SmartSelectionController {
 
     private var isSmartSelecting: Boolean = false
     private var anchorUnitRange: TextRange? = null
+    private var pendingTapPos: Offset? = null
+
+    val isSmartSelectingActive: Boolean get() = isSmartSelecting
+    val lastPressOrigin: Offset get() = pressOriginPos
 
     fun onPointerDown(position: Offset) {
         isPointerDown = true
@@ -51,12 +56,38 @@ class SmartSelectionController {
         currentPointerPos = position
         isSmartSelecting = false
         anchorUnitRange = null
+        pendingTapPos = null
     }
 
-    fun onPointerUp() {
+    fun onPointerUp(shortTapPosition: Offset? = null) {
         isPointerDown = false
         isSmartSelecting = false
         anchorUnitRange = null
+        pendingTapPos = shortTapPosition
+    }
+
+    /**
+     * 兜底修正：当原光标已经停在越界后的下一行行首（例如刚在开头按回车插入空行，光标停在第二行行首）时，
+     * 再次点击该空行会导致 BasicTextField 算出的目标索引与当前光标相同而跳过 onValueChange，
+     * 在同一帧的 Final 通道补齐光标修正。
+     */
+    fun consumePendingTapFallback(currentValue: TextFieldValue): TextRange? {
+        val tapPos = pendingTapPos ?: return null
+        pendingTapPos = null
+        if (!currentValue.selection.collapsed || currentValue.composition != null) return null
+        val currentLayout = layout ?: return null
+        if (!canUseDirectLayoutHitTest(currentLayout)) return null
+        val correction = NoteTextFormatting.resolveWordJoinerTapCorrection(
+            layout = currentLayout,
+            position = tapPos,
+            offsetMapping = offsetMapping,
+            rawText = currentValue.text
+        ) ?: return null
+        return if (currentValue.selection.start == correction.jumpedRawOffset) {
+            TextRange(correction.correctedRawOffset)
+        } else {
+            null
+        }
     }
 
     fun onPointerMove(position: Offset, currentValue: TextFieldValue): TextRange? {
@@ -75,6 +106,7 @@ class SmartSelectionController {
 
     /**
      * 在 BasicTextField.onValueChange 中拦截并修正长按触发/长按拖动产生的选区，
+     * 以及单击开头/中间空行时因零宽占位符导致的落点越界，
      * 不影响正常打字、IME 组词、全选菜单及松手后拖动选区水滴手柄。
      */
     fun adjustIncomingValue(
@@ -90,8 +122,39 @@ class SmartSelectionController {
         previous: TextFieldValue,
         incoming: TextFieldValue
     ): TextFieldValue {
-        // 文本或输入法组词状态发生变化时，立即退出长按选区会话并原样放行。
-        if (incoming.text != previous.text || incoming.composition != previous.composition) {
+        // 文本发生变化时，立即退出长按选区会话并原样放行。
+        if (incoming.text != previous.text) {
+            isSmartSelecting = false
+            anchorUnitRange = null
+            pendingTapPos = null
+            return incoming
+        }
+
+        // 选区折叠（普通单击落光标）：优先修正空行/无垫片段落末行的零宽占位符越界。
+        if (incoming.selection.collapsed) {
+            isSmartSelecting = false
+            anchorUnitRange = null
+            val tapPos = pendingTapPos
+            pendingTapPos = null
+            if (tapPos != null && incoming.composition == null) {
+                val currentLayout = layout
+                if (currentLayout != null && canUseDirectLayoutHitTest(currentLayout)) {
+                    val correction = NoteTextFormatting.resolveWordJoinerTapCorrection(
+                        layout = currentLayout,
+                        position = tapPos,
+                        offsetMapping = offsetMapping,
+                        rawText = incoming.text
+                    )
+                    if (correction != null && incoming.selection.start == correction.jumpedRawOffset) {
+                        return incoming.copy(selection = TextRange(correction.correctedRawOffset))
+                    }
+                }
+            }
+            return incoming
+        }
+
+        // 输入法组词状态发生变化时，立即退出长按选区会话并原样放行。
+        if (incoming.composition != previous.composition) {
             isSmartSelecting = false
             anchorUnitRange = null
             return incoming
@@ -99,13 +162,6 @@ class SmartSelectionController {
 
         // 手指未按在正文区域（如点击“全选”菜单、拖动弹出层中的水滴手柄、方向键移动）时原样放行。
         if (!isPointerDown) {
-            return incoming
-        }
-
-        // 选区折叠（普通单击落光标）时原样放行。
-        if (incoming.selection.collapsed) {
-            isSmartSelecting = false
-            anchorUnitRange = null
             return incoming
         }
 
@@ -168,8 +224,12 @@ fun Modifier.smartSelectionObserver(
             latestController.containerWidthPx = coords.size.width
         }
         .pointerInput(key) {
+            val touchSlop = viewConfiguration.touchSlop
+            val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
             awaitPointerEventScope {
                 var activePointerId: PointerId? = null
+                var pressDownTimeMs = 0L
+                var movedBeyondSlop = false
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val changes = event.changes
@@ -177,14 +237,38 @@ fun Modifier.smartSelectionObserver(
                         val down = changes.firstOrNull { it.pressed }
                         if (down != null) {
                             activePointerId = down.id
+                            pressDownTimeMs = down.uptimeMillis
+                            movedBeyondSlop = false
                             latestController.onPointerDown(down.position)
                         }
                     } else {
                         val current = changes.firstOrNull { it.id == activePointerId }
                         if (current == null || !current.pressed) {
+                            val wasShortTap = current != null &&
+                                event.type == PointerEventType.Release &&
+                                !movedBeyondSlop &&
+                                !latestController.isSmartSelectingActive &&
+                                (current.uptimeMillis - pressDownTimeMs) < longPressTimeoutMs
+                            val tapPos = if (wasShortTap) latestController.lastPressOrigin else null
                             activePointerId = null
-                            latestController.onPointerUp()
+                            latestController.onPointerUp(shortTapPosition = tapPos)
+
+                            if (tapPos != null) {
+                                awaitPointerEvent(PointerEventPass.Final)
+                                val fallbackSelection = latestController.consumePendingTapFallback(latestValue)
+                                if (fallbackSelection != null && fallbackSelection != latestValue.selection) {
+                                    ActiveSelectionTracker.updateFromValue(
+                                        latestValue.copy(selection = fallbackSelection)
+                                    )
+                                    latestOnSelectionChange(fallbackSelection)
+                                }
+                            }
                         } else {
+                            if (!movedBeyondSlop &&
+                                (current.position - latestController.lastPressOrigin).getDistance() > touchSlop
+                            ) {
+                                movedBeyondSlop = true
+                            }
                             val updatedSelection = latestController.onPointerMove(
                                 position = current.position,
                                 currentValue = latestValue
