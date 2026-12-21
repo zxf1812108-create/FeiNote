@@ -25,6 +25,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -92,6 +93,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -256,7 +258,7 @@ private class MdxWebViewController {
  * 极简离线 MDX 词典查词弹窗（完整复刻飞文/feiartical 体验）：
  * - 顶部栏：返回箭头/词典图标 + 无边框行内单词输入框（聚焦显底线）+ 词典名（多本命中带下划线可循环切换）+ 关闭按钮；
  * - 释义区：Shadow DOM 样式隔离、HTML/CSS 净化、强制统一字号行高、深色模式反色护眼、相关候选词横向条、entry:///bword:///#anchor 跳转及历史栈滚动恢复；
- * - 精准翻页：左半屏上翻 / 右半屏下翻 + 视觉行计算 + 上下边缘半行遮罩 + 末页动态占位 + 音量键接管；
+ * - 精准翻页与快捷关闭：左 1/3 上翻 / 中 1/3 关闭 / 右 1/3 下翻 + 视觉行计算 + 上下边缘半行遮罩 + 末页动态占位 + 音量键接管；
  * - 高度与编辑态：查好词直接拉长；点击左上角收缩为完整屏幕 50%（防 adjustResize 二次缩水并避让键盘），150ms 防抖查词不打断输入；
  *   4 种退出编辑态拉长时机：回车/搜索键、点选候选/跳转/返回/切换词典、手动收起软键盘、编辑态点击释义区不翻页仅退出拉长。
  */
@@ -1057,14 +1059,23 @@ fun DictionaryLookupDialog(
                             }
 
                             isLoading && activeResult == null -> {
+                                val latestBlockingPaging by rememberUpdatedState(blockingPaging)
+                                val latestOnDismiss by rememberUpdatedState(onDismiss)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null
-                                        ) {
-                                            if (isEditing) exitEditModeAndExpand()
+                                        .pointerInput(Unit) {
+                                            detectTapGestures { offset ->
+                                                if (latestBlockingPaging || webController.isPagingBlockedNow()) {
+                                                    exitEditModeAndExpand()
+                                                    dismissDialogKeyboard()
+                                                } else if (size.width > 0 &&
+                                                    offset.x >= size.width / 3f &&
+                                                    offset.x < (size.width * 2f) / 3f
+                                                ) {
+                                                    latestOnDismiss()
+                                                }
+                                            }
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1105,14 +1116,23 @@ fun DictionaryLookupDialog(
                                         }
                                     }
                                 } else {
+                                    val latestBlockingPaging by rememberUpdatedState(blockingPaging)
+                                    val latestOnDismiss by rememberUpdatedState(onDismiss)
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .clickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null
-                                            ) {
-                                                if (isEditing) exitEditModeAndExpand()
+                                            .pointerInput(Unit) {
+                                                detectTapGestures { offset ->
+                                                    if (latestBlockingPaging || webController.isPagingBlockedNow()) {
+                                                        exitEditModeAndExpand()
+                                                        dismissDialogKeyboard()
+                                                    } else if (size.width > 0 &&
+                                                        offset.x >= size.width / 3f &&
+                                                        offset.x < (size.width * 2f) / 3f
+                                                    ) {
+                                                        latestOnDismiss()
+                                                    }
+                                                }
                                             },
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -1194,6 +1214,7 @@ fun DictionaryLookupDialog(
                                         exitEditModeAndExpand()
                                         dismissDialogKeyboard()
                                     },
+                                    onTapClose = onDismiss,
                                     onContentHeightMeasured = { token, heightCssPx ->
                                         if (token == currentContentToken && heightCssPx > 0) {
                                             measuredContentToken = token
@@ -1220,11 +1241,13 @@ private fun MdxPagedShadowWebView(
     backgroundArgb: Int,
     onNavigateEntry: (word: String, anchor: String?) -> Unit,
     onTapWhileEditing: () -> Unit,
+    onTapClose: () -> Unit,
     onContentHeightMeasured: (token: String, heightCssPx: Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val latestOnNavigate by rememberUpdatedState(onNavigateEntry)
     val latestOnTapWhileEditing by rememberUpdatedState(onTapWhileEditing)
+    val latestOnTapClose by rememberUpdatedState(onTapClose)
     val latestOnContentHeight by rememberUpdatedState(onContentHeightMeasured)
 
     val appContext = LocalContext.current.applicationContext
@@ -1266,6 +1289,15 @@ private fun MdxPagedShadowWebView(
                         fun onTapWhileEditing() {
                             controller.extendPagingCooldown(320L)
                             post { latestOnTapWhileEditing() }
+                        }
+
+                        @JavascriptInterface
+                        fun onTapClose() {
+                            post {
+                                if (!controller.isPagingBlockedNow()) {
+                                    latestOnTapClose()
+                                }
+                            }
                         }
 
                         @JavascriptInterface
@@ -1694,6 +1726,14 @@ private fun buildIsolatedMdxDocument(
                 return false;
             }
 
+            let pendingCloseTimer = null;
+            function cancelPendingClose() {
+                if (pendingCloseTimer !== null) {
+                    clearTimeout(pendingCloseTimer);
+                    pendingCloseTimer = null;
+                }
+            }
+
             // 拦截 Shadow DOM 内部链接：entry:// / bword:// 跨词跳转，#anchor 词条内锚点跳转
             shadow.addEventListener('click', function(ev) {
                 const path = ev.composedPath ? ev.composedPath() : [];
@@ -1708,6 +1748,7 @@ private fun buildIsolatedMdxDocument(
                 if (!link) return;
                 const href = (link.getAttribute('href') || '').trim();
                 if (!href) return;
+                cancelPendingClose();
                 ev.preventDefault();
                 ev.stopPropagation();
 
@@ -1903,8 +1944,29 @@ private fun buildIsolatedMdxDocument(
                 updateClipMasks();
             });
 
-            // 点击左右半屏翻页（拖拽滚动、划词、点击链接/按钮时不翻页；编辑态/键盘弹出/收起冷却期内点击仅退出编辑并拉长，绝不翻页）
+            // 严格三等分点击：左 1/3 上翻 / 中 1/3 关闭 / 右 1/3 下翻
+            // 保护：拖拽滚动、长按、按下前/抬手时存在选区、点击交互元素时不触发；编辑态/键盘弹出/收起冷却期内仅退出编辑并拉长。
             let downX = 0, downY = 0, downTime = 0, moved = false, downBlockedByIme = false;
+            let hadSelectionOnDown = false, lastNonEmptySelectionMs = 0;
+
+            function hasActiveTextSelection() {
+                try {
+                    const winSel = window.getSelection ? window.getSelection().toString().trim() : '';
+                    if (winSel.length > 0) return true;
+                } catch (e) {}
+                try {
+                    const shSel = shadow.getSelection ? shadow.getSelection().toString().trim() : '';
+                    if (shSel.length > 0) return true;
+                } catch (e) {}
+                return false;
+            }
+
+            document.addEventListener('selectionchange', function() {
+                if (hasActiveTextSelection()) {
+                    lastNonEmptySelectionMs = Date.now();
+                }
+            });
+
             function checkPagingBlocked() {
                 if (window.__mdxEditing) return true;
                 try {
@@ -1915,12 +1977,60 @@ private fun buildIsolatedMdxDocument(
                 return false;
             }
 
+            function isInteractiveElement(ev) {
+                const path = ev.composedPath ? ev.composedPath() : [];
+                for (let i = 0; i < path.length; i++) {
+                    const el = path[i];
+                    if (!el || !el.tagName) continue;
+                    if (el === viewport || el === host || el === container ||
+                        el === document.body || el === document.documentElement) {
+                        continue;
+                    }
+                    const tag = el.tagName.toUpperCase();
+                    if (tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' ||
+                        tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'OPTION' ||
+                        tag === 'SUMMARY' || tag === 'DETAILS' || tag === 'LABEL' ||
+                        tag === 'VIDEO' || tag === 'AUDIO') {
+                        return true;
+                    }
+                    if (el.getAttribute) {
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        if (role === 'button' || role === 'link' || role === 'tab' || role === 'checkbox') {
+                            return true;
+                        }
+                        if (el.hasAttribute('onclick')) {
+                            return true;
+                        }
+                        const tabindex = el.getAttribute('tabindex');
+                        if (tabindex !== null && parseInt(tabindex, 10) >= 0) {
+                            return true;
+                        }
+                    }
+                    try {
+                        const cs = window.getComputedStyle(el);
+                        if (cs && cs.cursor === 'pointer') {
+                            return true;
+                        }
+                    } catch (e) {}
+                }
+                return false;
+            }
+
+            // 若词典自定义 click 监听器在冒泡/捕获阶段调用了 preventDefault，取消待执行的关闭操作
+            container.addEventListener('click', function(ev) {
+                if (ev.defaultPrevented) {
+                    cancelPendingClose();
+                }
+            }, false);
+
             viewport.addEventListener('pointerdown', function(ev) {
+                cancelPendingClose();
                 downX = ev.clientX;
                 downY = ev.clientY;
                 downTime = Date.now();
                 moved = false;
                 downBlockedByIme = checkPagingBlocked();
+                hadSelectionOnDown = hasActiveTextSelection() || (Date.now() - lastNonEmptySelectionMs) < 200;
             }, { passive: true });
 
             viewport.addEventListener('pointermove', function(ev) {
@@ -1929,36 +2039,43 @@ private fun buildIsolatedMdxDocument(
                 }
             }, { passive: true });
 
+            viewport.addEventListener('pointercancel', function() {
+                moved = true;
+                cancelPendingClose();
+            }, { passive: true });
+
             viewport.addEventListener('pointerup', function(ev) {
                 if (moved || (Date.now() - downTime) > 420) return;
 
-                // 检查是否存在划词选区
-                const winSel = window.getSelection ? window.getSelection().toString().trim() : '';
-                const shSel = (shadow.getSelection ? shadow.getSelection().toString().trim() : '');
-                if (winSel.length > 0 || shSel.length > 0) return;
-
-                // 检查是否点击了链接或交互元素
-                const path = ev.composedPath ? ev.composedPath() : [];
-                for (let i = 0; i < path.length; i++) {
-                    const el = path[i];
-                    if (!el || !el.tagName) continue;
-                    const tag = el.tagName.toUpperCase();
-                    if (tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'SUMMARY') {
-                        return;
-                    }
-                    if (el.getAttribute && el.getAttribute('role') === 'button') {
-                        return;
-                    }
+                // 按下时或抬手时存在划词选区：本次点击仅用于取消选区，绝不翻页或关闭
+                if (hadSelectionOnDown || hasActiveTextSelection()) {
+                    hadSelectionOnDown = false;
+                    return;
                 }
 
-                // 退出编辑态时机 4：按下或抬手时处于编辑态/键盘显示/收起冷却期，仅退出编辑收起键盘并拉长，停留在当前页绝不翻页
+                // 命中链接、按钮或自定义可交互元素：仅保留词典自身交互
+                if (isInteractiveElement(ev)) return;
+
+                // 退出编辑态时机 4：按下或抬手时处于编辑态/键盘显示/收起冷却期，仅退出编辑收起键盘并拉长，绝不翻页或关闭
                 if (downBlockedByIme || checkPagingBlocked()) {
                     try { AndroidBridge.onTapWhileEditing(); } catch (e) {}
                     return;
                 }
 
-                if (ev.clientX < window.innerWidth * 0.5) {
+                const rect = viewport.getBoundingClientRect();
+                const zoneWidth = rect.width || viewport.clientWidth || window.innerWidth;
+                const relX = ev.clientX - rect.left;
+                if (zoneWidth <= 0) return;
+
+                if (relX < zoneWidth / 3) {
                     pageUp();
+                } else if (relX < (zoneWidth * 2) / 3) {
+                    cancelPendingClose();
+                    pendingCloseTimer = setTimeout(function() {
+                        pendingCloseTimer = null;
+                        if (hadSelectionOnDown || hasActiveTextSelection() || checkPagingBlocked()) return;
+                        try { AndroidBridge.onTapClose(); } catch (e) {}
+                    }, 0);
                 } else {
                     pageDown();
                 }
