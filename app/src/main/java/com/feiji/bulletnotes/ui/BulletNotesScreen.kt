@@ -1285,7 +1285,6 @@ fun BulletNotesScreen(
                             )
                         }
                         val trailingIconsWidth = 40.dp +
-                            (if (isBrowseMode) 36.dp else 0.dp) +
                             (if (showWebDavAlert) 28.dp else 0.dp)
                         ToolbarMorningWeatherSlot(
                             openEventId = weatherOpenEventId,
@@ -1321,26 +1320,6 @@ fun BulletNotesScreen(
                                                 center = Offset(cx, size.height * 0.80f)
                                             )
                                         }
-                                    }
-                                }
-
-                                if (isBrowseMode) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .semantics { contentDescription = "浏览模式已开启，点击退出" }
-                                            .clickable {
-                                                viewModel.setBrowseMode(false)
-                                                viewModel.showMessage("已退出浏览模式")
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        BrowseModeBookIcon(
-                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = topIconAlpha),
-                                            strokeWidthDp = 1.55f,
-                                            modifier = Modifier.size(19.dp)
-                                        )
                                     }
                                 }
 
@@ -1736,7 +1715,9 @@ fun BulletNotesScreen(
                                     viewModel.insertNoteAfter(note, "")
                                 },
                                 onHintBulletClick = { hintNote ->
-                                    viewModel.cycleBulletType(hintNote)
+                                    if (!isBrowseMode) {
+                                        viewModel.cycleBulletType(hintNote)
+                                    }
                                 },
                                 onHintBulletLongClick = { hintNote ->
                                     if (hintNote.bulletType == BulletType.STAR) {
@@ -2871,7 +2852,10 @@ fun BulletNoteRow(
             // 多行笔记时，项目符号固定对齐第一行，不随整条笔记高度垂直居中。
             verticalAlignment = Alignment.Top
         ) {
-            val bulletInteractionSource = remember { MutableInteractionSource() }
+            val bulletInteractionSource = remember(isBrowseMode) { MutableInteractionSource() }
+            val latestIsBrowseMode = rememberUpdatedState(isBrowseMode)
+            val latestOnBulletClick = rememberUpdatedState(onBulletClick)
+            val latestOnBulletLongClick = rememberUpdatedState(onBulletLongClick)
             Box(
                 modifier = Modifier
                     .size(28.dp)
@@ -2883,12 +2867,16 @@ fun BulletNoteRow(
                                 interactionSource = bulletInteractionSource,
                                 indication = null,
                                 onClick = {},
-                                onLongClick = onBulletLongClick
+                                onLongClick = { latestOnBulletLongClick.value() }
                             )
                         } else {
                             Modifier.combinedClickable(
-                                onClick = onBulletClick,
-                                onLongClick = onBulletLongClick
+                                onClick = {
+                                    if (!latestIsBrowseMode.value) {
+                                        latestOnBulletClick.value()
+                                    }
+                                },
+                                onLongClick = { latestOnBulletLongClick.value() }
                             )
                         }
                     ),
@@ -5331,7 +5319,10 @@ private fun KeywordHintCard(
                 .padding(start = 10.dp),
             verticalAlignment = Alignment.Top
         ) {
-            val hintBulletInteractionSource = remember { MutableInteractionSource() }
+            val hintBulletInteractionSource = remember(isBrowseMode) { MutableInteractionSource() }
+            val latestHintBrowseMode = rememberUpdatedState(isBrowseMode)
+            val latestHintBulletClick = rememberUpdatedState(onBulletClick)
+            val latestHintBulletLongClick = rememberUpdatedState(onBulletLongClick)
             Box(
                 modifier = Modifier
                     .size(28.dp)
@@ -5343,12 +5334,16 @@ private fun KeywordHintCard(
                                 interactionSource = hintBulletInteractionSource,
                                 indication = null,
                                 onClick = {},
-                                onLongClick = onBulletLongClick
+                                onLongClick = { latestHintBulletLongClick.value() }
                             )
                         } else {
                             Modifier.combinedClickable(
-                                onClick = onBulletClick,
-                                onLongClick = onBulletLongClick
+                                onClick = {
+                                    if (!latestHintBrowseMode.value) {
+                                        latestHintBulletClick.value()
+                                    }
+                                },
+                                onLongClick = { latestHintBulletLongClick.value() }
                             )
                         }
                     ),
@@ -6564,42 +6559,6 @@ private fun SearchGlassIcon(
             start = Offset(15.2f * scale, 15.2f * scale),
             end = Offset(19.9f * scale, 19.9f * scale),
             strokeWidth = sw,
-            cap = StrokeCap.Round
-        )
-    }
-}
-
-/** 极简线性浏览模式小书本图标，仅在开启浏览模式时轻盈显示，点击即可退出浏览模式。 */
-@Composable
-private fun BrowseModeBookIcon(
-    color: Color,
-    strokeWidthDp: Float = 1.55f,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier) {
-        val scale = size.width / 24f
-        val sw = strokeWidthDp.dp.toPx()
-        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-
-        val leftPage = Path().apply {
-            moveTo(12.0f * scale, 7.2f * scale)
-            quadraticTo(8.8f * scale, 5.8f * scale, 4.4f * scale, 6.4f * scale)
-            lineTo(4.4f * scale, 17.2f * scale)
-            quadraticTo(8.8f * scale, 16.6f * scale, 12.0f * scale, 18.2f * scale)
-        }
-        val rightPage = Path().apply {
-            moveTo(12.0f * scale, 7.2f * scale)
-            quadraticTo(15.2f * scale, 5.8f * scale, 19.6f * scale, 6.4f * scale)
-            lineTo(19.6f * scale, 17.2f * scale)
-            quadraticTo(15.2f * scale, 16.6f * scale, 12.0f * scale, 18.2f * scale)
-        }
-        drawPath(path = leftPage, color = color, style = stroke)
-        drawPath(path = rightPage, color = color, style = stroke)
-        drawLine(
-            color = color,
-            start = Offset(12.0f * scale, 7.2f * scale),
-            end = Offset(12.0f * scale, 18.2f * scale),
-            strokeWidth = sw * 0.9f,
             cap = StrokeCap.Round
         )
     }

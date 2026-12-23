@@ -1659,6 +1659,7 @@ class NoteViewModel(application: Application) : AndroidViewModel(application) {
      * 点击标识符：依次在 方框 (SQUARE) -> 实心圆点 (BULLET_DOT) -> 五角星 (STAR) -> 方框 之间循环切换
      */
     fun cycleBulletType(note: NoteEntity) {
+        if (_isBrowseMode.value) return
         viewModelScope.launch(Dispatchers.IO) {
             val nextType = when (note.bulletType) {
                 BulletType.SQUARE, BulletType.CHECKED -> BulletType.BULLET_DOT
