@@ -1554,19 +1554,21 @@ fun BulletNotesScreen(
                                 },
                                 displayDateFormatter = viewModel.displayDateFormatter,
                                 onBulletClick = {
-                                    if (editingNoteId != note.id) {
-                                        if (editingNoteId != null) {
-                                            viewModel.setEditingNoteId(null)
-                                            focusManager.clearFocus()
+                                    if (!isBrowseMode) {
+                                        if (editingNoteId != note.id) {
+                                            if (editingNoteId != null) {
+                                                viewModel.setEditingNoteId(null)
+                                                focusManager.clearFocus()
+                                            }
+                                            if (expandedNoteId != note.id) {
+                                                expandedNoteId = null
+                                            }
                                         }
-                                        if (expandedNoteId != note.id) {
-                                            expandedNoteId = null
+                                        if (!isSearchMode && isToday && note.bulletType == BulletType.BULLET_DOT) {
+                                            sessionExemptStarIds = sessionExemptStarIds + note.id
                                         }
+                                        viewModel.cycleBulletType(note)
                                     }
-                                    if (!isSearchMode && isToday && note.bulletType == BulletType.BULLET_DOT) {
-                                        sessionExemptStarIds = sessionExemptStarIds + note.id
-                                    }
-                                    viewModel.cycleBulletType(note)
                                 },
                                 onBulletLongClick = {
                                     closeEditor()
@@ -2869,14 +2871,26 @@ fun BulletNoteRow(
             // 多行笔记时，项目符号固定对齐第一行，不随整条笔记高度垂直居中。
             verticalAlignment = Alignment.Top
         ) {
+            val bulletInteractionSource = remember { MutableInteractionSource() }
             Box(
                 modifier = Modifier
                     .size(28.dp)
                     .offset(y = bulletVerticalOffset)
                     .clip(RoundedCornerShape(4.dp))
-                    .combinedClickable(
-                        onClick = onBulletClick,
-                        onLongClick = onBulletLongClick
+                    .then(
+                        if (isBrowseMode) {
+                            Modifier.combinedClickable(
+                                interactionSource = bulletInteractionSource,
+                                indication = null,
+                                onClick = {},
+                                onLongClick = onBulletLongClick
+                            )
+                        } else {
+                            Modifier.combinedClickable(
+                                onClick = onBulletClick,
+                                onLongClick = onBulletLongClick
+                            )
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
@@ -3800,15 +3814,17 @@ fun BulletNoteRow(
                     hintPageIndex = 0
                 },
                 onBulletClick = {
-                    val toggledNext = when (currentHintNote.bulletType) {
-                        BulletType.SQUARE, BulletType.CHECKED -> BulletType.BULLET_DOT
-                        BulletType.BULLET_DOT -> BulletType.STAR
-                        BulletType.STAR -> BulletType.SQUARE
+                    if (!isBrowseMode) {
+                        val toggledNext = when (currentHintNote.bulletType) {
+                            BulletType.SQUARE, BulletType.CHECKED -> BulletType.BULLET_DOT
+                            BulletType.BULLET_DOT -> BulletType.STAR
+                            BulletType.STAR -> BulletType.SQUARE
+                        }
+                        if (pinnedEditingHintNote?.id == currentHintNote.id) {
+                            pinnedEditingHintNote = currentHintNote.copy(bulletType = toggledNext)
+                        }
+                        onHintBulletClick(currentHintNote)
                     }
-                    if (pinnedEditingHintNote?.id == currentHintNote.id) {
-                        pinnedEditingHintNote = currentHintNote.copy(bulletType = toggledNext)
-                    }
-                    onHintBulletClick(currentHintNote)
                 },
                 onBulletLongClick = {
                     onHintBulletLongClick(currentHintNote)
@@ -5315,14 +5331,26 @@ private fun KeywordHintCard(
                 .padding(start = 10.dp),
             verticalAlignment = Alignment.Top
         ) {
+            val hintBulletInteractionSource = remember { MutableInteractionSource() }
             Box(
                 modifier = Modifier
                     .size(28.dp)
                     .offset(y = bulletVerticalOffset)
                     .clip(RoundedCornerShape(4.dp))
-                    .combinedClickable(
-                        onClick = onBulletClick,
-                        onLongClick = onBulletLongClick
+                    .then(
+                        if (isBrowseMode) {
+                            Modifier.combinedClickable(
+                                interactionSource = hintBulletInteractionSource,
+                                indication = null,
+                                onClick = {},
+                                onLongClick = onBulletLongClick
+                            )
+                        } else {
+                            Modifier.combinedClickable(
+                                onClick = onBulletClick,
+                                onLongClick = onBulletLongClick
+                            )
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
