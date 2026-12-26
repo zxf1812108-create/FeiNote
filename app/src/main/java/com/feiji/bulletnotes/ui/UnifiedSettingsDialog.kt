@@ -133,9 +133,9 @@ private enum class SettingsTab(val label: String) {
 }
 
 private enum class SecuritySubMode(val label: String) {
-    SYNC("同步"),
+    ENCRYPTION("加密"),
     BACKUP("备份"),
-    ENCRYPTION("加密")
+    SYNC("同步")
 }
 
 private enum class ToolsSubMode(val label: String) {
@@ -146,7 +146,7 @@ private enum class ToolsSubMode(val label: String) {
 
 /**
  * 长按回收站弹出的统一「设置」弹窗：
- * - 内部通过 4 段清晰一级标签整合「直连（默认）」「安全（同步 / 备份 / 加密）」「工具（记忆 / 词典 / 媒体）」「控制（颜色模式 / 编辑浏览 / 底部切换日期）」，消除功能交叉与多层弹窗跳转。
+ * - 内部通过 4 段清晰一级标签整合「直连（默认）」「安全（加密 / 备份 / 同步）」「工具（记忆 / 词典 / 媒体）」「控制（颜色模式 / 编辑浏览 / 底部切换日期）」，消除功能交叉与多层弹窗跳转。
  */
 @Composable
 fun UnifiedSettingsDialog(
@@ -198,7 +198,7 @@ fun UnifiedSettingsDialog(
     onDismiss: () -> Unit
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.LAN) }
-    var securitySubMode by remember { mutableStateOf(SecuritySubMode.SYNC) }
+    var securitySubMode by remember { mutableStateOf(SecuritySubMode.ENCRYPTION) }
     var toolsSubMode by remember { mutableStateOf(ToolsSubMode.MEMORY) }
     val currentThemeMode = LocalThemeMode.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -1388,7 +1388,7 @@ private fun SecurityTabContent(
     val hairlineBorder = MaterialTheme.colorScheme.outlineVariant
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部二级分段切换：同步 / 备份 / 加密
+        // 顶部二级分段切换：加密 / 备份 / 同步
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1514,10 +1514,8 @@ private fun SecuritySyncSubTabContent(
 
     var serverUrlInput by remember(webDavConfig) { mutableStateOf(webDavConfig.serverUrl) }
     var usernameInput by remember(webDavConfig) { mutableStateOf(webDavConfig.username) }
-    // 出于安全考虑，已保存的应用密码绝不回填明文到输入框中；
-    // 仅在用户输入新密码的当下允许临时切换“显示/隐藏”核对，保存后立即清空界面输入态。
-    var passwordInput by remember(webDavConfig) { mutableStateOf("") }
-    var clearSavedWebDavPassword by remember(webDavConfig) { mutableStateOf(false) }
+    // 应用密码默认以一串 * 隐藏显示，支持用户手动切换“显示/隐藏”核对。
+    var passwordInput by remember(webDavConfig) { mutableStateOf(webDavConfig.password) }
     var passwordVisible by remember(webDavConfig) { mutableStateOf(false) }
     var serverUrlInvalidError by remember(webDavConfig) { mutableStateOf(false) }
     var wifiAutoSyncInput by remember(webDavConfig) {
@@ -1585,19 +1583,13 @@ private fun SecuritySyncSubTabContent(
                     value = passwordInput,
                     onValueChange = {
                         passwordInput = it
-                        if (it.isNotEmpty()) {
-                            clearSavedWebDavPassword = false
-                        } else {
+                        if (it.isEmpty()) {
                             passwordVisible = false
                         }
                     },
                     label = {
                         Text(
-                            text = if (hasSavedWebDavPassword && !clearSavedWebDavPassword) {
-                                "新应用密码（已保存，留空保持不变）"
-                            } else {
-                                "应用密码（留空则不上传）"
-                            },
+                            text = "应用密码",
                             style = MaterialTheme.typography.labelMedium
                         )
                     },
@@ -1607,60 +1599,29 @@ private fun SecuritySyncSubTabContent(
                     visualTransformation = if (passwordVisible) {
                         VisualTransformation.None
                     } else {
-                        PasswordVisualTransformation()
+                        PasswordVisualTransformation(mask = '*')
                     },
                     keyboardOptions = passwordKeyboardOptions,
-                    trailingIcon = when {
-                        passwordInput.isNotEmpty() -> {
-                            {
-                                TextButton(
-                                    onClick = { passwordVisible = !passwordVisible },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                                ) {
-                                    Text(
-                                        text = if (passwordVisible) "隐藏" else "显示",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = contentColor
-                                    )
-                                }
+                    trailingIcon = if (passwordInput.isNotEmpty()) {
+                        {
+                            TextButton(
+                                onClick = { passwordVisible = !passwordVisible },
+                                modifier = Modifier.defaultMinSize(minWidth = 1.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text(
+                                    text = if (passwordVisible) "隐藏" else "显示",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = contentColor
+                                )
                             }
                         }
-                        hasSavedWebDavPassword && !clearSavedWebDavPassword -> {
-                            {
-                                TextButton(
-                                    onClick = { clearSavedWebDavPassword = true },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                                ) {
-                                    Text(
-                                        text = "清除",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = mutedText
-                                    )
-                                }
-                            }
-                        }
-                        hasSavedWebDavPassword && clearSavedWebDavPassword -> {
-                            {
-                                TextButton(
-                                    onClick = { clearSavedWebDavPassword = false },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                                ) {
-                                    Text(
-                                        text = "撤销",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = contentColor
-                                    )
-                                }
-                            }
-                        }
-                        else -> null
+                    } else {
+                        null
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (hasSavedWebDavPassword && clearSavedWebDavPassword && passwordInput.isEmpty()) {
+                if (hasSavedWebDavPassword && passwordInput.isEmpty()) {
                     Text(
                         text = "点击保存后将清除应用密码并停止云端上传",
                         style = MaterialTheme.typography.labelSmall,
@@ -1763,20 +1724,13 @@ private fun SecuritySyncSubTabContent(
                         serverUrlInvalidError = true
                         return@clickable
                     }
-                    val finalWebDavPassword = when {
-                        passwordInput.isNotEmpty() -> passwordInput
-                        hasSavedWebDavPassword && !clearSavedWebDavPassword -> webDavConfig.password
-                        else -> ""
-                    }
                     onSaveSync(
                         serverUrlInput,
                         usernameInput,
-                        finalWebDavPassword,
+                        passwordInput,
                         wifiAutoSyncInput && hasSavedEncryptionPassword
                     )
-                    passwordInput = ""
                     passwordVisible = false
-                    clearSavedWebDavPassword = false
                     Toast.makeText(context, "同步设置已保存", Toast.LENGTH_SHORT).show()
                 },
             contentAlignment = Alignment.Center
