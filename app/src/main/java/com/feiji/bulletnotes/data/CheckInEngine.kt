@@ -70,7 +70,7 @@ data class CheckInIndex(
 }
 
 /**
- * 单一统计周期（近 30 天 / 全部）的聚合指标。
+ * 单一统计周期（近 7 天 / 近 30 天 / 全部）的聚合指标。
  */
 data class CheckInPeriodStats(
     val spanDays: Int,
@@ -83,11 +83,12 @@ data class CheckInPeriodStats(
 )
 
 /**
- * 对比统计结果：同时包含「近 30 天」与「全部」两个维度。
+ * 对比统计结果：同时包含「近 7 天」、「近 30 天」与「全部」三个维度。
  */
 data class CheckInComparisonStats(
     val displayName: String,
     val normalizedName: String,
+    val recent7Days: CheckInPeriodStats,
     val recent30Days: CheckInPeriodStats,
     val allTime: CheckInPeriodStats
 )
@@ -124,6 +125,7 @@ sealed class CheckInCursorState {
 object CheckInEngine {
     const val MARKER: Char = '&'
     const val MAX_ITEM_NAME_LENGTH = 20
+    const val RECENT_7_WINDOW_DAYS = 7
     const val RECENT_WINDOW_DAYS = 30
 
     private val codeFenceRegex = Regex("""^[ \t]{0,3}(`{3,}|~{3,}).*$""")
@@ -528,7 +530,7 @@ object CheckInEngine {
     }
 
     /**
-     * 计算指定打卡项目的「近 30 天」与「全部」对比统计。
+     * 计算指定打卡项目的「近 7 天」、「近 30 天」与「全部」对比统计。
      * - 统计截止日期固定为 `referenceDate` 的前一天（即昨日），仅统计最早一条记录至昨日的数据，
      *   避免在录入当日打卡前将尚未录入的当日计入天数与频率分母；
      * - 同时排除当前光标正在编辑的这一处未完成打卡标记作为兜底防护。
@@ -558,14 +560,24 @@ object CheckInEngine {
             u == "km" || u == "公里" || u == "千米" || u == "米"
         }
 
+        val recent7Start = statsEndDate.minusDays((RECENT_7_WINDOW_DAYS - 1).toLong())
+        val recent7Records = eligible.filter { !it.localDate.isBefore(recent7Start) }
+
         val recentStart = statsEndDate.minusDays((RECENT_WINDOW_DAYS - 1).toLong())
         val recentRecords = eligible.filter { !it.localDate.isBefore(recentStart) }
 
         val earliestDate = eligible.minOf { it.localDate }
         val allTimeSpanDays = (ChronoUnit.DAYS.between(earliestDate, statsEndDate).toInt() + 1)
             .coerceAtLeast(1)
+        val recent7SpanDays = minOf(RECENT_7_WINDOW_DAYS, allTimeSpanDays)
         val recentSpanDays = minOf(RECENT_WINDOW_DAYS, allTimeSpanDays)
 
+        val recent7Stats = computePeriodStats(
+            records = recent7Records,
+            spanDays = recent7SpanDays,
+            primaryUnit = primaryUnit,
+            itemHasKmOrMeter = itemHasKmOrMeter
+        )
         val recentStats = computePeriodStats(
             records = recentRecords,
             spanDays = recentSpanDays,
@@ -582,6 +594,7 @@ object CheckInEngine {
         return CheckInComparisonStats(
             displayName = summary.displayName.ifBlank { fallbackDisplayName },
             normalizedName = normalizedName,
+            recent7Days = recent7Stats,
             recent30Days = recentStats,
             allTime = allTimeStats
         )
