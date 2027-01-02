@@ -2624,6 +2624,9 @@ fun BulletNoteRow(
     var activeCheckInStats by remember(note.id, isEditing) {
         mutableStateOf<CheckInCursorState.AtClosedMarker?>(null)
     }
+    var pendingCheckInInsert by remember(note.id, isEditing) {
+        mutableStateOf<PendingCheckInInsert?>(null)
+    }
 
     val currentCheckInCandidateState = remember(isEditing, checkInCandidateEnabled, editValue) {
         if (!isEditing || !checkInCandidateEnabled || !editValue.selection.collapsed) {
@@ -2674,6 +2677,132 @@ fun BulletNoteRow(
             excludeLineIndex = closed.lineIndex,
             excludeMarkerStartInLine = closed.markerStartInLine
         )
+    }
+
+    fun buildActiveCheckInInsert(): PendingCheckInInsert? {
+        val active = activeCheckInStats ?: return null
+        val comp = activeCheckInComparisonStats ?: return null
+        val block = CheckInEngine.formatComparisonStatsBlock(comp)
+        if (block.isBlank()) return null
+        return PendingCheckInInsert(
+            anchorOffset = active.markerEndOffset,
+            block = block
+        )
+    }
+
+    fun resolveAndApplyCheckInDismissal(
+        baseValue: TextFieldValue,
+        dismissActiveStats: Boolean
+    ): TextFieldValue {
+        var result = baseValue
+        var queued = pendingCheckInInsert
+        if (queued != null && result.composition == null) {
+            pendingCheckInInsert = null
+            result = insertCheckInStatsBelowLine(
+                value = result,
+                anchorOffset = queued.anchorOffset,
+                statsBlock = queued.block
+            )
+            queued = null
+        }
+        if (dismissActiveStats && activeCheckInStats != null) {
+            val newInsert = buildActiveCheckInInsert()
+            activeCheckInStats = null
+            if (newInsert != null) {
+                if (result.composition == null) {
+                    result = insertCheckInStatsBelowLine(
+                        value = result,
+                        anchorOffset = newInsert.anchorOffset,
+                        statsBlock = newInsert.block
+                    )
+                } else {
+                    if (queued != null) {
+                        val beforeLen = result.text.length
+                        val safeQueuedAnchor = queued.anchorOffset.coerceIn(0, result.text.length)
+                        val queuedLineEnd = result.text.indexOf('\n', safeQueuedAnchor)
+                            .let { if (it < 0) result.text.length else it }
+                        result = insertCheckInStatsBelowLine(
+                            value = result,
+                            anchorOffset = queued.anchorOffset,
+                            statsBlock = queued.block
+                        )
+                        val delta = result.text.length - beforeLen
+                        val adjustedAnchor = if (newInsert.anchorOffset > queuedLineEnd) {
+                            newInsert.anchorOffset + delta
+                        } else {
+                            newInsert.anchorOffset
+                        }
+                        pendingCheckInInsert = newInsert.copy(anchorOffset = adjustedAnchor)
+                    } else {
+                        pendingCheckInInsert = newInsert
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fun dismissActiveCheckInStatsWithInsert(targetValue: TextFieldValue) {
+        val beforeText = targetValue.text
+        val updated = resolveAndApplyCheckInDismissal(
+            baseValue = targetValue,
+            dismissActiveStats = true
+        )
+        editValue = updated
+        if (updated.text != beforeText) {
+            lastCheckedEditText = updated.text
+            onContentChange(updated.text)
+            if (updated.composition == null) {
+                editorHistory.recordTextChange(
+                    newText = updated.text,
+                    newSelection = updated.selection,
+                    currentAttachments = editAttachments
+                )
+            }
+        } else if (updated.composition == null) {
+            editorHistory.updateSelectionOnly(updated.selection)
+        }
+    }
+
+    val latestEditValueForCheckIn by rememberUpdatedState(editValue)
+    val latestActiveCheckInStats by rememberUpdatedState(activeCheckInStats)
+    val latestActiveCheckInComparisonStats by rememberUpdatedState(activeCheckInComparisonStats)
+    val latestPendingCheckInInsert by rememberUpdatedState(pendingCheckInInsert)
+    val latestOnContentChangeForCheckIn by rememberUpdatedState(onContentChange)
+
+    // 退出编辑或切换笔记时，若打卡统计弹窗仍显示或有待插入项，补插入到对应行下一行并保存。
+    DisposableEffect(note.id, isEditing) {
+        onDispose {
+            if (!isEditing) return@onDispose
+            val pending = latestPendingCheckInInsert
+            val activeStats = latestActiveCheckInStats
+            val activeCompStats = latestActiveCheckInComparisonStats
+            val toInsert = when {
+                pending != null -> pending
+                activeStats != null && activeCompStats != null -> {
+                    val block = CheckInEngine.formatComparisonStatsBlock(activeCompStats)
+                    if (block.isNotBlank()) {
+                        PendingCheckInInsert(
+                            anchorOffset = activeStats.markerEndOffset,
+                            block = block
+                        )
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+            if (toInsert != null) {
+                val flushed = insertCheckInStatsBelowLine(
+                    value = latestEditValueForCheckIn.copy(composition = null),
+                    anchorOffset = toInsert.anchorOffset,
+                    statsBlock = toInsert.block
+                )
+                if (flushed.text != latestEditValueForCheckIn.text) {
+                    latestOnContentChangeForCheckIn(flushed.text)
+                }
+            }
+        }
     }
 
     val hasActiveCheckInCard = isEditing && (visibleCheckInCandidates.isNotEmpty() || activeCheckInStats != null)
@@ -2793,6 +2922,7 @@ fun BulletNoteRow(
         checkInCandidateEnabled = false
         dismissedCandidateMarkerOffset = null
         activeCheckInStats = null
+        pendingCheckInInsert = null
         val safeSelection = TextRange(
             snapshot.selection.start.coerceIn(0, snapshot.text.length),
             snapshot.selection.end.coerceIn(0, snapshot.text.length)
@@ -3124,15 +3254,83 @@ fun BulletNoteRow(
                                     previous = editValue,
                                     incoming = incoming
                                 )
-                                val newValue = NoteTextFormatting.applyListAutoContinuation(
+                                val rawNewValue = NoteTextFormatting.applyListAutoContinuation(
                                     previous = editValue,
                                     incoming = smartAdjusted
                                 )
-                                val textChanged = newValue.text != previousText
+                                val textChanged = rawNewValue.text != previousText
+
+                                // 同步打卡候选列表与统计卡片显隐状态（弹窗消失时自动插入对齐统计块）
+                                val cursorState = if (rawNewValue.selection.collapsed) {
+                                    CheckInEngine.detectCursorState(rawNewValue.text, rawNewValue.selection.end)
+                                } else {
+                                    CheckInCursorState.None
+                                }
+                                val shouldDismissActiveStats: Boolean
+                                val candidateNextActiveStats: CheckInCursorState.AtClosedMarker?
+                                if (textChanged) {
+                                    val textGrew = rawNewValue.text.length > previousText.length
+                                    when (cursorState) {
+                                        is CheckInCursorState.SelectingCandidate -> {
+                                            shouldDismissActiveStats = activeCheckInStats != null
+                                            candidateNextActiveStats = null
+                                            if (dismissedCandidateMarkerOffset != cursorState.markerStartOffset) {
+                                                checkInCandidateEnabled = true
+                                            }
+                                        }
+
+                                        is CheckInCursorState.AtClosedMarker -> {
+                                            checkInCandidateEnabled = false
+                                            dismissedCandidateMarkerOffset = null
+                                            val justTypedClosingMarker = textGrew &&
+                                                rawNewValue.composition == null &&
+                                                rawNewValue.selection.end > 0 &&
+                                                rawNewValue.text[rawNewValue.selection.end - 1] == CheckInEngine.MARKER
+                                            val nextStats = if (justTypedClosingMarker) cursorState else null
+                                            val prevActive = activeCheckInStats
+                                            shouldDismissActiveStats = prevActive != null && prevActive != nextStats
+                                            candidateNextActiveStats = nextStats
+                                        }
+
+                                        CheckInCursorState.None -> {
+                                            checkInCandidateEnabled = false
+                                            dismissedCandidateMarkerOffset = null
+                                            shouldDismissActiveStats = activeCheckInStats != null
+                                            candidateNextActiveStats = null
+                                        }
+                                    }
+                                } else {
+                                    val currentStats = activeCheckInStats
+                                    if (currentStats != null &&
+                                        (!rawNewValue.selection.collapsed ||
+                                            rawNewValue.selection.end != currentStats.markerEndOffset)
+                                    ) {
+                                        shouldDismissActiveStats = true
+                                        candidateNextActiveStats = null
+                                    } else {
+                                        shouldDismissActiveStats = false
+                                        candidateNextActiveStats = currentStats
+                                    }
+                                    if (checkInCandidateEnabled && cursorState !is CheckInCursorState.SelectingCandidate) {
+                                        checkInCandidateEnabled = false
+                                    }
+                                }
+
+                                val newValue = resolveAndApplyCheckInDismissal(
+                                    baseValue = rawNewValue,
+                                    dismissActiveStats = shouldDismissActiveStats
+                                )
+                                activeCheckInStats = if (candidateNextActiveStats != null && newValue.text != rawNewValue.text) {
+                                    CheckInEngine.detectCursorState(newValue.text, newValue.selection.end)
+                                        as? CheckInCursorState.AtClosedMarker
+                                } else {
+                                    candidateNextActiveStats
+                                }
+                                val effectiveTextChanged = newValue.text != previousText
                                 editValue = newValue
 
                                 // 仅正文真正变化时写数据库，保留 selection 和 IME composition。
-                                if (textChanged) {
+                                if (effectiveTextChanged) {
                                     onContentChange(newValue.text)
                                 }
 
@@ -3146,55 +3344,6 @@ fun BulletNoteRow(
                                         )
                                     } else {
                                         editorHistory.updateSelectionOnly(newValue.selection)
-                                    }
-                                }
-
-                                // 同步打卡候选列表与统计卡片显隐状态
-                                val cursorState = if (newValue.selection.collapsed) {
-                                    CheckInEngine.detectCursorState(newValue.text, newValue.selection.end)
-                                } else {
-                                    CheckInCursorState.None
-                                }
-                                if (textChanged) {
-                                    val textGrew = newValue.text.length > previousText.length
-                                    when (cursorState) {
-                                        is CheckInCursorState.SelectingCandidate -> {
-                                            activeCheckInStats = null
-                                            if (dismissedCandidateMarkerOffset != cursorState.markerStartOffset) {
-                                                checkInCandidateEnabled = true
-                                            }
-                                        }
-
-                                        is CheckInCursorState.AtClosedMarker -> {
-                                            checkInCandidateEnabled = false
-                                            dismissedCandidateMarkerOffset = null
-                                            val justTypedClosingMarker = textGrew &&
-                                                newValue.composition == null &&
-                                                newValue.selection.end > 0 &&
-                                                newValue.text[newValue.selection.end - 1] == CheckInEngine.MARKER
-                                            activeCheckInStats = if (justTypedClosingMarker) {
-                                                cursorState
-                                            } else {
-                                                null
-                                            }
-                                        }
-
-                                        CheckInCursorState.None -> {
-                                            checkInCandidateEnabled = false
-                                            dismissedCandidateMarkerOffset = null
-                                            activeCheckInStats = null
-                                        }
-                                    }
-                                } else {
-                                    val currentStats = activeCheckInStats
-                                    if (currentStats != null &&
-                                        (!newValue.selection.collapsed ||
-                                            newValue.selection.end != currentStats.markerEndOffset)
-                                    ) {
-                                        activeCheckInStats = null
-                                    }
-                                    if (checkInCandidateEnabled && cursorState !is CheckInCursorState.SelectingCandidate) {
-                                        checkInCandidateEnabled = false
                                     }
                                 }
                             },
@@ -3238,18 +3387,20 @@ fun BulletNoteRow(
                                             controller = smartSelectionController,
                                             currentValue = editValue,
                                             onSelectionChange = { newSelection ->
-                                                editValue = editValue.copy(selection = newSelection)
-                                                if (editValue.composition == null &&
-                                                    editValue.text == editorHistory.current.text
-                                                ) {
-                                                    editorHistory.updateSelectionOnly(newSelection)
-                                                }
+                                                val targetValue = editValue.copy(selection = newSelection)
                                                 val currentStats = activeCheckInStats
                                                 if (currentStats != null &&
                                                     (!newSelection.collapsed ||
                                                         newSelection.end != currentStats.markerEndOffset)
                                                 ) {
-                                                    activeCheckInStats = null
+                                                    dismissActiveCheckInStatsWithInsert(targetValue)
+                                                } else {
+                                                    editValue = targetValue
+                                                    if (targetValue.composition == null &&
+                                                        targetValue.text == editorHistory.current.text
+                                                    ) {
+                                                        editorHistory.updateSelectionOnly(newSelection)
+                                                    }
                                                 }
                                             }
                                         )
@@ -3489,17 +3640,22 @@ fun BulletNoteRow(
                                 onClick = {
                                     val pasted = ClipboardPasteTracker.readAndConsumeText(context)
                                     if (pasted != null) {
-                                        val newValue = insertPastedTextAtCursor(editValue, pasted)
+                                        val pastedValue = insertPastedTextAtCursor(editValue, pasted)
+                                        val newValue = resolveAndApplyCheckInDismissal(
+                                            baseValue = pastedValue,
+                                            dismissActiveStats = activeCheckInStats != null
+                                        )
                                         editValue = newValue
                                         onContentChange(newValue.text)
-                                        editorHistory.recordTextChange(
-                                            newText = newValue.text,
-                                            newSelection = newValue.selection,
-                                            currentAttachments = editAttachments
-                                        )
+                                        if (newValue.composition == null) {
+                                            editorHistory.recordTextChange(
+                                                newText = newValue.text,
+                                                newSelection = newValue.selection,
+                                                currentAttachments = editAttachments
+                                            )
+                                        }
                                         checkInCandidateEnabled = false
                                         dismissedCandidateMarkerOffset = null
-                                        activeCheckInStats = null
                                     }
                                 },
                                 modifier = Modifier
@@ -3752,6 +3908,7 @@ fun BulletNoteRow(
                     }
                     if (activeCheckInStats?.normalizedName == targetItem.normalizedName) {
                         activeCheckInStats = null
+                        pendingCheckInInsert = null
                     }
                     onDeleteCheckInItem(targetItem.normalizedName, targetItem.displayName)
                 },
@@ -3767,7 +3924,7 @@ fun BulletNoteRow(
             CheckInStatsCard(
                 itemName = activeCheckInComparisonStats?.displayName ?: closedMarker.itemName,
                 comparisonStats = activeCheckInComparisonStats,
-                onDismiss = { activeCheckInStats = null }
+                onDismiss = { dismissActiveCheckInStatsWithInsert(editValue) }
             )
         } else if (isEditing && activeHintKeyword != null && displayedHintNotes.isNotEmpty()) {
             val safePageIndex = hintPageIndex.coerceIn(0, displayedHintNotes.lastIndex)
@@ -4837,6 +4994,45 @@ private fun resolveCheckInFlowDropTarget(
  * - 总跨度 > 30 天时展示「近7天」「近30天」「全部」三组；8~30 天时展示「近7天」「近N天」两组；≤ 7 天时仅展示「近N天」一行以避免重复；
  * - 不抢输入框焦点，用户在标记符后继续录入数值时立即自动消失。
  */
+private data class PendingCheckInInsert(
+    val anchorOffset: Int,
+    val block: String
+)
+
+private fun insertCheckInStatsBelowLine(
+    value: TextFieldValue,
+    anchorOffset: Int,
+    statsBlock: String
+): TextFieldValue {
+    if (statsBlock.isBlank()) return value
+    val text = value.text
+    val safeAnchor = anchorOffset.coerceIn(0, text.length)
+    val lineEnd = text.indexOf('\n', safeAnchor).let { if (it < 0) text.length else it }
+    val inserted = "\n$statsBlock"
+    val updatedText = text.substring(0, lineEnd) + inserted + text.substring(lineEnd)
+    val delta = inserted.length
+    val newSelStart = if (value.selection.start > lineEnd) {
+        (value.selection.start + delta).coerceIn(0, updatedText.length)
+    } else {
+        value.selection.start.coerceIn(0, updatedText.length)
+    }
+    val newSelEnd = if (value.selection.end > lineEnd) {
+        (value.selection.end + delta).coerceIn(0, updatedText.length)
+    } else {
+        value.selection.end.coerceIn(0, updatedText.length)
+    }
+    val newComp = value.composition?.let { comp ->
+        val cStart = if (comp.start > lineEnd) (comp.start + delta).coerceIn(0, updatedText.length) else comp.start
+        val cEnd = if (comp.end > lineEnd) (comp.end + delta).coerceIn(0, updatedText.length) else comp.end
+        TextRange(cStart, cEnd)
+    }
+    return TextFieldValue(
+        text = updatedText,
+        selection = TextRange(newSelStart, newSelEnd),
+        composition = newComp
+    )
+}
+
 @Composable
 private fun CheckInStatsCard(
     itemName: String,
@@ -4927,16 +5123,7 @@ private fun CheckInStatsCard(
                     color = mutedColor,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.weight(1.35f)
-                )
-                Text(
-                    text = "次数",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = mutedColor,
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.weight(0.95f)
+                    modifier = Modifier.weight(1.2f)
                 )
                 Text(
                     text = "均值",
@@ -4948,13 +5135,13 @@ private fun CheckInStatsCard(
                     modifier = Modifier.weight(1.1f)
                 )
                 Text(
-                    text = "频率",
+                    text = "频率(次数)",
                     style = MaterialTheme.typography.labelSmall,
                     color = mutedColor,
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.weight(0.85f)
+                    modifier = Modifier.weight(1.3f)
                 )
             }
 
@@ -4968,10 +5155,18 @@ private fun CheckInStatsCard(
                 comparisonStats.recent30Days.spanDays > comparisonStats.recent7Days.spanDays
             val showAllTimeRow =
                 comparisonStats.allTime.spanDays > comparisonStats.recent30Days.spanDays
+            val avgDecimalPlaces = CheckInEngine.resolveConsistentDecimalPlaces(
+                buildList {
+                    add(comparisonStats.recent7Days.averageValue)
+                    if (showRecent30Row) add(comparisonStats.recent30Days.averageValue)
+                    if (showAllTimeRow) add(comparisonStats.allTime.averageValue)
+                }
+            )
 
             CheckInPeriodStatsRow(
                 periodLabel = "近${comparisonStats.recent7Days.spanDays}天",
                 stats = comparisonStats.recent7Days,
+                avgDecimalPlaces = avgDecimalPlaces,
                 mutedColor = mutedColor
             )
 
@@ -4985,6 +5180,7 @@ private fun CheckInStatsCard(
                 CheckInPeriodStatsRow(
                     periodLabel = "近${comparisonStats.recent30Days.spanDays}天",
                     stats = comparisonStats.recent30Days,
+                    avgDecimalPlaces = avgDecimalPlaces,
                     mutedColor = mutedColor
                 )
             }
@@ -4999,6 +5195,7 @@ private fun CheckInStatsCard(
                 CheckInPeriodStatsRow(
                     periodLabel = "全部(${comparisonStats.allTime.spanDays}天)",
                     stats = comparisonStats.allTime,
+                    avgDecimalPlaces = avgDecimalPlaces,
                     mutedColor = mutedColor
                 )
             }
@@ -5019,11 +5216,12 @@ private fun CheckInStatsCard(
 private fun CheckInPeriodStatsRow(
     periodLabel: String,
     stats: CheckInPeriodStats,
+    avgDecimalPlaces: Int,
     mutedColor: Color
 ) {
     val valueColor = MaterialTheme.colorScheme.onSurface
     val avgText = stats.averageValue?.let { avg ->
-        "${CheckInEngine.formatNumericValue(avg)}${stats.displayUnit}"
+        "${CheckInEngine.formatNumericValue(avg, avgDecimalPlaces)}${stats.displayUnit}"
     } ?: "—"
 
     Row(
@@ -5039,14 +5237,25 @@ private fun CheckInPeriodStatsRow(
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1.35f)
+            modifier = Modifier.weight(1.2f)
+        )
+        Text(
+            text = avgText,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1.1f)
         )
         Column(
-            modifier = Modifier.weight(0.95f),
+            modifier = Modifier.weight(1.3f),
             horizontalAlignment = Alignment.End
         ) {
             Text(
-                text = "${stats.recordCount}次",
+                text = "${stats.frequencyPercent}%(${stats.recordCount}次)",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
                 color = valueColor,
@@ -5066,28 +5275,6 @@ private fun CheckInPeriodStatsRow(
                 )
             }
         }
-        Text(
-            text = avgText,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            color = valueColor,
-            textAlign = TextAlign.End,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1.1f)
-        )
-        Text(
-            text = "${stats.frequencyPercent}%",
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            color = valueColor,
-            textAlign = TextAlign.End,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(0.85f)
-        )
     }
 }
 

@@ -609,6 +609,112 @@ object CheckInEngine {
         return formatted.trimEnd('0').trimEnd('.')
     }
 
+    /**
+     * 计算一组均值在保留最多 2 位小数时的统一小数位数：
+     * - 全部为整数时返回 0；
+     * - 存在 1 位小数时返回 1；
+     * - 存在 2 位小数时返回 2。
+     */
+    fun resolveConsistentDecimalPlaces(values: List<Double?>): Int {
+        var maxDecimals = 0
+        for (value in values) {
+            if (value == null) continue
+            val compact = formatNumericValue(value)
+            val dotIdx = compact.indexOf('.')
+            if (dotIdx >= 0) {
+                val decCount = compact.length - dotIdx - 1
+                if (decCount > maxDecimals) {
+                    maxDecimals = decCount
+                }
+            }
+        }
+        return maxDecimals.coerceIn(0, 2)
+    }
+
+    /** 按统一小数位数格式化数值，确保各统计区间的小数位数完全一致。 */
+    fun formatNumericValue(value: Double, decimalPlaces: Int): String {
+        val safePlaces = decimalPlaces.coerceIn(0, 2)
+        return String.format(Locale.US, "%.${safePlaces}f", value)
+    }
+
+    /**
+     * 将打卡对比统计格式化为多行 Markdown 围栏代码块：
+     * - 复用与统计卡片一致的周期去重逻辑（>30天三行 / 8~30天两行 / ≤7天一行）；
+     * - 列顺序为「区间  均值  频率(次数)」，均值保留统一小数位数；
+     * - 每列严格保持相同的 CJK/ASCII 字符个数并对数值右补齐空格，使等宽字体下各数据列纵向右对齐；
+     * - 围栏代码块内不含 `&` 标记，不会干扰后续打卡统计，同时兼容亮色、暗色与墨水屏卡片边框。
+     */
+    fun formatComparisonStatsBlock(stats: CheckInComparisonStats): String {
+        val rows = ArrayList<Pair<String, CheckInPeriodStats>>(3)
+        rows.add("近" to stats.recent7Days)
+        if (stats.recent30Days.spanDays > stats.recent7Days.spanDays) {
+            rows.add("近" to stats.recent30Days)
+        }
+        if (stats.allTime.spanDays > stats.recent30Days.spanDays) {
+            rows.add("全" to stats.allTime)
+        }
+
+        val spanWidth = rows.maxOf { it.second.spanDays.toString().length }
+        val countWidth = rows.maxOf { it.second.recordCount.toString().length }
+        val freqWidth = rows.maxOf { it.second.frequencyPercent.toString().length }
+
+        val hasAnyAverage = rows.any { it.second.averageValue != null }
+        val avgDecimalPlaces = if (hasAnyAverage) {
+            resolveConsistentDecimalPlaces(rows.map { it.second.averageValue })
+        } else {
+            0
+        }
+        val avgUnit = if (hasAnyAverage) {
+            rows.firstNotNullOfOrNull { (_, period) ->
+                period.averageValue?.let { period.displayUnit }
+            }.orEmpty()
+        } else {
+            ""
+        }
+        val maxAvgNumLen = if (hasAnyAverage) {
+            rows.maxOf { (_, period) ->
+                period.averageValue?.let { formatNumericValue(it, avgDecimalPlaces).length } ?: 1
+            }
+        } else {
+            0
+        }
+        val avgUnitSpacer = if (hasAnyAverage) buildSameWidthSpacer(avgUnit) else ""
+
+        val lines = rows.map { (prefix, period) ->
+            val spanCol = "$prefix${period.spanDays.toString().padStart(spanWidth, ' ')}天"
+            val freqPart = "${period.frequencyPercent.toString().padStart(freqWidth, ' ')}%"
+            val countPart = "(${period.recordCount.toString().padStart(countWidth, ' ')}次)"
+            val freqCountCol = "$freqPart$countPart"
+            if (hasAnyAverage) {
+                val avg = period.averageValue
+                val avgCol = if (avg != null) {
+                    "均${formatNumericValue(avg, avgDecimalPlaces).padStart(maxAvgNumLen, ' ')}$avgUnit"
+                } else {
+                    "\u3000${"-".padStart(maxAvgNumLen, ' ')}$avgUnitSpacer"
+                }
+                "$spanCol  $avgCol  $freqCountCol"
+            } else {
+                "$spanCol  $freqCountCol"
+            }
+        }
+
+        return buildString {
+            append("```\n")
+            append(lines.joinToString("\n"))
+            append("\n```")
+        }
+    }
+
+    private fun buildSameWidthSpacer(text: String): String = buildString(text.length) {
+        for (ch in text) {
+            if (ch.code <= 0x7F) {
+                append(' ')
+            } else {
+                append('\u3000')
+            }
+        }
+    }
+
     private fun selectPrimaryUnit(records: List<CheckInRecord>): String {
         val counts = LinkedHashMap<String, Int>()
         val latestDisplay = HashMap<String, String>()
